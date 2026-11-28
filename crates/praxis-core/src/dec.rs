@@ -1,0 +1,401 @@
+use ark_bn254::Fr;
+use ark_ff::{Field, One, Zero};
+use std::hash::Hash;
+
+use crate::enc::{Ciphertext, PublicParams};
+use crate::error::{PraxisError, Result};
+use crate::forms::{FormOracle, expand_form_vecs};
+use crate::grid::{Cell, cell_list, leg_list};
+use crate::groups::BilinearGroups;
+use crate::keys::{Kdf, Msg};
+use crate::kummer::HonestWeights;
+use crate::params::{Params, i128_to_fr};
+use crate::published::{CrossIdx, Sector};
+use crate::qap::{HonestQuotient, poly_coeff};
+use crate::search::{c_x, find_t_bsgs};
+use crate::stack::honest_tie_scalars;
+
+/// Compute the 5 scalar cross polynomials `cross_scalars[cross_idx][e]` (`e in 0..(2*n - 1)`)
+/// for `honestStack v x`.
+///
+/// Mirrors `Praxis.crossPoly` (`Praxis/Dec.lean`): every entry of `crossPoly v (honestStack v x)`
+/// is `cross_scalars[g][e] * x`.
+pub fn honest_cross_scalars(
+    params: &Params,
+    beta: Fr,
+    weights: &HonestWeights,
+) -> [Vec<Fr>; 5] {
+    let n = params.n;
+    let out_len = 2 * n - 1;
+    let mut out: [Vec<Fr>; 5] = std::array::from_fn(|_| vec![Fr::zero(); out_len]);
+
+    let cells = cell_list(params);
+    let neg_one = -Fr::one();
+    let neg_beta = -beta;
+    let beta_mm1 = beta.pow([(params.m - 1) as u64]);
+
+    let add_shift = |dst: &mut [Fr], scale: Fr, a: Fr, k: usize| {
+        if scale.is_zero() {
+            return;
+        }
+        let mut a_pow = Fr::one();
+        for d in 0..n {
+            let e = k + d;
+            if e < out_len {
+                dst[e] += scale * a_pow * weights.z[d];
+            }
+            a_pow *= a;
+        }
+    };
+
+    for cell in cells {
+        let w_c = cell.weight(params, weights);
+        if w_c.is_zero() {
+            continue;
+        }
+        let k = cell.exp(params);
+        let theta_c = beta.pow([(2 * cell.k1) as u64]);
+        let beta_leg_c = neg_beta.pow([cell.leg.exp(params) as u64]);
+
+        if cell.is_u_cell() {
+            // c1eps: + theta_c * shiftLam(-1, k)
+            add_shift(&mut out[CrossIdx::C1Eps.index()], theta_c * w_c, neg_one, k);
+            // c2eps: + theta_c * shiftLam(-beta, k)
+            add_shift(&mut out[CrossIdx::C2Eps.index()], theta_c * w_c, neg_beta, k);
+            // c2div: - beta_leg_c * shiftLam(beta^(m-1), k)
+            add_shift(
+                &mut out[CrossIdx::C2Div.index()],
+                -(beta_leg_c * w_c),
+                beta_mm1,
+                k,
+            );
+            // c3div: - beta_leg_c * shiftLam(-1, k)
+            add_shift(
+                &mut out[CrossIdx::C3Div.index()],
+                -(beta_leg_c * w_c),
+                neg_one,
+                k,
+            );
+        } else {
+            // vCell:
+            // c1eps: - theta_c * shiftLam(beta^(m-1), k)
+            add_shift(
+                &mut out[CrossIdx::C1Eps.index()],
+                -(theta_c * w_c),
+                beta_mm1,
+                k,
+            );
+            // c3eps: + theta_c * shiftLam(-beta, k)
+            add_shift(&mut out[CrossIdx::C3Eps.index()], theta_c * w_c, neg_beta, k);
+        }
+    }
+
+    out
+}
+
+/// Helper: compute subset/linear sum `∑_i x[i] * pts[i]` in `G1`.
+/// For Boolean `x[i] in {0, 1}`, avoids scalar multiplications completely.
+fn combine_g1_by_x<B: BilinearGroups>(pts: &[B::G1], x: &[Fr]) -> B::G1 {
+    let mut acc = B::g1_zero();
+    for (pt, &xi) in pts.iter().zip(x.iter()) {
+        if xi.is_zero() {
+            continue;
+        } else if xi.is_one() {
+            acc = B::g1_add(&acc, pt);
+        } else {
+            acc = B::g1_add(&acc, &B::g1_scalar_mul(pt, xi));
+        }
+    }
+    acc
+}
+
+/// Helper: compute subset/linear sum `∑_j x[j] * pts[j]` in `G2`.
+fn combine_g2_by_x<B: BilinearGroups>(pts: &[B::G2], x: &[Fr]) -> B::G2 {
+    let mut acc = B::g2_zero();
+    for (pt, &xj) in pts.iter().zip(x.iter()) {
+        if xj.is_zero() {
+            continue;
+        } else if xj.is_one() {
+            acc = B::g2_add(&acc, pt);
+        } else {
+            acc = B::g2_add(&acc, &B::g2_scalar_mul(pt, xj));
+        }
+    }
+    acc
+}
+
+/// Precomputed G1 witness projections `L1_x[k1]`, `L2_x[k1]`, `GY_x` reused across sectors.
+struct WitnessG1Proj<G1> {
+    l1_x: Vec<G1>,
+    l2_x: Vec<G1>,
+    gy_x: G1,
+}
+
+impl<G1> WitnessG1Proj<G1> {
+    fn compute<B: BilinearGroups<G1 = G1>>(ct: &Ciphertext<B>, x: &[Fr]) -> Self {
+        let l1_x = ct.l1.iter().map(|row| combine_g1_by_x::<B>(row, x)).collect();
+        let l2_x = ct.l2.iter().map(|row| combine_g1_by_x::<B>(row, x)).collect();
+        let gy_x = combine_g1_by_x::<B>(&ct.gy, x);
+        Self { l1_x, l2_x, gy_x }
+    }
+}
+
+/// Evaluate `evalComb B ct sector (lambdaCoeffs pp v x)` using rank-1 bilinearity factoring
+/// and batched `multi_pairing`.
+///
+/// Mathematically identical to `Praxis.evalComb` (`Praxis/Dec.lean`) with `sc = 0` and `key = 0`.
+pub fn eval_lambda_comb<B: BilinearGroups>(
+    pp: &PublicParams,
+    ct: &Ciphertext<B>,
+    sector: Sector,
+    x: &[Fr],
+    weights: &HonestWeights,
+    quot: &HonestQuotient,
+    tie_quot_scalars: &[Vec<Fr>; 3],
+    cross_scalars: &[Vec<Fr>; 5],
+) -> B::GT {
+    let proj = WitnessG1Proj::compute::<B>(ct, x);
+    eval_lambda_comb_with_proj::<B>(
+        pp,
+        ct,
+        sector,
+        x,
+        weights,
+        quot,
+        tie_quot_scalars,
+        cross_scalars,
+        &proj,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_lambda_comb_with_proj<B: BilinearGroups>(
+    pp: &PublicParams,
+    ct: &Ciphertext<B>,
+    sector: Sector,
+    x: &[Fr],
+    weights: &HonestWeights,
+    quot: &HonestQuotient,
+    tie_quot_scalars: &[Vec<Fr>; 3],
+    cross_scalars: &[Vec<Fr>; 5],
+    proj: &WitnessG1Proj<B::G1>,
+) -> B::GT {
+    let p = &pp.params;
+    let sec = ct.sector(sector);
+    let legs = leg_list(p);
+    let cells = cell_list(p);
+
+    // Precompute G2 witness projections R1_x[leg_idx], R2_x[leg_idx]
+    let r1_x: Vec<B::G2> = sec.r1.iter().map(|row| combine_g2_by_x::<B>(row, x)).collect();
+    let r2_x: Vec<B::G2> = sec.r2.iter().map(|row| combine_g2_by_x::<B>(row, x)).collect();
+
+    let mut g1_pairs: Vec<B::G1> = Vec::new();
+    let mut g2_pairs: Vec<B::G2> = Vec::new();
+
+    // 1. Positive term: ∑_{k1} (pair(L1_x[k1], ∑_{l} w(k1,l) R1_x[l]) + pair(L2_x[k1], ∑_{l} w(k1,l) R2_x[l]))
+    for k1 in 0..p.k1 {
+        let mut acc_r1 = B::g2_zero();
+        let mut acc_r2 = B::g2_zero();
+        for (l_idx, &leg) in legs.iter().enumerate() {
+            let cell = Cell { k1, leg };
+            let w = cell.weight(p, weights);
+            if w.is_zero() {
+                continue;
+            }
+            acc_r1 = B::g2_add(&acc_r1, &B::g2_scalar_mul(&r1_x[l_idx], w));
+            acc_r2 = B::g2_add(&acc_r2, &B::g2_scalar_mul(&r2_x[l_idx], w));
+        }
+        g1_pairs.push(proj.l1_x[k1].clone());
+        g2_pairs.push(acc_r1);
+        g1_pairs.push(proj.l2_x[k1].clone());
+        g2_pairs.push(acc_r2);
+    }
+
+    // 2. Subtract QP/QB term: - ∑_a pair(QP[a], ∑_{cl, j} h(cl)[a + E1*j] * QB[cl, j])
+    let w_key = weights.w_key();
+    for a in 0..p.e1 {
+        let mut acc_qb = B::g2_zero();
+        for (cl_idx, &cell) in cells.iter().enumerate() {
+            let (poly, scale) = if cell.is_key_cell() {
+                (&quot.hk, w_key)
+            } else {
+                (&quot.ho, cell.weight(p, weights))
+            };
+            if scale.is_zero() {
+                continue;
+            }
+            for j in 0..p.mq {
+                let c = scale * poly_coeff(poly, a + p.e1 * j);
+                if !c.is_zero() {
+                    acc_qb = B::g2_add(&acc_qb, &B::g2_scalar_mul(&sec.qb[cl_idx][j], -c));
+                }
+            }
+        }
+        g1_pairs.push(ct.qp[a].clone());
+        g2_pairs.push(acc_qb);
+    }
+
+    // 3. Subtract RP/RB term: - ∑_{a: !(U|a)} pair(RP[a], ∑_{cl, j} w(cl)*R[a + U*E1p*j] * RB[cl, j])
+    for a in 0..(p.u * p.e1p) {
+        if a % p.u == 0 {
+            continue;
+        }
+        let rp_a = ct.rp[a].as_ref().expect("RP present when !(U | a)");
+        let mut acc_rb = B::g2_zero();
+        for (cl_idx, &cell) in cells.iter().enumerate() {
+            let w = cell.weight(p, weights);
+            if w.is_zero() {
+                continue;
+            }
+            for j in 0..p.wr {
+                let c = w * poly_coeff(&quot.r, a + p.u * p.e1p * j);
+                if !c.is_zero() {
+                    acc_rb = B::g2_add(&acc_rb, &B::g2_scalar_mul(&sec.rb[cl_idx][j], -c));
+                }
+            }
+        }
+        g1_pairs.push(rp_a.clone());
+        g2_pairs.push(acc_rb);
+    }
+
+    // 4. Subtract GM (ties) + GB (cross) combined into a SINGLE pairing with GY_x!
+    let mut acc_gy_g2 = B::g2_zero();
+    for s in 0..3 {
+        for e in 0..(p.n - 1) {
+            let c = tie_quot_scalars[s][e];
+            if !c.is_zero() {
+                acc_gy_g2 = B::g2_add(&acc_gy_g2, &B::g2_scalar_mul(&sec.gm[s][e], -c));
+            }
+        }
+    }
+    for g in 0..5 {
+        for e in 0..(2 * p.n - 1) {
+            let c = cross_scalars[g][e];
+            if !c.is_zero() {
+                acc_gy_g2 = B::g2_add(&acc_gy_g2, &B::g2_scalar_mul(&sec.gb[g][e], -c));
+            }
+        }
+    }
+    g1_pairs.push(proj.gy_x.clone());
+    g2_pairs.push(acc_gy_g2);
+
+    B::multi_pairing(&g1_pairs, &g2_pairs)
+}
+
+/// Evaluate `psi B ct v x sector`, mirroring `Praxis.psi` (`Praxis/Dec.lean`).
+fn eval_psi_with_proj<B: BilinearGroups>(
+    pp: &PublicParams,
+    ct: &Ciphertext<B>,
+    sector: Sector,
+    weights: &HonestWeights,
+    proj: &WitnessG1Proj<B::G1>,
+) -> B::GT {
+    let p = &pp.params;
+    let sec = ct.sector(sector);
+    let legs = leg_list(p);
+
+    let mut g1_pairs = Vec::with_capacity(p.k1);
+    let mut g2_pairs = Vec::with_capacity(p.k1);
+    for k1 in 0..p.k1 {
+        let mut acc_sc = B::g2_zero();
+        for (l_idx, &leg) in legs.iter().enumerate() {
+            let cell = Cell { k1, leg };
+            let w = cell.weight(p, weights);
+            if !w.is_zero() {
+                acc_sc = B::g2_add(&acc_sc, &B::g2_scalar_mul(&sec.sc[l_idx], w));
+            }
+        }
+        g1_pairs.push(proj.l1_x[k1].clone());
+        g2_pairs.push(acc_sc);
+    }
+    B::multi_pairing(&g1_pairs, &g2_pairs)
+}
+
+/// Witness decryption `decRef`, mirroring `Praxis.decRef` (`Praxis/Dec.lean`) with BSGS search
+/// over `[-t_bound, t_bound]`.
+///
+/// Returns `Ok(Some(msg))` on success, `Ok(None)` if `wKey == 0` or search fails, or `Err`
+/// if `x` is not a valid witness for `pp.relation`.
+pub fn decrypt<B: BilinearGroups, H: FormOracle, K: Kdf>(
+    pp: &PublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    ct: &Ciphertext<B>,
+    x: &[Fr],
+) -> Result<Option<Msg>>
+where
+    B::GT: Eq + Hash,
+{
+    let p = &pp.params;
+    if !pp.relation.is_witness(x) {
+        return Err(PraxisError::InvalidWitness(
+            "x is not a valid witness for relation".into(),
+        ));
+    }
+    if p.t_bound > u64::MAX as u128 {
+        return Err(PraxisError::DecryptionError(
+            "t_bound exceeds u64::MAX for in-memory BSGS; use Pollard's Kangaroo for full Params.main".into(),
+        ));
+    }
+
+    let form_mat = form_oracle.sample_forms(p, &ct.header.seed);
+    let v = expand_form_vecs(p, &form_mat);
+    let weights = HonestWeights::compute(p, pp.beta, &v, x);
+    let wk = weights.w_key();
+    if wk.is_zero() {
+        return Ok(None);
+    }
+
+    let quot = pp.qap.honest_quot(p, &pp.relation, x)?;
+    let (_tie_poly, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
+    let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
+
+    let proj = WitnessG1Proj::compute::<B>(ct, x);
+
+    let lam0 = eval_lambda_comb_with_proj::<B>(
+        pp,
+        ct,
+        Sector::Plain,
+        x,
+        &weights,
+        &quot,
+        &tie_quot,
+        &cross_scalars,
+        &proj,
+    );
+    let lam1 = eval_lambda_comb_with_proj::<B>(
+        pp,
+        ct,
+        Sector::Alpha,
+        x,
+        &weights,
+        &quot,
+        &tie_quot,
+        &cross_scalars,
+        &proj,
+    );
+    let psi0 = eval_psi_with_proj::<B>(pp, ct, Sector::Plain, &weights, &proj);
+    let psi1 = eval_psi_with_proj::<B>(pp, ct, Sector::Alpha, &weights, &proj);
+
+    let cx = c_x(p, x);
+    let cx_fr = i128_to_fr(cx);
+
+    // H' = lam1 - wk * ct.gT - cx * psi1
+    let wk_gt = B::gt_scalar_mul(&ct.gt, wk);
+    let cx_psi1 = B::gt_scalar_mul(&psi1, cx_fr);
+    let h_prime = B::gt_sub(&B::gt_sub(&lam1, &wk_gt), &cx_psi1);
+
+    let t_opt = find_t_bsgs::<B>(&h_prime, &psi1, p.t_bound as u64);
+    let Some(t) = t_opt else {
+        return Ok(None);
+    };
+
+    // K = wk^-1 * (lam0 - (cx + t) * psi0)
+    let shift_psi0 = B::gt_scalar_mul(&psi0, i128_to_fr(cx + t));
+    let key_gt = B::gt_scalar_mul(
+        &B::gt_sub(&lam0, &shift_psi0),
+        wk.inverse().expect("wk != 0"),
+    );
+
+    Ok(Some(kdf.mask_msg::<B>(&key_gt, &ct.header.cm)))
+}

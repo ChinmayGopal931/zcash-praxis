@@ -1,0 +1,121 @@
+//! Core implementation of the Praxis practical witness encryption scheme,
+//! aligned with the Lean 4 formalization `psivesely/praxis-lean`.
+
+pub mod dec;
+pub mod enc;
+pub mod error;
+pub mod forms;
+pub mod grid;
+pub mod groups;
+pub mod keys;
+pub mod kummer;
+pub mod params;
+pub mod published;
+pub mod qap;
+pub mod relation;
+pub mod search;
+pub mod stack;
+
+pub use dec::decrypt;
+pub use enc::{Ciphertext, Coins, PublicParams, encrypt, encrypt_with_coins};
+pub use error::{PraxisError, Result};
+pub use forms::{Blake3FormOracle, FormOracle, Seed};
+pub use groups::{BilinearGroups, Bn254Groups, ExpGroups};
+pub use keys::{Blake3Kdf, Header, Kdf, Msg};
+pub use params::Params;
+pub use qap::{QapData, RowPoints};
+pub use relation::{Gate, Relation, SparseForm};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_bn254::Fr;
+    use ark_ff::One;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    /// Build a toy relation over `N = 4` Boolean bits `(b1, b2, b3, b4)`:
+    /// - Gate 0: `b1 * b2 = b3`
+    /// - Gate 1: `b1 + b2 - b4 = 1` (linear constraint: `(0) = 1 * (b1 + b2 - b4 - 1)`)
+    /// - Gate 2: `(b1 + b3) * b4 = b2`
+    /// - Gate 3: empty
+    ///
+    /// Valid witness: `b = [1, 1, 1, 1]` ->
+    /// - `1*1 = 1` ok
+    /// - `1 + 1 - 1 - 1 = 0` ok
+    /// - `(1 + 1)*1 = 2 != 1` oops! Let's check `b = [1, 0, 0, 0]`:
+    ///   - Gate 0: `1 * 0 = 0` ok
+    ///   - Gate 1: `1 + 0 - 0 - 1 = 0` ok
+    ///   - Gate 2: `(1 + 0) * 0 = 0` ok!
+    fn sample_toy_relation(params: &Params) -> (Relation<Fr>, Vec<Fr>) {
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+
+        // Gate 0: x1 * x2 = x3
+        rel.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
+        rel.gates[0].linear = vec![(3, Fr::one())];
+
+        // Gate 1: 0 = x0 * (x1 + x2 - x4 - x0)
+        rel.gates[1].linear = vec![
+            (0, -Fr::one()),
+            (1, Fr::one()),
+            (2, Fr::one()),
+            (4, -Fr::one()),
+        ];
+
+        // Gate 2: (x1 + x3) * x4 = x2
+        rel.gates[2].add_product(
+            vec![(1, Fr::one()), (3, Fr::one())],
+            vec![(4, Fr::one())],
+        );
+        rel.gates[2].linear = vec![(2, Fr::one())];
+
+        let witness = Relation::<Fr>::witness_from_bits(&[true, false, false, false]);
+        assert!(rel.is_witness(&witness));
+        (rel, witness)
+    }
+
+    #[test]
+    fn roundtrip_exp_groups_toy_bn254() {
+        let params = Params::toy_bn254();
+        let (rel, witness) = sample_toy_relation(&params);
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        let qap = QapData::from_relation(&params, pts, &rel).unwrap();
+        let pp = PublicParams::setup(params.clone(), rel, qap).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0x5A43_4153_4850_5258);
+        let msg: Msg = *b"zcash-praxis-ironwood-secret-256";
+        let ct = encrypt::<ExpGroups, _, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
+            .unwrap();
+        assert!(ct.check_counts(&params));
+
+        let recovered = decrypt::<ExpGroups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &witness)
+            .unwrap()
+            .expect("honest witness must decrypt");
+        assert_eq!(recovered, msg);
+    }
+
+    #[test]
+    fn roundtrip_real_bn254_pairings_toy() {
+        let params = Params::toy_bn254();
+        let (rel, witness) = sample_toy_relation(&params);
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        let qap = QapData::from_relation(&params, pts, &rel).unwrap();
+        let pp = PublicParams::setup(params.clone(), rel, qap).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0xB254_1234_5678_9ABC);
+        let msg: Msg = *b"real-bn254-pairing-praxis-test!!";
+        let ct =
+            encrypt::<Bn254Groups, _, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
+                .unwrap();
+        assert!(ct.check_counts(&params));
+
+        let recovered =
+            decrypt::<Bn254Groups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &witness)
+                .unwrap()
+                .expect("honest witness must decrypt on real BN254 pairings");
+        assert_eq!(recovered, msg);
+
+        // Wrong witness must be rejected
+        let bad_witness = Relation::<Fr>::witness_from_bits(&[true, true, true, true]);
+        assert!(decrypt::<Bn254Groups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &bad_witness).is_err());
+    }
+}
