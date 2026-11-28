@@ -27,10 +27,10 @@ pub fn raw_mul(a: &[Fr], b: &[Fr]) -> Vec<Fr> {
 /// Reduce modulo `X^n - c0`, mirroring `Praxis.reduceP` (`Praxis/Kummer.lean`).
 pub fn reduce_p(n: usize, c0: Fr, p: &[Fr]) -> KPoly {
     let mut out = vec![Fr::zero(); n];
-    for e in 0..n {
+    for (e, slot) in out.iter_mut().enumerate().take(n) {
         let lo = p.get(e).copied().unwrap_or_else(Fr::zero);
         let hi = p.get(e + n).copied().unwrap_or_else(Fr::zero);
-        out[e] = lo + c0 * hi;
+        *slot = lo + c0 * hi;
     }
     out
 }
@@ -38,8 +38,8 @@ pub fn reduce_p(n: usize, c0: Fr, p: &[Fr]) -> KPoly {
 /// Kummer quotient `e -> p[e + n]`, mirroring `Praxis.quotP` (`Praxis/Kummer.lean`).
 pub fn quot_p(n: usize, p: &[Fr]) -> Vec<Fr> {
     let mut out = vec![Fr::zero(); n.saturating_sub(1)];
-    for e in 0..out.len() {
-        out[e] = p.get(e + n).copied().unwrap_or_else(Fr::zero);
+    for (e, slot) in out.iter_mut().enumerate() {
+        *slot = p.get(e + n).copied().unwrap_or_else(Fr::zero);
     }
     out
 }

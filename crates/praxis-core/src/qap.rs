@@ -1,6 +1,7 @@
 use ark_bn254::Fr;
-use ark_ff::{Field, One, Zero};
+use ark_ff::{Field, One, Zero, batch_inversion};
 use ark_poly::{DenseUVPolynomial, Polynomial, univariate::DensePolynomial};
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 use crate::error::{PraxisError, Result};
@@ -221,9 +222,9 @@ impl QapData {
 
         // Precompute Z0(gate_point(t, j))
         let mut z0_gate = vec![vec![Fr::zero(); params.u]; params.gates_max];
-        for t in 0..params.gates_max {
-            for j in 0..params.u {
-                z0_gate[t][j] = z0.evaluate(&points.gate_point(t, j));
+        for (t, row) in z0_gate.iter_mut().enumerate().take(params.gates_max) {
+            for (j, slot) in row.iter_mut().enumerate().take(params.u) {
+                *slot = z0.evaluate(&points.gate_point(t, j));
             }
         }
 
@@ -256,11 +257,10 @@ impl QapData {
             b_vals[rho_idx] = e0_i;
 
             // Gate points (index N + 2 + t * U + j)
-            for t in 0..params.gates_max {
+            for (t, z0_row) in z0_gate.iter().enumerate().take(params.gates_max) {
                 let gate = &rel.gates[t];
-                for j in 0..params.u {
+                for (j, &z0d) in z0_row.iter().enumerate().take(params.u) {
                     let idx = rho_idx + 1 + t * params.u + j;
-                    let z0d = z0_gate[t][j];
                     if j == 0 {
                         // place(0) = None => (z0d * e0(i), -linear[i])
                         a_vals[idx] = z0d * e0_i;
@@ -313,7 +313,12 @@ impl QapData {
     /// - `Ax * Bx - L_rho = hk * (Z * (X - rho)) + Z0 * R`
     /// - `Ax * Bx = ho * Z + Z0 * R`
     /// - `AllowedRem R`: `deg(R) < U * gates_max` and `R.coeff(k) == 0` whenever `U | k`.
-    pub fn honest_quot(&self, params: &Params, rel: &Relation<Fr>, x: &[Fr]) -> Result<HonestQuotient> {
+    pub fn honest_quot(
+        &self,
+        params: &Params,
+        rel: &Relation<Fr>,
+        x: &[Fr],
+    ) -> Result<HonestQuotient> {
         if !rel.is_witness(x) {
             return Err(PraxisError::InvalidWitness(
                 "x does not satisfy relation Sat".into(),
@@ -386,6 +391,301 @@ impl QapData {
     }
 }
 
+/// Evaluations of all QAP polynomials at a single point `tau`, computed in `O(D + nnz(S))`
+/// without ever materializing dense `A_i(X)` / `B_i(X)` polynomials.
+#[derive(Clone, Debug)]
+pub struct QapTauEval {
+    pub a_tau: Vec<Fr>,
+    pub b_tau: Vec<Fr>,
+    pub z0_tau: Fr,
+    pub z_tau: Fr,
+    pub l_rho_tau: Fr,
+    pub tau_minus_rho: Fr,
+}
+
+impl QapTauEval {
+    pub fn z_cell(&self, is_key_cell: bool) -> Fr {
+        if is_key_cell {
+            self.z_tau * self.tau_minus_rho
+        } else {
+            self.z_tau
+        }
+    }
+}
+
+/// Scalable barycentric / sparse QAP representation (`O(D)` memory instead of `O(N * D)`),
+/// supporting `O(D + nnz(S))` encryption evaluation at any `tau` and direct witness-only
+/// `honest_quot` computation for decryption.
+#[derive(Clone, Debug)]
+pub struct SparseQap {
+    pub points: RowPoints,
+    pub all_pts: Vec<Fr>,
+    /// Barycentric weights `w_k = 1 / W'(x_k)` where `W(X) = prod_{m=0}^{D-1} (X - x_m)`.
+    pub bary_weights: Vec<Fr>,
+    /// Precomputed `Z0(gate_point(t, j))` (`gates_max x U`).
+    pub z0_gate: Vec<Vec<Fr>>,
+    pub z0: DensePolynomial<Fr>,
+    pub z: DensePolynomial<Fr>,
+    pub w_all: DensePolynomial<Fr>,
+}
+
+impl SparseQap {
+    /// Build a `SparseQap` for an admissible `RowPoints` domain (independent of the specific relation `S`).
+    pub fn new(params: &Params, points: RowPoints) -> Result<Self> {
+        points.check_admissible(params)?;
+        let all_pts = points.all_points();
+
+        // Z0(X) = (X - rho) * prod_j (X - col_pt[j])
+        let mut z0_roots = Vec::with_capacity(points.col_pt.len() + 1);
+        z0_roots.push(points.rho);
+        z0_roots.extend_from_slice(&points.col_pt);
+        let z0 = poly_from_roots(&z0_roots);
+
+        // Z(X) = prod_{p != rho} (X - p)
+        let mut z_roots = Vec::with_capacity(all_pts.len() - 1);
+        z_roots.extend_from_slice(&points.col_pt);
+        for t in 0..params.gates_max {
+            for j in 0..params.u {
+                z_roots.push(points.gate_point(t, j));
+            }
+        }
+        let z = poly_from_roots(&z_roots);
+
+        let x_minus_rho = DensePolynomial::from_coefficients_vec(vec![-points.rho, Fr::one()]);
+        let w_all = &z * &x_minus_rho;
+        let w_deriv = poly_derivative(&w_all);
+
+        let mut bary_weights: Vec<Fr> = all_pts.par_iter().map(|pt| w_deriv.evaluate(pt)).collect();
+        batch_inversion(&mut bary_weights);
+
+        let z0_gate: Vec<Vec<Fr>> = (0..params.gates_max)
+            .into_par_iter()
+            .map(|t| {
+                (0..params.u)
+                    .map(|j| z0.evaluate(&points.gate_point(t, j)))
+                    .collect()
+            })
+            .collect();
+
+        Ok(Self {
+            points,
+            all_pts,
+            bary_weights,
+            z0_gate,
+            z0,
+            z,
+            w_all,
+        })
+    }
+
+    /// Evaluate `A_0(tau)..A_N(tau)`, `B_0(tau)..B_N(tau)`, `Z0(tau)`, `Z(tau)`, and `L_rho(tau)`
+    /// in `O(D + nnz(S))` field operations using barycentric Lagrange weights.
+    pub fn eval_at_tau(&self, params: &Params, rel: &Relation<Fr>, tau: Fr) -> Result<QapTauEval> {
+        rel.check_in_shape(params)?;
+        let d_deg = self.all_pts.len();
+        let n_cols = params.n_vars + 1;
+        let rho_idx = n_cols;
+
+        let mut diffs: Vec<Fr> = self.all_pts.iter().map(|&pt| tau - pt).collect();
+        if diffs.iter().any(|d| d.is_zero()) {
+            return Err(PraxisError::EncryptionError(
+                "tau coincides with a QAP domain point".into(),
+            ));
+        }
+        let mut w_tau = Fr::one();
+        for &d in &diffs {
+            w_tau *= d;
+        }
+        let mut z0_tau = diffs[rho_idx];
+        for &d in &diffs[0..n_cols] {
+            z0_tau *= d;
+        }
+        let tau_minus_rho = diffs[rho_idx];
+
+        // Batch-invert all (tau - x_k) in one inversion!
+        batch_inversion(&mut diffs);
+        let l_vals: Vec<Fr> = (0..d_deg)
+            .map(|k| w_tau * self.bary_weights[k] * diffs[k])
+            .collect();
+        let z_tau = w_tau * diffs[rho_idx];
+        let l_rho_tau = l_vals[rho_idx];
+
+        let mut a_tau = vec![Fr::zero(); n_cols];
+        let mut b_tau = vec![Fr::zero(); n_cols];
+
+        // Column points j = 0..=N
+        for j in 0..n_cols {
+            let lj = l_vals[j];
+            if j > 0 {
+                a_tau[j] += lj;
+                a_tau[0] -= lj;
+            }
+            b_tau[j] += lj;
+        }
+
+        // rho point
+        a_tau[0] += l_rho_tau;
+        b_tau[0] += l_rho_tau;
+
+        // Gate points (sparse single pass!)
+        for t in 0..params.gates_max {
+            let gate = &rel.gates[t];
+            for j in 0..params.u {
+                let k = rho_idx + 1 + t * params.u + j;
+                let lk = l_vals[k];
+                let z0d = self.z0_gate[t][j];
+                if j == 0 {
+                    a_tau[0] += z0d * lk;
+                    for &(i, c) in &gate.linear {
+                        b_tau[i] -= c * lk;
+                    }
+                } else {
+                    let f = j - 1;
+                    if f < gate.products() {
+                        let scale_a = z0d * lk;
+                        for &(i, c) in &gate.left[f] {
+                            a_tau[i] += c * scale_a;
+                        }
+                        for &(i, c) in &gate.right[f] {
+                            b_tau[i] += c * lk;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(QapTauEval {
+            a_tau,
+            b_tau,
+            z0_tau,
+            z_tau,
+            l_rho_tau,
+            tau_minus_rho,
+        })
+    }
+
+    /// Compute `(hk, ho, R)` for an honest witness `x` directly from `SparseQap`
+    /// (interpolating only `Ax`, `Bx`, `L_rho`, and `R` instead of all `2*(N+1)` polynomials).
+    pub fn honest_quot(
+        &self,
+        params: &Params,
+        rel: &Relation<Fr>,
+        x: &[Fr],
+    ) -> Result<HonestQuotient> {
+        if !rel.is_witness(x) {
+            return Err(PraxisError::InvalidWitness(
+                "x does not satisfy relation Sat".into(),
+            ));
+        }
+        let d_deg = self.all_pts.len();
+        let n_cols = params.n_vars + 1;
+        let rho_idx = n_cols;
+
+        // 1. Evaluate Ax, Bx on all D points, and R on the gate points
+        let mut ax_vals = vec![Fr::zero(); d_deg];
+        let mut bx_vals = vec![Fr::zero(); d_deg];
+        for j in 0..n_cols {
+            ax_vals[j] = if j == 0 { Fr::zero() } else { x[j] - x[0] };
+            bx_vals[j] = x[j];
+        }
+        ax_vals[rho_idx] = x[0];
+        bx_vals[rho_idx] = x[0];
+
+        let n_gate_pts = params.gates_max * params.u;
+        let mut gate_pts = Vec::with_capacity(n_gate_pts);
+        let mut r_vals = Vec::with_capacity(n_gate_pts);
+        for t in 0..params.gates_max {
+            let gate = &rel.gates[t];
+            for j in 0..params.u {
+                let k = rho_idx + 1 + t * params.u + j;
+                let z0d = self.z0_gate[t][j];
+                gate_pts.push(self.all_pts[k]);
+                if j == 0 {
+                    let lin = dot_sparse(&gate.linear, x);
+                    ax_vals[k] = z0d * x[0];
+                    bx_vals[k] = -lin;
+                    r_vals.push(-(x[0] * lin));
+                } else {
+                    let f = j - 1;
+                    if f < gate.products() {
+                        let lv = dot_sparse(&gate.left[f], x);
+                        let rv = dot_sparse(&gate.right[f], x);
+                        ax_vals[k] = z0d * lv;
+                        bx_vals[k] = rv;
+                        r_vals.push(lv * rv);
+                    } else {
+                        r_vals.push(Fr::zero());
+                    }
+                }
+            }
+        }
+
+        // 2. Interpolate R on gate_pts, and Ax, Bx on all_pts using precomputed w_all & bary_weights
+        let r = lagrange_interpolate(&gate_pts, &r_vals);
+        for (k, &c) in r.coeffs.iter().enumerate() {
+            if k % params.u == 0 && !c.is_zero() {
+                return Err(PraxisError::DecryptionError(format!(
+                    "AllowedRem violated at k={k}"
+                )));
+            }
+        }
+
+        let ax = self.interpolate_on_all_pts(&ax_vals);
+        let bx = self.interpolate_on_all_pts(&bx_vals);
+
+        let (q_rho, _) = poly_div_linear(&self.w_all, self.all_pts[rho_idx]);
+        let l_rho = poly_scale(&q_rho, self.bary_weights[rho_idx]);
+
+        let ax_bx = &ax * &bx;
+        let z0_r = &self.z0 * &r;
+        let num_o = &ax_bx - &z0_r;
+        let (ho, rem_o) = poly_div_rem(&num_o, &self.z);
+        if !rem_o.is_zero() {
+            return Err(PraxisError::DecryptionError(
+                "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+            ));
+        }
+
+        let num_k = &num_o - &l_rho;
+        let (hk, rem_k) = poly_div_rem(&num_k, &self.w_all);
+        if !rem_k.is_zero() {
+            return Err(PraxisError::DecryptionError(
+                "SparseQap::honest_quot: Z*(X-rho) does not divide Ax*Bx - L_rho - Z0*R".into(),
+            ));
+        }
+
+        Ok(HonestQuotient { hk, ho, r })
+    }
+
+    fn interpolate_on_all_pts(&self, vals: &[Fr]) -> DensePolynomial<Fr> {
+        let d_deg = self.all_pts.len();
+        let acc: Vec<Fr> = (0..d_deg)
+            .into_par_iter()
+            .filter(|&k| !vals[k].is_zero())
+            .fold(
+                || vec![Fr::zero(); d_deg],
+                |mut local, k| {
+                    let (q_k, _) = poly_div_linear(&self.w_all, self.all_pts[k]);
+                    let scale = vals[k] * self.bary_weights[k];
+                    for (i, &c) in q_k.coeffs.iter().enumerate() {
+                        local[i] += scale * c;
+                    }
+                    local
+                },
+            )
+            .reduce(
+                || vec![Fr::zero(); d_deg],
+                |mut a, b| {
+                    for (dst, src) in a.iter_mut().zip(b) {
+                        *dst += src;
+                    }
+                    a
+                },
+            );
+        DensePolynomial::from_coefficients_vec(acc)
+    }
+}
+
 /// Return coefficient `k` of a polynomial (0 if `k >= coeffs.len()`).
 pub fn poly_coeff(p: &DensePolynomial<Fr>, k: usize) -> Fr {
     p.coeffs.get(k).copied().unwrap_or_else(Fr::zero)
@@ -411,8 +711,8 @@ pub fn poly_derivative(p: &DensePolynomial<Fr>) -> DensePolynomial<Fr> {
         return DensePolynomial::zero();
     }
     let mut coeffs = Vec::with_capacity(p.coeffs.len() - 1);
-    for i in 1..p.coeffs.len() {
-        coeffs.push(p.coeffs[i] * Fr::from(i as u64));
+    for (i, &c) in p.coeffs.iter().enumerate().skip(1) {
+        coeffs.push(c * Fr::from(i as u64));
     }
     DensePolynomial::from_coefficients_vec(coeffs)
 }
@@ -506,8 +806,8 @@ pub fn poly_div_rem(
         let factor = c * b_lead_inv;
         let shift = i - b_deg;
         q[shift] = factor;
-        for j in 0..=b_deg {
-            rem[shift + j] -= factor * b.coeffs[j];
+        for (j, &bj) in b.coeffs.iter().enumerate().take(b_deg + 1) {
+            rem[shift + j] -= factor * bj;
         }
     }
 
@@ -515,4 +815,44 @@ pub fn poly_div_rem(
         DensePolynomial::from_coefficients_vec(q),
         DensePolynomial::from_coefficients_vec(rem),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_qap_matches_dense_qap_exactly() {
+        let params = Params::toy_bn254();
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+        rel.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
+        rel.gates[0].linear = vec![(3, Fr::one())];
+        rel.gates[1].linear = vec![
+            (0, -Fr::one()),
+            (1, Fr::one()),
+            (2, Fr::one()),
+            (4, -Fr::one()),
+        ];
+        let x = Relation::<Fr>::witness_from_bits(&[true, false, false, false]);
+
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        let dense = QapData::from_relation(&params, pts.clone(), &rel).unwrap();
+        let sparse = SparseQap::new(&params, pts).unwrap();
+
+        let tau = Fr::from(999_999u64);
+        let ev = sparse.eval_at_tau(&params, &rel, tau).unwrap();
+        for i in 0..=params.n_vars {
+            assert_eq!(ev.a_tau[i], dense.a_polys[i].evaluate(&tau), "A_{i}(tau)");
+            assert_eq!(ev.b_tau[i], dense.b_polys[i].evaluate(&tau), "B_{i}(tau)");
+        }
+        assert_eq!(ev.z0_tau, dense.z0.evaluate(&tau));
+        assert_eq!(ev.z_tau, dense.z.evaluate(&tau));
+        assert_eq!(ev.l_rho_tau, dense.l_rho.evaluate(&tau));
+
+        let q_dense = dense.honest_quot(&params, &rel, &x).unwrap();
+        let q_sparse = sparse.honest_quot(&params, &rel, &x).unwrap();
+        assert_eq!(q_dense.hk, q_sparse.hk);
+        assert_eq!(q_dense.ho, q_sparse.ho);
+        assert_eq!(q_dense.r, q_sparse.r);
+    }
 }

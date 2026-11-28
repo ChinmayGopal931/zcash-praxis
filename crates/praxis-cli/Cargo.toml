@@ -1,0 +1,20 @@
+[package]
+name = "praxis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for Zcash Ironwood Praxis witness encryption, Groth16 verifier compilation, and streaming ciphertexts"
+
+[[bin]]
+name = "zcash-praxis"
+path = "src/main.rs"
+
+[dependencies]
+praxis-core = { path = "../praxis-core" }
+praxis-ironwood = { path = "../praxis-ironwood" }
+ark-bn254.workspace = true
+ark-ff.workspace = true
+group.workspace = true
+pasta_curves.workspace = true
+rand.workspace = true
+serde_json.workspace = true

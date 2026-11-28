@@ -23,7 +23,13 @@ pub fn honest_tie_scalars(
     let poly_u: Vec<Fr> = (0..n).map(|k| weights.uw(k)).collect();
     // polyV scalar coefficients: Vw[k/2] for even k, 0 for odd k
     let poly_v: Vec<Fr> = (0..n)
-        .map(|k| if k % 2 == 0 { weights.vw(k / 2) } else { Fr::zero() })
+        .map(|k| {
+            if k % 2 == 0 {
+                weights.vw(k / 2)
+            } else {
+                Fr::zero()
+            }
+        })
         .collect();
 
     let sig_u_mp1 = sigma(beta, m + 1, &poly_u);
@@ -31,14 +37,16 @@ pub fn honest_tie_scalars(
     let sig_z_m = sigma(beta, m, &weights.z);
     let sig_z_mp1 = sigma(beta, m + 1, &weights.z);
 
-    let sub_vecs = |a: Vec<Fr>, b: Vec<Fr>| -> Vec<Fr> {
-        a.into_iter().zip(b).map(|(x, y)| x - y).collect()
-    };
+    let sub_vecs =
+        |a: Vec<Fr>, b: Vec<Fr>| -> Vec<Fr> { a.into_iter().zip(b).map(|(x, y)| x - y).collect() };
 
     // t1: polyU * sigma_m(z) - polyV * sigma_{m-1}(z)
     let t1 = sub_vecs(raw_mul(&poly_u, &sig_z_m), raw_mul(&poly_v, &sig_z_mm1));
     // t2: polyU * sigma_{m+1}(z) - sigma_{m+1}(polyU) * sigma_{m-1}(z)
-    let t2 = sub_vecs(raw_mul(&poly_u, &sig_z_mp1), raw_mul(&sig_u_mp1, &sig_z_mm1));
+    let t2 = sub_vecs(
+        raw_mul(&poly_u, &sig_z_mp1),
+        raw_mul(&sig_u_mp1, &sig_z_mm1),
+    );
     // t3: polyV * sigma_{m+1}(z) - sigma_{m+1}(polyU) * sigma_m(z)
     let t3 = sub_vecs(raw_mul(&poly_v, &sig_z_mp1), raw_mul(&sig_u_mp1, &sig_z_m));
 

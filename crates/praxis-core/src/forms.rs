@@ -14,13 +14,12 @@ pub fn rq_mul(a: &[Fr], b: &[Fr], d: usize) -> Rq {
     debug_assert_eq!(a.len(), d);
     debug_assert_eq!(b.len(), d);
     let mut out = vec![Fr::zero(); d];
-    for j in 0..d {
-        let aj = a[j];
+    for (j, &aj) in a.iter().enumerate().take(d) {
         if aj.is_zero() {
             continue;
         }
-        for k in 0..d {
-            let prod = aj * b[k];
+        for (k, &bk) in b.iter().enumerate().take(d) {
+            let prod = aj * bk;
             let s = j + k;
             if s < d {
                 out[s] += prod;
@@ -96,10 +95,10 @@ impl FormOracle for Blake3FormOracle {
 pub fn slot_poly(params: &Params, x: &[Fr], j: usize) -> Rq {
     let d = params.ring_d;
     let mut out = vec![Fr::zero(); d];
-    for s in 0..d {
+    for (s, slot) in out.iter_mut().enumerate().take(d) {
         let idx = 1 + d * j + s;
         if idx < params.n_vars + 1 {
-            out[s] = x[idx];
+            *slot = x[idx];
         }
     }
     out
@@ -181,10 +180,12 @@ mod tests {
         let a = oracle.sample_forms(&params, &seed);
         let v = expand_form_vecs(&params, &a);
 
-        let x: Vec<Fr> = (0..=params.n_vars).map(|i| Fr::from((i + 7) as u64)).collect();
-        for e in 0..params.n {
+        let x: Vec<Fr> = (0..=params.n_vars)
+            .map(|i| Fr::from((i + 7) as u64))
+            .collect();
+        for (e, ve) in v.iter().enumerate().take(params.n) {
             let via_phi = phi(&params, &a, e, &x);
-            let via_dot: Fr = v[e].iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
+            let via_dot: Fr = ve.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
             assert_eq!(via_phi, via_dot, "mismatch at form index e={e}");
         }
     }

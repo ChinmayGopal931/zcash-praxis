@@ -73,11 +73,7 @@ pub fn c_x(params: &Params, x: &[Fr]) -> i128 {
 ///
 /// Replaces Lean's naive linear scan `findT` (`Praxis/Dec.lean`) with `O(sqrt(max_abs))`
 /// group operations while guaranteeing exact agreement on `[-max_abs, max_abs]`.
-pub fn find_t_bsgs<B: BilinearGroups>(
-    target: &B::GT,
-    base: &B::GT,
-    max_abs: u64,
-) -> Option<i128>
+pub fn find_t_bsgs<B: BilinearGroups>(target: &B::GT, base: &B::GT, max_abs: u64) -> Option<i128>
 where
     B::GT: Eq + Hash,
 {
@@ -247,13 +243,140 @@ where
     None
 }
 
-/// Automatically select exact BSGS for small bounds (`<= 2^20`) or low-memory
-/// Pollard's Kangaroo for larger bounds.
-pub fn find_t_auto<B: BilinearGroups>(
+/// Multi-threaded Pollard's Kangaroo discrete-log search using `num_threads` parallel
+/// walkers sharing a synchronized distinguished-point table.
+pub fn find_t_kangaroo_parallel<B: BilinearGroups>(
     target: &B::GT,
     base: &B::GT,
     max_abs: u128,
+    num_threads: usize,
 ) -> Option<i128>
+where
+    B::GT: Eq + Hash + Send + Sync,
+{
+    if num_threads <= 1 || max_abs <= 1_000 {
+        return find_t_kangaroo::<B>(target, base, max_abs);
+    }
+    if B::gt_is_zero(base) {
+        return if B::gt_is_zero(target) { Some(0) } else { None };
+    }
+    if B::gt_is_zero(target) {
+        return Some(0);
+    }
+
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let w = 2u128.saturating_mul(max_abs);
+    let shift = B::gt_scalar_mul(base, i128_to_fr(max_abs as i128));
+    let shifted = B::gt_add(target, &shift);
+
+    const NUM_JUMPS: usize = 32;
+    let sqrt_w = (w as f64).sqrt().max(4.0);
+    let mean_jump = (sqrt_w / 2.0).max(2.0) as u128;
+    let upper = (2 * mean_jump).max(4);
+
+    let mut jump_sizes = [0u128; NUM_JUMPS];
+    let mut jump_elems = Vec::with_capacity(NUM_JUMPS);
+    let mut xof = blake3::Hasher::new()
+        .update(b"zcash-praxis/kangaroo-jumps/v1")
+        .update(&w.to_le_bytes())
+        .finalize_xof();
+    let mut buf = [0u8; 16];
+    for (idx, slot) in jump_sizes.iter_mut().enumerate() {
+        let j = match idx {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => {
+                xof.fill(&mut buf);
+                1 + (u128::from_le_bytes(buf) % upper)
+            }
+        };
+        *slot = j;
+        jump_elems.push(B::gt_scalar_mul(base, i128_to_fr(j as i128)));
+    }
+
+    let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32).clamp(1, 20);
+    let dp_mask: u64 = (1u64 << dp_bits) - 1;
+    let max_steps_per_thread =
+        ((16.0 * sqrt_w / (num_threads as f64)).ceil() as u64).saturating_add(512);
+
+    let dps: Mutex<HashMap<B::GT, (bool, u128)>> = Mutex::new(HashMap::new());
+    let found_flag = AtomicBool::new(false);
+    let answer: Mutex<Option<i128>> = Mutex::new(None);
+
+    let half_threads = (num_threads / 2).max(1);
+    std::thread::scope(|s| {
+        for tid in 0..(2 * half_threads) {
+            let is_tame = tid % 2 == 0;
+            let k_idx = (tid / 2) as u128;
+            let dps = &dps;
+            let found_flag = &found_flag;
+            let answer = &answer;
+            let jump_elems = &jump_elems;
+            let shifted = &shifted;
+
+            s.spawn(move || {
+                // Stagger starting positions across threads so each walker explores a fresh trail.
+                let offset = k_idx.saturating_mul(mean_jump / (half_threads as u128 + 1) + 1);
+                let mut pos_or_dist = if is_tame {
+                    (w / 2).saturating_add(offset)
+                } else {
+                    offset
+                };
+                let mut pt = if is_tame {
+                    B::gt_scalar_mul(base, i128_to_fr(pos_or_dist as i128))
+                } else {
+                    B::gt_add(shifted, &B::gt_scalar_mul(base, i128_to_fr(offset as i128)))
+                };
+
+                for _ in 0..max_steps_per_thread {
+                    if found_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let fp = gt_fingerprint::<B>(&pt);
+                    if (fp & dp_mask) == 0 {
+                        let mut guard = dps.lock().unwrap();
+                        if let Some(&(other_tame, other_val)) = guard.get(&pt) {
+                            if other_tame != is_tame {
+                                let (tame_pos, wild_dist) = if is_tame {
+                                    (pos_or_dist, other_val)
+                                } else {
+                                    (other_val, pos_or_dist)
+                                };
+                                if tame_pos >= wild_dist {
+                                    let s_val = tame_pos - wild_dist;
+                                    if s_val <= w {
+                                        let t = (s_val as i128) - (max_abs as i128);
+                                        if B::gt_scalar_mul(base, i128_to_fr(t)) == *target {
+                                            *answer.lock().unwrap() = Some(t);
+                                            found_flag.store(true, Ordering::Relaxed);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            guard.insert(pt.clone(), (is_tame, pos_or_dist));
+                        }
+                    }
+                    let j = (fp as usize) & (NUM_JUMPS - 1);
+                    pos_or_dist = pos_or_dist.saturating_add(jump_sizes[j]);
+                    pt = B::gt_add(&pt, &jump_elems[j]);
+                }
+            });
+        }
+    });
+
+    answer.into_inner().unwrap()
+}
+
+/// Automatically select exact BSGS for small bounds (`<= 2^20`) or low-memory
+/// Pollard's Kangaroo for larger bounds.
+pub fn find_t_auto<B: BilinearGroups>(target: &B::GT, base: &B::GT, max_abs: u128) -> Option<i128>
 where
     B::GT: Eq + Hash,
 {
@@ -300,6 +423,17 @@ mod tests {
             let target = Bn254Groups::gt_scalar_mul(&base, i128_to_fr(t));
             let found = find_t_kangaroo::<Bn254Groups>(&target, &base, max_abs);
             assert_eq!(found, Some(t), "BN254 kangaroo failed at t={t}");
+        }
+    }
+
+    #[test]
+    fn parallel_kangaroo_finds_signed_offsets() {
+        let base = Fr::from(314159265u64);
+        let max_abs = 80_000u128;
+        for t in [-71_234i128, -99, 0, 65_432] {
+            let target = i128_to_fr(t) * base;
+            let found = find_t_kangaroo_parallel::<ExpGroups>(&target, &base, max_abs, 4);
+            assert_eq!(found, Some(t), "parallel kangaroo failed at t={t}");
         }
     }
 }

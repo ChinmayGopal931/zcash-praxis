@@ -238,7 +238,8 @@ impl Params {
                 "Params.Valid.rows_eq failed".into(),
             ));
         }
-        if self.n_vars > self.cols * self.ring_d || self.cols * self.ring_d >= self.n_vars + self.ring_d
+        if self.n_vars > self.cols * self.ring_d
+            || self.cols * self.ring_d >= self.n_vars + self.ring_d
         {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.cols_ge / cols_lt failed".into(),
@@ -428,12 +429,14 @@ mod tests {
     #[test]
     fn main_bn254_params_pass_validation() {
         let p = Params::main_bn254();
-        p.validate_bn254().expect("Params.main must satisfy Params.Valid + BetaLaws");
+        p.validate_bn254()
+            .expect("Params.main must satisfy Params.Valid + BetaLaws");
     }
 
     #[test]
     fn toy_bn254_params_pass_validation() {
         let p = Params::toy_bn254();
-        p.validate_bn254().expect("toy_bn254 must satisfy Params.Valid + BetaLaws");
+        p.validate_bn254()
+            .expect("toy_bn254 must satisfy Params.Valid + BetaLaws");
     }
 }

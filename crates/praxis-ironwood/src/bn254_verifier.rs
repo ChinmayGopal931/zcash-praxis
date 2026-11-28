@@ -170,10 +170,10 @@ impl NonNativeFqVar {
     pub fn enforce_const(&self, b: &mut BooleanRelationBuilder, expected: Fq) {
         let raw = fq_to_limbs(expected);
         // Limb-by-limb exact equality takes 4 tiny linear gates (or 1 gate if < q, since each limb < 2^64 << q).
-        for idx in 0..4 {
+        for (idx, &limb_val) in raw.iter().enumerate() {
             let mut g = Gate::empty();
             g.linear = self.limb_form(idx);
-            g.linear.push((0, -Fr::from(raw[idx])));
+            g.linear.push((0, -Fr::from(limb_val)));
             b.push_gate(g);
         }
     }
@@ -333,7 +333,7 @@ impl NonNativeFqVar {
         let mut prev_carry_val: i128 = 0;
         let mut prev_carry_bits: Option<Vec<BitVar>> = None;
 
-        for t in 0..4 {
+        for (t, &rl_t) in rl.iter().enumerate() {
             // Compute exact integer S_t in i128? Note 4 * 2^128 could overflow i128!
             // Compute exact carry_t using u128 positive & negative accumulators cleanly:
             let mut pos_hi: u128 = 0;
@@ -354,7 +354,7 @@ impl NonNativeFqVar {
                 add_u128(&mut pos_hi, &mut pos_lo, (xl[i] as u128) * (yl[j] as u128));
                 add_u128(&mut neg_hi, &mut neg_lo, (kl[i] as u128) * (pl[j] as u128));
             }
-            add_u128(&mut neg_hi, &mut neg_lo, rl[t] as u128);
+            add_u128(&mut neg_hi, &mut neg_lo, rl_t as u128);
             if prev_carry_val >= 0 {
                 add_u128(&mut pos_hi, &mut pos_lo, prev_carry_val as u128);
             } else {
@@ -388,10 +388,10 @@ impl NonNativeFqVar {
                 g.add_product(x.limb_form(i), y.limb_form(j));
             }
             // Linear RHS:
-            for i in 0..=t {
+            for (i, ki_bits) in k_limbs.iter().enumerate().take(t + 1) {
                 let j = t - i;
                 let pj = Fr::from(pl[j]);
-                for (w, c) in limb_form_vec(&k_limbs[i]) {
+                for (w, c) in limb_form_vec(ki_bits) {
                     g.linear.push((w, c * pj));
                 }
             }
@@ -649,7 +649,8 @@ mod tests {
         let rho = pallas::Base::from(88u64);
         let rseed = pallas::Base::from(99u64);
         let (_pk, pkg) =
-            prove_ironwood_action_groth16(action_pub, 100_000, &nk, &rho, &rseed, &mut rng).unwrap();
+            prove_ironwood_action_groth16(action_pub, 100_000, &nk, &rho, &rseed, &mut rng)
+                .unwrap();
         assert!(pkg.verify().unwrap());
 
         // Compile A, B, C on-curve checks into a Praxis Relation and verify satisfaction!

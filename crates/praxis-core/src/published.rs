@@ -57,15 +57,48 @@ pub enum G1Idx {
 /// All `G2` ciphertext indices, mirroring `Praxis.G2Idx` (`Praxis/Published.lean`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum G2Idx {
-    R1 { sector: Sector, leg: Leg, j: usize },
-    R2 { sector: Sector, leg: Leg, j: usize },
-    TotR1 { sector: Sector, leg: Leg },
-    TotR2 { sector: Sector, leg: Leg },
-    Qb { sector: Sector, cell: Cell, j: usize },
-    Rb { sector: Sector, cell: Cell, j: usize },
-    Sc { sector: Sector, leg: Leg },
-    Gb { sector: Sector, cross: CrossIdx, e: usize },
-    Gm { sector: Sector, tie: TieIdx, e: usize },
+    R1 {
+        sector: Sector,
+        leg: Leg,
+        j: usize,
+    },
+    R2 {
+        sector: Sector,
+        leg: Leg,
+        j: usize,
+    },
+    TotR1 {
+        sector: Sector,
+        leg: Leg,
+    },
+    TotR2 {
+        sector: Sector,
+        leg: Leg,
+    },
+    Qb {
+        sector: Sector,
+        cell: Cell,
+        j: usize,
+    },
+    Rb {
+        sector: Sector,
+        cell: Cell,
+        j: usize,
+    },
+    Sc {
+        sector: Sector,
+        leg: Leg,
+    },
+    Gb {
+        sector: Sector,
+        cross: CrossIdx,
+        e: usize,
+    },
+    Gm {
+        sector: Sector,
+        tie: TieIdx,
+        e: usize,
+    },
 }
 
 /// Exact number of `G1` elements in a ciphertext, matching `Praxis.countG1`.

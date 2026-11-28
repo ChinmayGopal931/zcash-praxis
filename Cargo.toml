@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/praxis-core",
     "crates/praxis-ironwood",
+    "crates/praxis-cli",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ ff = "0.13"
 group = "0.13"
 pasta_curves = "0.5"
 rand = "0.8"
+rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

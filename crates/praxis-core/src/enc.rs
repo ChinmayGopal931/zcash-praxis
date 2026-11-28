@@ -11,9 +11,33 @@ use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::lam;
 use crate::params::Params;
 use crate::published::{CrossIdx, Sector, count_g1, count_g2};
-use crate::qap::QapData;
+use crate::qap::{QapData, SparseQap};
 use crate::relation::Relation;
 use crate::search::SearchSample;
+
+/// Scalable public parameters backed by `SparseQap` (`O(D)` memory instead of `O(N * D)`).
+#[derive(Clone, Debug)]
+pub struct SparsePublicParams {
+    pub params: Params,
+    pub relation: Relation<Fr>,
+    pub qap: SparseQap,
+    pub beta: Fr,
+}
+
+impl SparsePublicParams {
+    pub fn setup(params: Params, relation: Relation<Fr>, qap: SparseQap) -> Result<Self> {
+        params.validate_bn254()?;
+        relation.check_in_shape(&params)?;
+        qap.points.check_admissible(&params)?;
+        let beta = params.beta_fr()?;
+        Ok(Self {
+            params,
+            relation,
+            qap,
+            beta,
+        })
+    }
+}
 
 /// Public parameters `pp = (S, qap)`, mirroring `Praxis.PublicParams` (`Praxis/Enc.lean`).
 #[derive(Clone, Debug)]
@@ -133,15 +157,76 @@ impl Coins {
         coins
     }
 
-    /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`).
-    pub fn check_valid(&self, pp: &PublicParams) -> Result<()> {
+    /// Sample uniformly random valid coins satisfying `Praxis.ValidCoins` for `SparsePublicParams`.
+    pub fn sample_valid_sparse<R: Rng>(pp: &SparsePublicParams, rng: &mut R) -> Self {
         let p = &pp.params;
+        let all_pts = &pp.qap.all_pts;
+        let y: Vec<Fr> = (0..=p.n_vars).map(|_| Fr::rand(rng)).collect();
+        let search = SearchSample::random(p, rng);
+
+        let sample_nonzero = |rng: &mut R| -> Fr {
+            loop {
+                let v = Fr::rand(rng);
+                if !v.is_zero() {
+                    return v;
+                }
+            }
+        };
+
+        let tau = loop {
+            let cand = Fr::rand(rng);
+            if !all_pts.contains(&cand) {
+                break cand;
+            }
+        };
+
+        let beta2 = pp.beta.square();
+        let mut forbidden_eps = Vec::with_capacity(p.k1 + 1);
+        forbidden_eps.push(Fr::zero());
+        let mut cur = Fr::one();
+        for _ in 0..p.k1 {
+            forbidden_eps.push(-cur.inverse().expect("beta != 0"));
+            cur *= beta2;
+        }
+        let eps = loop {
+            let cand = Fr::rand(rng);
+            if !forbidden_eps.contains(&cand) {
+                break cand;
+            }
+        };
+
+        Self {
+            y,
+            search,
+            s: ScalarCoins {
+                tau,
+                om12: Fr::rand(rng),
+                om22: sample_nonzero(rng),
+                zeta: sample_nonzero(rng),
+                zeta_p: sample_nonzero(rng),
+                zeta4: sample_nonzero(rng),
+                pi: sample_nonzero(rng),
+                b_e: sample_nonzero(rng),
+                b_o: sample_nonzero(rng),
+                b_v: sample_nonzero(rng),
+                c1: sample_nonzero(rng),
+                c2: sample_nonzero(rng),
+                c3: sample_nonzero(rng),
+                u: sample_nonzero(rng),
+                alpha: sample_nonzero(rng),
+                eps,
+            },
+        }
+    }
+
+    /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`).
+    pub fn check_valid_against(&self, p: &Params, beta: Fr, all_pts: &[Fr]) -> Result<()> {
         if self.y.len() != p.n_vars + 1 || self.search.w.len() != p.n_vars {
             return Err(PraxisError::EncryptionError(
                 "coin vector lengths do not match Params".into(),
             ));
         }
-        if pp.qap.points.all_points().contains(&self.s.tau) {
+        if all_pts.contains(&self.s.tau) {
             return Err(PraxisError::EncryptionError(
                 "ValidCoins failed: tau is in QAP domain".into(),
             ));
@@ -167,7 +252,7 @@ impl Coins {
                 "ValidCoins failed: unit scalar coin is zero".into(),
             ));
         }
-        let beta2 = pp.beta.square();
+        let beta2 = beta.square();
         let mut cur = Fr::one();
         for _ in 0..p.k1 {
             if self.s.eps == -cur.inverse().expect("beta != 0") {
@@ -178,6 +263,11 @@ impl Coins {
             cur *= beta2;
         }
         Ok(())
+    }
+
+    /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`).
+    pub fn check_valid(&self, pp: &PublicParams) -> Result<()> {
+        self.check_valid_against(&pp.params, pp.beta, &pp.qap.points.all_points())
     }
 }
 
@@ -262,12 +352,16 @@ impl<B: BilinearGroups> Ciphertext<B> {
     }
 }
 
-fn pi_at(pp: &PublicParams, c: &Coins, k1: usize) -> Fr {
-    let theta_at = pp.beta.pow([(2 * k1) as u64]);
+pub(crate) fn pi_at_raw(beta: Fr, c: &Coins, k1: usize) -> Fr {
+    let theta_at = beta.pow([(2 * k1) as u64]);
     c.s.pi * c.s.u.pow([(2 * k1) as u64]) * (Fr::one() + c.s.eps * theta_at)
 }
 
-fn b_of(c: &Coins, kind: LegKind) -> Fr {
+fn pi_at(pp: &PublicParams, c: &Coins, k1: usize) -> Fr {
+    pi_at_raw(pp.beta, c, k1)
+}
+
+pub(crate) fn b_of(c: &Coins, kind: LegKind) -> Fr {
     match kind {
         LegKind::E => c.s.b_e,
         LegKind::O => c.s.b_o,
@@ -275,15 +369,23 @@ fn b_of(c: &Coins, kind: LegKind) -> Fr {
     }
 }
 
+pub(crate) fn leg_scale_raw(params: &Params, c: &Coins, leg: Leg) -> Fr {
+    b_of(c, leg.kind) * c.s.u.pow([leg.exp(params) as u64])
+}
+
 fn leg_scale(pp: &PublicParams, c: &Coins, leg: Leg) -> Fr {
-    b_of(c, leg.kind) * c.s.u.pow([leg.exp(&pp.params) as u64])
+    leg_scale_raw(&pp.params, c, leg)
+}
+
+pub(crate) fn gamma_cell_raw(params: &Params, beta: Fr, c: &Coins, cell: Cell) -> Fr {
+    pi_at_raw(beta, c, cell.k1) * leg_scale_raw(params, c, cell.leg)
 }
 
 fn gamma_cell(pp: &PublicParams, c: &Coins, cell: Cell) -> Fr {
-    pi_at(pp, c, cell.k1) * leg_scale(pp, c, cell.leg)
+    gamma_cell_raw(&pp.params, pp.beta, c, cell)
 }
 
-fn cross_val(c: &Coins, cross: CrossIdx) -> Fr {
+pub(crate) fn cross_val(c: &Coins, cross: CrossIdx) -> Fr {
     match cross {
         CrossIdx::C1Eps => c.s.c1 * c.s.eps,
         CrossIdx::C2Eps => c.s.c2 * c.s.eps,
@@ -293,7 +395,7 @@ fn cross_val(c: &Coins, cross: CrossIdx) -> Fr {
     }
 }
 
-fn c_tie(c: &Coins, tie: TieIdx) -> Fr {
+pub(crate) fn c_tie(c: &Coins, tie: TieIdx) -> Fr {
     match tie {
         TieIdx::T1 => c.s.c1,
         TieIdx::T2 => c.s.c2,
@@ -321,8 +423,18 @@ pub fn encrypt_with_coins<B: BilinearGroups, H: FormOracle, K: Kdf>(
 
     // 2. Precompute QAP evaluations at tau
     let tau = coins.s.tau;
-    let a_tau: Vec<Fr> = pp.qap.a_polys.iter().map(|poly| poly.evaluate(&tau)).collect();
-    let b_tau: Vec<Fr> = pp.qap.b_polys.iter().map(|poly| poly.evaluate(&tau)).collect();
+    let a_tau: Vec<Fr> = pp
+        .qap
+        .a_polys
+        .iter()
+        .map(|poly| poly.evaluate(&tau))
+        .collect();
+    let b_tau: Vec<Fr> = pp
+        .qap
+        .b_polys
+        .iter()
+        .map(|poly| poly.evaluate(&tau))
+        .collect();
     let z0_tau = pp.qap.z0.evaluate(&tau);
     let l_rho_tau = pp.qap.l_rho.evaluate(&tau);
 
@@ -349,9 +461,9 @@ pub fn encrypt_with_coins<B: BilinearGroups, H: FormOracle, K: Kdf>(
         let mut row2 = Vec::with_capacity(n_cols);
         let mut sum1 = Fr::zero();
         let mut sum2 = Fr::zero();
-        for i in 0..n_cols {
-            let e1 = pk1 * coins.y[i];
-            let e2 = pk1 * (coins.s.om12 * coins.y[i] + coins.s.om22 * a_tau[i]);
+        for (&yi, &ai) in coins.y.iter().zip(a_tau.iter()).take(n_cols) {
+            let e1 = pk1 * yi;
+            let e2 = pk1 * (coins.s.om12 * yi + coins.s.om22 * ai);
             sum1 += e1;
             sum2 += e2;
             row1.push(B::enc1(e1));
@@ -417,9 +529,7 @@ pub fn encrypt_with_coins<B: BilinearGroups, H: FormOracle, K: Kdf>(
 
         for j in 0..n_cols {
             let mask_j = match leg.kind {
-                LegKind::V => {
-                    ux * (coins.s.c3 * lam_bprime_u[j] - coins.s.c1 * lam_betam1_u[j])
-                }
+                LegKind::V => ux * (coins.s.c3 * lam_bprime_u[j] - coins.s.c1 * lam_betam1_u[j]),
                 LegKind::E | LegKind::O => {
                     ux * (coins.s.c1 * lam_neg_u[j] + coins.s.c2 * lam_bprime_u[j])
                         - (eps_inv * bp_ux)

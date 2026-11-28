@@ -18,16 +18,17 @@ pub mod stack;
 pub mod wire;
 
 pub use dec::decrypt;
-pub use enc::{Ciphertext, Coins, PublicParams, encrypt, encrypt_with_coins};
+pub use enc::{Ciphertext, Coins, PublicParams, SparsePublicParams, encrypt, encrypt_with_coins};
 pub use error::{PraxisError, Result};
 pub use forms::{Blake3FormOracle, FormOracle, Seed};
 pub use groups::{BilinearGroups, Bn254Groups, ExpGroups};
 pub use keys::{Blake3Kdf, Header, Kdf, Msg};
 pub use params::Params;
-pub use qap::{QapData, RowPoints};
+pub use qap::{QapData, QapTauEval, RowPoints, SparseQap};
 pub use relation::{Gate, Relation, SparseForm};
-pub use search::{find_t_auto, find_t_bsgs, find_t_kangaroo};
+pub use search::{find_t_auto, find_t_bsgs, find_t_kangaroo, find_t_kangaroo_parallel};
 pub use wire::{
+    decrypt_streaming_bn254, encrypt_streaming_bn254, encrypt_streaming_bn254_with_coins,
     params_fingerprint, read_ciphertext_bn254, wire_byte_len, write_ciphertext_bn254,
 };
 
@@ -67,10 +68,7 @@ mod tests {
         ];
 
         // Gate 2: (x1 + x3) * x4 = x2
-        rel.gates[2].add_product(
-            vec![(1, Fr::one()), (3, Fr::one())],
-            vec![(4, Fr::one())],
-        );
+        rel.gates[2].add_product(vec![(1, Fr::one()), (3, Fr::one())], vec![(4, Fr::one())]);
         rel.gates[2].linear = vec![(2, Fr::one())];
 
         let witness = Relation::<Fr>::witness_from_bits(&[true, false, false, false]);
@@ -92,9 +90,10 @@ mod tests {
             .unwrap();
         assert!(ct.check_counts(&params));
 
-        let recovered = decrypt::<ExpGroups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &witness)
-            .unwrap()
-            .expect("honest witness must decrypt");
+        let recovered =
+            decrypt::<ExpGroups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &witness)
+                .unwrap()
+                .expect("honest witness must decrypt");
         assert_eq!(recovered, msg);
     }
 
@@ -121,6 +120,9 @@ mod tests {
 
         // Wrong witness must be rejected
         let bad_witness = Relation::<Fr>::witness_from_bits(&[true, true, true, true]);
-        assert!(decrypt::<Bn254Groups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &bad_witness).is_err());
+        assert!(
+            decrypt::<Bn254Groups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &bad_witness)
+                .is_err()
+        );
     }
 }

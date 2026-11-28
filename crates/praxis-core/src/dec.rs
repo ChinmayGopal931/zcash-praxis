@@ -20,11 +20,7 @@ use crate::stack::honest_tie_scalars;
 ///
 /// Mirrors `Praxis.crossPoly` (`Praxis/Dec.lean`): every entry of `crossPoly v (honestStack v x)`
 /// is `cross_scalars[g][e] * x`.
-pub fn honest_cross_scalars(
-    params: &Params,
-    beta: Fr,
-    weights: &HonestWeights,
-) -> [Vec<Fr>; 5] {
+pub fn honest_cross_scalars(params: &Params, beta: Fr, weights: &HonestWeights) -> [Vec<Fr>; 5] {
     let n = params.n;
     let out_len = 2 * n - 1;
     let mut out: [Vec<Fr>; 5] = std::array::from_fn(|_| vec![Fr::zero(); out_len]);
@@ -61,7 +57,12 @@ pub fn honest_cross_scalars(
             // c1eps: + theta_c * shiftLam(-1, k)
             add_shift(&mut out[CrossIdx::C1Eps.index()], theta_c * w_c, neg_one, k);
             // c2eps: + theta_c * shiftLam(-beta, k)
-            add_shift(&mut out[CrossIdx::C2Eps.index()], theta_c * w_c, neg_beta, k);
+            add_shift(
+                &mut out[CrossIdx::C2Eps.index()],
+                theta_c * w_c,
+                neg_beta,
+                k,
+            );
             // c2div: - beta_leg_c * shiftLam(beta^(m-1), k)
             add_shift(
                 &mut out[CrossIdx::C2Div.index()],
@@ -86,7 +87,12 @@ pub fn honest_cross_scalars(
                 k,
             );
             // c3eps: + theta_c * shiftLam(-beta, k)
-            add_shift(&mut out[CrossIdx::C3Eps.index()], theta_c * w_c, neg_beta, k);
+            add_shift(
+                &mut out[CrossIdx::C3Eps.index()],
+                theta_c * w_c,
+                neg_beta,
+                k,
+            );
         }
     }
 
@@ -133,8 +139,16 @@ struct WitnessG1Proj<G1> {
 
 impl<G1> WitnessG1Proj<G1> {
     fn compute<B: BilinearGroups<G1 = G1>>(ct: &Ciphertext<B>, x: &[Fr]) -> Self {
-        let l1_x = ct.l1.iter().map(|row| combine_g1_by_x::<B>(row, x)).collect();
-        let l2_x = ct.l2.iter().map(|row| combine_g1_by_x::<B>(row, x)).collect();
+        let l1_x = ct
+            .l1
+            .iter()
+            .map(|row| combine_g1_by_x::<B>(row, x))
+            .collect();
+        let l2_x = ct
+            .l2
+            .iter()
+            .map(|row| combine_g1_by_x::<B>(row, x))
+            .collect();
         let gy_x = combine_g1_by_x::<B>(&ct.gy, x);
         Self { l1_x, l2_x, gy_x }
     }
@@ -144,6 +158,7 @@ impl<G1> WitnessG1Proj<G1> {
 /// and batched `multi_pairing`.
 ///
 /// Mathematically identical to `Praxis.evalComb` (`Praxis/Dec.lean`) with `sc = 0` and `key = 0`.
+#[allow(clippy::too_many_arguments)]
 pub fn eval_lambda_comb<B: BilinearGroups>(
     pp: &PublicParams,
     ct: &Ciphertext<B>,
@@ -186,8 +201,16 @@ fn eval_lambda_comb_with_proj<B: BilinearGroups>(
     let cells = cell_list(p);
 
     // Precompute G2 witness projections R1_x[leg_idx], R2_x[leg_idx]
-    let r1_x: Vec<B::G2> = sec.r1.iter().map(|row| combine_g2_by_x::<B>(row, x)).collect();
-    let r2_x: Vec<B::G2> = sec.r2.iter().map(|row| combine_g2_by_x::<B>(row, x)).collect();
+    let r1_x: Vec<B::G2> = sec
+        .r1
+        .iter()
+        .map(|row| combine_g2_by_x::<B>(row, x))
+        .collect();
+    let r2_x: Vec<B::G2> = sec
+        .r2
+        .iter()
+        .map(|row| combine_g2_by_x::<B>(row, x))
+        .collect();
 
     let mut g1_pairs: Vec<B::G1> = Vec::new();
     let mut g2_pairs: Vec<B::G2> = Vec::new();
@@ -211,66 +234,81 @@ fn eval_lambda_comb_with_proj<B: BilinearGroups>(
         g2_pairs.push(acc_r2);
     }
 
-    // 2. Subtract QP/QB term: - ∑_a pair(QP[a], ∑_{cl, j} h(cl)[a + E1*j] * QB[cl, j])
+    // 2. Subtract QP/QB term factored into ONLY `2 * Mq` pairings!
+    //    For key cell: h(cl) = w_key * hk; for all other cells: h(cl) = w(cl) * ho.
+    //    So ∑_{cl,a,j} h(cl)[a+E1*j] e(QP[a], QB[cl,j])
+    //      = ∑_j e(∑_a hk[a+E1*j] QP[a], w_key * QB[key,j])
+    //      + ∑_j e(∑_a ho[a+E1*j] QP[a], ∑_{cl!=key} w(cl) * QB[cl,j]).
     let w_key = weights.w_key();
-    for a in 0..p.e1 {
-        let mut acc_qb = B::g2_zero();
-        for (cl_idx, &cell) in cells.iter().enumerate() {
-            let (poly, scale) = if cell.is_key_cell() {
-                (&quot.hk, w_key)
-            } else {
-                (&quot.ho, cell.weight(p, weights))
-            };
-            if scale.is_zero() {
-                continue;
+    for j in 0..p.mq {
+        let mut hk_qp = B::g1_zero();
+        let mut ho_qp = B::g1_zero();
+        for a in 0..p.e1 {
+            let ck = poly_coeff(&quot.hk, a + p.e1 * j);
+            if !ck.is_zero() {
+                hk_qp = B::g1_add(&hk_qp, &B::g1_scalar_mul(&ct.qp[a], -ck));
             }
-            for j in 0..p.mq {
-                let c = scale * poly_coeff(poly, a + p.e1 * j);
-                if !c.is_zero() {
-                    acc_qb = B::g2_add(&acc_qb, &B::g2_scalar_mul(&sec.qb[cl_idx][j], -c));
+            let co = poly_coeff(&quot.ho, a + p.e1 * j);
+            if !co.is_zero() {
+                ho_qp = B::g1_add(&ho_qp, &B::g1_scalar_mul(&ct.qp[a], -co));
+            }
+        }
+        let mut qb_key = B::g2_zero();
+        let mut qb_other = B::g2_zero();
+        for (cl_idx, &cell) in cells.iter().enumerate() {
+            if cell.is_key_cell() {
+                if !w_key.is_zero() {
+                    qb_key = B::g2_add(&qb_key, &B::g2_scalar_mul(&sec.qb[cl_idx][j], w_key));
+                }
+            } else {
+                let w = cell.weight(p, weights);
+                if !w.is_zero() {
+                    qb_other = B::g2_add(&qb_other, &B::g2_scalar_mul(&sec.qb[cl_idx][j], w));
                 }
             }
         }
-        g1_pairs.push(ct.qp[a].clone());
-        g2_pairs.push(acc_qb);
+        g1_pairs.push(hk_qp);
+        g2_pairs.push(qb_key);
+        g1_pairs.push(ho_qp);
+        g2_pairs.push(qb_other);
     }
 
-    // 3. Subtract RP/RB term: - ∑_{a: !(U|a)} pair(RP[a], ∑_{cl, j} w(cl)*R[a + U*E1p*j] * RB[cl, j])
-    for a in 0..(p.u * p.e1p) {
-        if a % p.u == 0 {
-            continue;
-        }
-        let rp_a = ct.rp[a].as_ref().expect("RP present when !(U | a)");
-        let mut acc_rb = B::g2_zero();
-        for (cl_idx, &cell) in cells.iter().enumerate() {
-            let w = cell.weight(p, weights);
-            if w.is_zero() {
+    // 3. Subtract RP/RB term factored into ONLY `Wr` pairings!
+    //    For every cell, R(cl) = w(cl) * R.
+    for j in 0..p.wr {
+        let mut r_rp = B::g1_zero();
+        for a in 0..(p.u * p.e1p) {
+            if a % p.u == 0 {
                 continue;
             }
-            for j in 0..p.wr {
-                let c = w * poly_coeff(&quot.r, a + p.u * p.e1p * j);
-                if !c.is_zero() {
-                    acc_rb = B::g2_add(&acc_rb, &B::g2_scalar_mul(&sec.rb[cl_idx][j], -c));
-                }
+            let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
+            if !c.is_zero() {
+                let rp_a = ct.rp[a].as_ref().expect("RP present when !(U | a)");
+                r_rp = B::g1_add(&r_rp, &B::g1_scalar_mul(rp_a, -c));
             }
         }
-        g1_pairs.push(rp_a.clone());
-        g2_pairs.push(acc_rb);
+        let mut rb_sum = B::g2_zero();
+        for (cl_idx, &cell) in cells.iter().enumerate() {
+            let w = cell.weight(p, weights);
+            if !w.is_zero() {
+                rb_sum = B::g2_add(&rb_sum, &B::g2_scalar_mul(&sec.rb[cl_idx][j], w));
+            }
+        }
+        g1_pairs.push(r_rp);
+        g2_pairs.push(rb_sum);
     }
 
     // 4. Subtract GM (ties) + GB (cross) combined into a SINGLE pairing with GY_x!
     let mut acc_gy_g2 = B::g2_zero();
-    for s in 0..3 {
-        for e in 0..(p.n - 1) {
-            let c = tie_quot_scalars[s][e];
+    for (s, row) in tie_quot_scalars.iter().enumerate() {
+        for (e, &c) in row.iter().enumerate().take(p.n - 1) {
             if !c.is_zero() {
                 acc_gy_g2 = B::g2_add(&acc_gy_g2, &B::g2_scalar_mul(&sec.gm[s][e], -c));
             }
         }
     }
-    for g in 0..5 {
-        for e in 0..(2 * p.n - 1) {
-            let c = cross_scalars[g][e];
+    for (g, row) in cross_scalars.iter().enumerate() {
+        for (e, &c) in row.iter().enumerate().take(2 * p.n - 1) {
             if !c.is_zero() {
                 acc_gy_g2 = B::g2_add(&acc_gy_g2, &B::g2_scalar_mul(&sec.gb[g][e], -c));
             }
@@ -474,10 +512,10 @@ pub fn eval_lambda_comb_literal<B: BilinearGroups>(
     }
 
     // - ∑_{s, e, i} Q[s, e, i] * pair(GY[i], GM[s, e])
-    for s in 0..3 {
-        for e in 0..(p.n - 1) {
-            for i in 0..n_cols {
-                let c = tie_quot_scalars[s][e] * x[i];
+    for (s, row) in tie_quot_scalars.iter().enumerate() {
+        for (e, &tq) in row.iter().enumerate().take(p.n - 1) {
+            for (i, &xi) in x.iter().enumerate().take(n_cols) {
+                let c = tq * xi;
                 if !c.is_zero() {
                     let term = B::gt_scalar_mul(&B::pair(&ct.gy[i], &sec.gm[s][e]), c);
                     acc = B::gt_sub(&acc, &term);
@@ -487,10 +525,10 @@ pub fn eval_lambda_comb_literal<B: BilinearGroups>(
     }
 
     // - ∑_{g, e, i} X[g, e, i] * pair(GY[i], GB[g, e])
-    for g in 0..5 {
-        for e in 0..(2 * p.n - 1) {
-            for i in 0..n_cols {
-                let c = cross_scalars[g][e] * x[i];
+    for (g, row) in cross_scalars.iter().enumerate() {
+        for (e, &cs) in row.iter().enumerate().take(2 * p.n - 1) {
+            for (i, &xi) in x.iter().enumerate().take(n_cols) {
+                let c = cs * xi;
                 if !c.is_zero() {
                     let term = B::gt_scalar_mul(&B::pair(&ct.gy[i], &sec.gb[g][e]), c);
                     acc = B::gt_sub(&acc, &term);
@@ -533,8 +571,11 @@ mod tests {
         let cs = honest_cross_scalars(&params, pp.beta, &weights);
 
         for sector in Sector::ALL {
-            let fast = eval_lambda_comb::<ExpGroups>(&pp, &ct, sector, &x, &weights, &quot, &tq, &cs);
-            let lit = eval_lambda_comb_literal::<ExpGroups>(&pp, &ct, sector, &x, &weights, &quot, &tq, &cs);
+            let fast =
+                eval_lambda_comb::<ExpGroups>(&pp, &ct, sector, &x, &weights, &quot, &tq, &cs);
+            let lit = eval_lambda_comb_literal::<ExpGroups>(
+                &pp, &ct, sector, &x, &weights, &quot, &tq, &cs,
+            );
             assert_eq!(fast, lit, "factored vs literal mismatch in {sector:?}");
         }
     }

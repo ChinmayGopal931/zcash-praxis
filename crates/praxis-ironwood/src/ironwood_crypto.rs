@@ -5,13 +5,12 @@
 //! - `Zcash/Circuits/Ecc/MulFixed/Certs/{NullifierK,ValueCommitV,ValueCommitR,SpendAuthG}.lean`
 
 use ff::{Field, PrimeField};
-use pasta_curves::{
-    arithmetic::CurveAffine,
-    pallas,
-};
+use group::Group;
+use pasta_curves::{arithmetic::CurveAffine, pallas};
 
 use crate::poseidon_constants::{MDS_RAW, ROUND_CONSTANTS_RAW};
-use crate::types::IronwoodActionPublic;
+use crate::sinsemilla::{commit_ivk, compute_merkle_root, note_commit};
+use crate::types::{IronwoodActionPublic, MERKLE_DEPTH};
 
 /// Construct a `pallas::Base` element from 4 little-endian 64-bit limbs (`fromRaw` in `zcash/ironwood`).
 pub fn fp_from_raw(limbs: [u64; 4]) -> pallas::Base {
@@ -110,6 +109,22 @@ pub fn note_q() -> pallas::Point {
     )
 }
 
+/// Deployed Ironwood / Orchard `CommitIvkR` fixed base (`Certs/CommitIvkR.lean`).
+pub fn commit_ivk_r() -> pallas::Point {
+    pallas_point_from_dec(
+        "17022113834174368664964072539940476916905682548990455171271428285673934201112",
+        "18912017636736613471143674001158885358143653198146604093009134371854861983145",
+    )
+}
+
+/// Deployed Ironwood / Orchard `NoteCommitR` fixed base (`Certs/NoteCommitR.lean`).
+pub fn note_commit_r() -> pallas::Point {
+    pallas_point_from_dec(
+        "17502433695644481444785977856966854265310331039772160001849803703443502427667",
+        "27531606546556235994383748883097777001194017792923801570415255878186539366371",
+    )
+}
+
 #[inline]
 fn pow5(x: pallas::Base) -> pallas::Base {
     let x2 = x.square();
@@ -134,23 +149,23 @@ fn apply_mds(s: [pallas::Base; 3]) -> [pallas::Base; 3] {
 /// 4 full rounds -> 56 partial rounds (S-box on lane 0) -> 4 full rounds.
 pub fn poseidon_permute(mut state: [pallas::Base; 3]) -> [pallas::Base; 3] {
     // Rounds 0..4: full rounds
-    for r in 0..4 {
+    for rc in ROUND_CONSTANTS_RAW.iter().take(4) {
         for i in 0..3 {
-            state[i] = pow5(state[i] + fp_from_raw(ROUND_CONSTANTS_RAW[r][i]));
+            state[i] = pow5(state[i] + fp_from_raw(rc[i]));
         }
         state = apply_mds(state);
     }
     // Rounds 4..60: partial rounds (S-box on lane 0 only)
-    for r in 4..60 {
-        state[0] = pow5(state[0] + fp_from_raw(ROUND_CONSTANTS_RAW[r][0]));
-        state[1] += fp_from_raw(ROUND_CONSTANTS_RAW[r][1]);
-        state[2] += fp_from_raw(ROUND_CONSTANTS_RAW[r][2]);
+    for rc in ROUND_CONSTANTS_RAW.iter().take(60).skip(4) {
+        state[0] = pow5(state[0] + fp_from_raw(rc[0]));
+        state[1] += fp_from_raw(rc[1]);
+        state[2] += fp_from_raw(rc[2]);
         state = apply_mds(state);
     }
     // Rounds 60..64: full rounds
-    for r in 60..64 {
+    for rc in ROUND_CONSTANTS_RAW.iter().skip(60) {
         for i in 0..3 {
-            state[i] = pow5(state[i] + fp_from_raw(ROUND_CONSTANTS_RAW[r][i]));
+            state[i] = pow5(state[i] + fp_from_raw(rc[i]));
         }
         state = apply_mds(state);
     }
@@ -244,10 +259,231 @@ impl IronwoodActionCoreWitness {
     }
 }
 
+/// Complete Zcash Ironwood (NU6.3) Action witness satisfying every equation of
+/// `Zcash.Circuits.Action.ActionSpec` in `zcash/ironwood`:
+/// - `ValueCommit` (`cv_net`)
+/// - `CommitIvk` & diversified address derivation (`pkd_old = ivk • gd_old`)
+/// - `NoteCommit` for both spent note (`cm_old`) and created note (`cm_x` with `rho_new = nf_old`)
+/// - `Poseidon` (`P128Pow5T3`) nullifier derivation (`nf_old`)
+/// - `SpendAuth` (`rk = alpha • SpendAuthG + ak`)
+/// - Depth-32 Sinsemilla `MerkleCRH` path and dummy-spend anchor check (`v_old * (root - anchor) == 0`)
+/// - Spend/output enable flags and post-NU6.3 cross-address binding.
+#[derive(Clone, Debug)]
+pub struct FullIronwoodActionWitness {
+    pub v_old: u64,
+    pub v_new: u64,
+    pub rcv: pallas::Scalar,
+    pub ak: pallas::Point,
+    pub alpha: pallas::Scalar,
+    pub nk: pallas::Base,
+    pub rivk: pallas::Scalar,
+    pub gd_old: pallas::Point,
+    pub pkd_old: pallas::Point,
+    pub rho_old: pallas::Base,
+    pub psi_old: pallas::Base,
+    pub rcm_old: pallas::Scalar,
+    pub gd_new: pallas::Point,
+    pub pkd_new: pallas::Point,
+    pub psi_new: pallas::Base,
+    pub rcm_new: pallas::Scalar,
+    pub merkle_siblings: [pallas::Base; MERKLE_DEPTH],
+    pub merkle_position_bits: [bool; MERKLE_DEPTH],
+}
+
+impl FullIronwoodActionWitness {
+    /// Construct a deterministic, fully valid sample Ironwood (NU6.3) Action witness
+    /// (with matching diversified address when `same_address = true`, or distinct output
+    /// address when `same_address = false`).
+    pub fn sample(seed: u64, v_old: u64, v_new: u64, same_address: bool) -> Self {
+        let g = pallas::Point::generator();
+        let ak = g * pallas::Scalar::from(seed.wrapping_add(17));
+        let alpha = pallas::Scalar::from(seed.wrapping_add(43));
+        let nk = pallas::Base::from(seed.wrapping_add(111_222));
+        let rivk = pallas::Scalar::from(seed.wrapping_add(222_333));
+        let rcv = pallas::Scalar::from(seed.wrapping_add(987_654));
+
+        let ivk = commit_ivk(extract_p(&ak), nk, rivk).expect("sample CommitIvk defined");
+        let gd_old = g * pallas::Scalar::from(seed.wrapping_add(5));
+        let pkd_old = gd_old * base_to_scalar_mod_q(ivk);
+
+        let (gd_new, pkd_new) = if same_address {
+            (gd_old, pkd_old)
+        } else {
+            let gd2 = g * pallas::Scalar::from(seed.wrapping_add(19));
+            let pkd2 = gd2 * pallas::Scalar::from(seed.wrapping_add(23));
+            (gd2, pkd2)
+        };
+
+        let mut merkle_siblings = [pallas::Base::ZERO; MERKLE_DEPTH];
+        let mut merkle_position_bits = [false; MERKLE_DEPTH];
+        for i in 0..MERKLE_DEPTH {
+            merkle_siblings[i] = pallas::Base::from(seed.wrapping_add((i as u64 + 1) * 7919));
+            merkle_position_bits[i] = ((seed >> (i % 64)) ^ (i as u64)) & 1 == 1;
+        }
+
+        Self {
+            v_old,
+            v_new,
+            rcv,
+            ak,
+            alpha,
+            nk,
+            rivk,
+            gd_old,
+            pkd_old,
+            rho_old: pallas::Base::from(seed.wrapping_add(333_444)),
+            psi_old: pallas::Base::from(seed.wrapping_add(555_666)),
+            rcm_old: pallas::Scalar::from(seed.wrapping_add(777_888)),
+            gd_new,
+            pkd_new,
+            psi_new: pallas::Base::from(seed.wrapping_add(888_999)),
+            rcm_new: pallas::Scalar::from(seed.wrapping_add(999_111)),
+            merkle_siblings,
+            merkle_position_bits,
+        }
+    }
+
+    /// Derive the unique authentic `IronwoodActionPublic` implied by this witness.
+    pub fn derive_public(
+        &self,
+        enable_spends: bool,
+        enable_outputs: bool,
+    ) -> Option<IronwoodActionPublic> {
+        let cm_old = note_commit(
+            &self.gd_old,
+            &self.pkd_old,
+            self.v_old,
+            self.rho_old,
+            self.psi_old,
+            self.rcm_old,
+        )?;
+        let nf_old = derive_nullifier(self.nk, self.rho_old, self.psi_old, cm_old);
+        let cm_new = note_commit(
+            &self.gd_new,
+            &self.pkd_new,
+            self.v_new,
+            nf_old,
+            self.psi_new,
+            self.rcm_new,
+        )?;
+        let rt = compute_merkle_root(
+            extract_p(&cm_old),
+            &self.merkle_siblings,
+            &self.merkle_position_bits,
+        )?;
+        Some(IronwoodActionPublic {
+            rt,
+            cv_net: value_commit(self.v_old, self.v_new, self.rcv),
+            nf_old,
+            rk: spend_auth_rk(self.ak, self.alpha),
+            cm_x: extract_p(&cm_new),
+            enable_spends,
+            enable_outputs,
+        })
+    }
+
+    /// Verify every single conjunct of `Zcash.Circuits.Action.ActionSpec` (`Spec.lean`).
+    pub fn satisfies_full_action_spec(
+        &self,
+        public: &IronwoodActionPublic,
+        disable_cross_address: bool,
+    ) -> bool {
+        // 1. All witnessed points must be proper non-identity curve points.
+        for pt in [
+            &self.gd_old,
+            &self.ak,
+            &self.pkd_old,
+            &self.gd_new,
+            &self.pkd_new,
+        ] {
+            if bool::from(pt.is_identity()) {
+                return false;
+            }
+        }
+
+        // 2. Value-commitment integrity: cv_net = (v_old - v_new) • V + rcv • R
+        if value_commit(self.v_old, self.v_new, self.rcv) != public.cv_net {
+            return false;
+        }
+
+        // 3. Diversified-address integrity via Sinsemilla CommitIvk
+        let Some(ivk) = commit_ivk(extract_p(&self.ak), self.nk, self.rivk) else {
+            return false;
+        };
+        if self.pkd_old != self.gd_old * base_to_scalar_mod_q(ivk) {
+            return false;
+        }
+
+        // 4. Old note-commitment integrity via Sinsemilla NoteCommit
+        let Some(cm_old) = note_commit(
+            &self.gd_old,
+            &self.pkd_old,
+            self.v_old,
+            self.rho_old,
+            self.psi_old,
+            self.rcm_old,
+        ) else {
+            return false;
+        };
+
+        // 5. Nullifier integrity via P128Pow5T3 Poseidon
+        if derive_nullifier(self.nk, self.rho_old, self.psi_old, cm_old) != public.nf_old {
+            return false;
+        }
+
+        // 6. Spend authority: rk = alpha • SpendAuthG + ak
+        if spend_auth_rk(self.ak, self.alpha) != public.rk {
+            return false;
+        }
+
+        // 7. New note-commitment integrity with rho_new = nf_old
+        let Some(cm_new) = note_commit(
+            &self.gd_new,
+            &self.pkd_new,
+            self.v_new,
+            public.nf_old,
+            self.psi_new,
+            self.rcm_new,
+        ) else {
+            return false;
+        };
+        if extract_p(&cm_new) != public.cm_x {
+            return false;
+        }
+
+        // 8. Depth-32 Sinsemilla Merkle path & dummy-spend anchor check:
+        //    v_old * (root - anchor) == 0
+        let Some(root) = compute_merkle_root(
+            extract_p(&cm_old),
+            &self.merkle_siblings,
+            &self.merkle_position_bits,
+        ) else {
+            return false;
+        };
+        if self.v_old != 0 && root != public.rt {
+            return false;
+        }
+
+        // 9. Spend / output enable flags
+        if !public.enable_spends && self.v_old != 0 {
+            return false;
+        }
+        if !public.enable_outputs && self.v_new != 0 {
+            return false;
+        }
+
+        // 10. Post-NU6.3 cross-address binding
+        if disable_cross_address && (self.gd_old != self.gd_new || self.pkd_old != self.pkd_new) {
+            return false;
+        }
+
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use group::Group;
 
     #[test]
     fn deployed_ironwood_bases_are_on_pallas_and_non_identity() {
@@ -259,9 +495,53 @@ mod tests {
             merkle_q(),
             ivk_q(),
             note_q(),
+            commit_ivk_r(),
+            note_commit_r(),
         ] {
             assert!(!bool::from(pt.is_identity()));
         }
+    }
+
+    #[test]
+    fn full_ironwood_action_spec_verifies_and_catches_every_tamper() {
+        let wit = FullIronwoodActionWitness::sample(42, 120_000_000, 45_000_000, true);
+        let public = wit
+            .derive_public(true, true)
+            .expect("authentic Ironwood public inputs");
+
+        assert!(wit.satisfies_full_action_spec(&public, true));
+
+        // Tampering anchor fails when v_old > 0
+        let mut bad_anchor = public.clone();
+        bad_anchor.rt += pallas::Base::ONE;
+        assert!(!wit.satisfies_full_action_spec(&bad_anchor, true));
+
+        // Dummy spend (v_old == 0) bypasses anchor check per Spec.lean
+        let dummy_wit = FullIronwoodActionWitness::sample(7, 0, 0, true);
+        let mut dummy_pub = dummy_wit.derive_public(false, false).unwrap();
+        dummy_pub.rt += pallas::Base::ONE;
+        assert!(dummy_wit.satisfies_full_action_spec(&dummy_pub, true));
+
+        // Tampering cm_x fails new note commitment check
+        let mut bad_cmx = public.clone();
+        bad_cmx.cm_x += pallas::Base::ONE;
+        assert!(!wit.satisfies_full_action_spec(&bad_cmx, true));
+
+        // Tampering Merkle sibling fails root check
+        let mut bad_merkle = wit.clone();
+        bad_merkle.merkle_siblings[15] += pallas::Base::ONE;
+        assert!(!bad_merkle.satisfies_full_action_spec(&public, true));
+
+        // Cross-address action allowed when disable_cross_address=false, rejected when true
+        let cross_wit = FullIronwoodActionWitness::sample(99, 50_000, 20_000, false);
+        let cross_pub = cross_wit.derive_public(true, true).unwrap();
+        assert!(cross_wit.satisfies_full_action_spec(&cross_pub, false));
+        assert!(!cross_wit.satisfies_full_action_spec(&cross_pub, true));
+
+        // Disabling spends rejects v_old > 0
+        let mut no_spends = public.clone();
+        no_spends.enable_spends = false;
+        assert!(!wit.satisfies_full_action_spec(&no_spends, true));
     }
 
     #[test]

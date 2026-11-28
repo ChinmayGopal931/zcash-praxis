@@ -6,8 +6,11 @@
 pub mod bn254_verifier;
 pub mod compiler;
 pub mod groth16_bridge;
+pub mod groth16_pairing;
 pub mod ironwood_crypto;
 pub mod poseidon_constants;
+pub mod sinsemilla;
+pub mod sinsemilla_generators;
 pub mod types;
 
 pub use bn254_verifier::{
@@ -16,12 +19,22 @@ pub use bn254_verifier::{
 };
 pub use compiler::{BitVar, BooleanRelationBuilder};
 pub use groth16_bridge::{
-    IronwoodActionBindingCircuit, IronwoodGroth16Package, prove_ironwood_action_groth16,
+    IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,
+    prove_full_ironwood_action_groth16, prove_ironwood_action_groth16,
+};
+pub use groth16_pairing::{
+    FullGroth16VerifierMetrics, Groth16PairingWitness, NonNativeFq12Var, affine_miller_loop,
+    compile_full_groth16_pairing_verifier,
 };
 pub use ironwood_crypto::{
-    IronwoodActionCoreWitness, derive_nullifier, extract_p, ivk_q, merkle_q, note_q, nullifier_k,
-    poseidon_hash_2, poseidon_permute, spend_auth_g, spend_auth_rk, value_commit, value_commit_r,
-    value_commit_v,
+    FullIronwoodActionWitness, IronwoodActionCoreWitness, commit_ivk_r, derive_nullifier,
+    extract_p, ivk_q, merkle_q, note_commit_r, note_q, nullifier_k, poseidon_hash_2,
+    poseidon_permute, spend_auth_g, spend_auth_rk, value_commit, value_commit_r, value_commit_v,
+};
+pub use sinsemilla::{
+    SINSEMILLA_K, commit_ivk, commit_ivk_chunks, compute_merkle_root, incomplete_add,
+    merkle_chunks, merkle_crh, note_commit, note_commit_chunks, sinsemilla_hash,
+    sinsemilla_hash_to_point, sinsemilla_s, sinsemilla_step,
 };
 pub use types::{
     IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH,
@@ -132,5 +145,29 @@ mod tests {
             decrypt::<Bn254Groups, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &ct, &wrong_witness)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn full_ironwood_action_to_groth16_to_praxis_pairing_relation() {
+        let mut rng = StdRng::seed_from_u64(0x1204_A001);
+        let wit = FullIronwoodActionWitness::sample(1337, 250_000_000, 100_000_000, true);
+        let action_pub = wit
+            .derive_public(true, true)
+            .expect("full Ironwood action public derivation");
+        assert!(wit.satisfies_full_action_spec(&action_pub, true));
+
+        let (_pk, pkg) = prove_full_ironwood_action_groth16(action_pub, &wit, true, &mut rng)
+            .expect("full Ironwood Action Groth16 proving");
+        assert!(pkg.verify().expect("Groth16 verify"));
+
+        let (rel, praxis_wit, metrics) =
+            compile_full_groth16_pairing_verifier(&pkg).expect("compile full Groth16 verifier");
+        assert!(rel.is_witness(&praxis_wit));
+        assert!(metrics.num_vars > 0 && metrics.num_gates > 0);
+        assert!(metrics.max_products_per_gate <= 4);
+
+        let mut bad_wit = praxis_wit;
+        bad_wit[0] = Fr::from(1u64) - bad_wit[0];
+        assert!(!rel.is_witness(&bad_wit));
     }
 }

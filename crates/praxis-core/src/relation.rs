@@ -137,7 +137,12 @@ impl<F: Field> Relation<F> {
                     params.products_max
                 )));
             }
-            for form in g.left.iter().chain(g.right.iter()).chain(std::iter::once(&g.linear)) {
+            for form in g
+                .left
+                .iter()
+                .chain(g.right.iter())
+                .chain(std::iter::once(&g.linear))
+            {
                 for &(idx, _) in form {
                     if idx > self.n_vars {
                         return Err(PraxisError::InvalidRelationShape(format!(

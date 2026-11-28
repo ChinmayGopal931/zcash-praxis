@@ -114,6 +114,17 @@ impl BooleanRelationBuilder {
         self.gates.len()
     }
 
+    /// Finalize into an unpadded `Relation<Fr>` and Boolean witness vector `Vec<Fr>`
+    /// (useful for inspecting exact gate/variable counts before padding to a `Params`).
+    pub fn build_unpadded(self) -> (Relation<Fr>, Vec<Fr>) {
+        let rel = Relation {
+            n_vars: self.n_vars,
+            gates: self.gates,
+        };
+        let witness = Relation::<Fr>::witness_from_bits(&self.assignment);
+        (rel, witness)
+    }
+
     /// Finalize into a `Relation<Fr>` padded to `params`, and return `(relation, witness)`.
     pub fn build(self, params: &Params) -> Result<(Relation<Fr>, Vec<Fr>)> {
         if self.n_vars > params.n_vars {
