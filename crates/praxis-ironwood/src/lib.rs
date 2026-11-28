@@ -3,13 +3,25 @@
 //! Bridges Ironwood's Pasta/Pallas shielded pool types (aligned with `zcash/ironwood`)
 //! with Praxis witness encryption over BN254 (aligned with `psivesely/praxis-lean`).
 
+pub mod bn254_verifier;
 pub mod compiler;
 pub mod groth16_bridge;
+pub mod ironwood_crypto;
+pub mod poseidon_constants;
 pub mod types;
 
+pub use bn254_verifier::{
+    Bn254G1Var, Bn254G2Var, Groth16RelationSummary, NonNativeFq2Var, NonNativeFqVar,
+    compile_groth16_proof_curve_checks,
+};
 pub use compiler::{BitVar, BooleanRelationBuilder};
 pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodGroth16Package, prove_ironwood_action_groth16,
+};
+pub use ironwood_crypto::{
+    IronwoodActionCoreWitness, derive_nullifier, extract_p, ivk_q, merkle_q, note_q, nullifier_k,
+    poseidon_hash_2, poseidon_permute, spend_auth_g, spend_auth_rk, value_commit, value_commit_r,
+    value_commit_v,
 };
 pub use types::{
     IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH,

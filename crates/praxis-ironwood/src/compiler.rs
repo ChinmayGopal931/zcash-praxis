@@ -101,6 +101,11 @@ impl BooleanRelationBuilder {
         self.gates.push(g);
     }
 
+    /// Push a preconstructed raw `Gate<Fr>` directly onto the builder.
+    pub fn push_gate(&mut self, gate: Gate<Fr>) {
+        self.gates.push(gate);
+    }
+
     pub fn num_vars(&self) -> usize {
         self.n_vars
     }

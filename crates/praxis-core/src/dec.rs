@@ -12,7 +12,7 @@ use crate::kummer::HonestWeights;
 use crate::params::{Params, i128_to_fr};
 use crate::published::{CrossIdx, Sector};
 use crate::qap::{HonestQuotient, poly_coeff};
-use crate::search::{c_x, find_t_bsgs};
+use crate::search::{c_x, find_t_auto};
 use crate::stack::honest_tie_scalars;
 
 /// Compute the 5 scalar cross polynomials `cross_scalars[cross_idx][e]` (`e in 0..(2*n - 1)`)
@@ -332,11 +332,6 @@ where
             "x is not a valid witness for relation".into(),
         ));
     }
-    if p.t_bound > u64::MAX as u128 {
-        return Err(PraxisError::DecryptionError(
-            "t_bound exceeds u64::MAX for in-memory BSGS; use Pollard's Kangaroo for full Params.main".into(),
-        ));
-    }
 
     let form_mat = form_oracle.sample_forms(p, &ct.header.seed);
     let v = expand_form_vecs(p, &form_mat);
@@ -385,7 +380,7 @@ where
     let cx_psi1 = B::gt_scalar_mul(&psi1, cx_fr);
     let h_prime = B::gt_sub(&B::gt_sub(&lam1, &wk_gt), &cx_psi1);
 
-    let t_opt = find_t_bsgs::<B>(&h_prime, &psi1, p.t_bound as u64);
+    let t_opt = find_t_auto::<B>(&h_prime, &psi1, p.t_bound);
     let Some(t) = t_opt else {
         return Ok(None);
     };
@@ -398,4 +393,149 @@ where
     );
 
     Ok(Some(kdf.mask_msg::<B>(&key_gt, &ct.header.cm)))
+}
+
+/// Unfactored literal evaluation of `Praxis.evalComb` (`Praxis/Dec.lean`) directly mirroring
+/// the Lean 4 double/triple sums, used to cross-verify our fast rank-1 factored evaluator.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_lambda_comb_literal<B: BilinearGroups>(
+    pp: &PublicParams,
+    ct: &Ciphertext<B>,
+    sector: Sector,
+    x: &[Fr],
+    weights: &HonestWeights,
+    quot: &HonestQuotient,
+    tie_quot_scalars: &[Vec<Fr>; 3],
+    cross_scalars: &[Vec<Fr>; 5],
+) -> B::GT {
+    let p = &pp.params;
+    let sec = ct.sector(sector);
+    let legs = leg_list(p);
+    let cells = cell_list(p);
+    let n_cols = p.n_vars + 1;
+
+    let mut acc = B::gt_zero();
+
+    // + ∑_{cl, i, j} (w_cl * x_i * x_j) * (pair(L1[k1, i], R1[l, j]) + pair(L2[k1, i], R2[l, j]))
+    for k1 in 0..p.k1 {
+        for (l_idx, &leg) in legs.iter().enumerate() {
+            let cell = Cell { k1, leg };
+            let w = cell.weight(p, weights);
+            for i in 0..n_cols {
+                for j in 0..n_cols {
+                    let coeff = w * x[i] * x[j];
+                    if coeff.is_zero() {
+                        continue;
+                    }
+                    let p1 = B::pair(&ct.l1[k1][i], &sec.r1[l_idx][j]);
+                    let p2 = B::pair(&ct.l2[k1][i], &sec.r2[l_idx][j]);
+                    acc = B::gt_add(&acc, &B::gt_scalar_mul(&B::gt_add(&p1, &p2), coeff));
+                }
+            }
+        }
+    }
+
+    // - ∑_{cl, a, j} h(cl)[a + E1*j] * pair(QP[a], QB[cl, j])
+    let wk = weights.w_key();
+    for (cl_idx, &cell) in cells.iter().enumerate() {
+        let (poly, scale) = if cell.is_key_cell() {
+            (&quot.hk, wk)
+        } else {
+            (&quot.ho, cell.weight(p, weights))
+        };
+        for a in 0..p.e1 {
+            for j in 0..p.mq {
+                let c = scale * poly_coeff(poly, a + p.e1 * j);
+                if !c.is_zero() {
+                    let term = B::gt_scalar_mul(&B::pair(&ct.qp[a], &sec.qb[cl_idx][j]), c);
+                    acc = B::gt_sub(&acc, &term);
+                }
+            }
+        }
+    }
+
+    // - ∑_{cl, a, j} (if U | a then 0 else w_cl * R[a + U*E1p*j] * pair(RP[a], RB[cl, j]))
+    for (cl_idx, &cell) in cells.iter().enumerate() {
+        let w = cell.weight(p, weights);
+        for a in 0..(p.u * p.e1p) {
+            if a % p.u == 0 {
+                continue;
+            }
+            let rp_a = ct.rp[a].as_ref().unwrap();
+            for j in 0..p.wr {
+                let c = w * poly_coeff(&quot.r, a + p.u * p.e1p * j);
+                if !c.is_zero() {
+                    let term = B::gt_scalar_mul(&B::pair(rp_a, &sec.rb[cl_idx][j]), c);
+                    acc = B::gt_sub(&acc, &term);
+                }
+            }
+        }
+    }
+
+    // - ∑_{s, e, i} Q[s, e, i] * pair(GY[i], GM[s, e])
+    for s in 0..3 {
+        for e in 0..(p.n - 1) {
+            for i in 0..n_cols {
+                let c = tie_quot_scalars[s][e] * x[i];
+                if !c.is_zero() {
+                    let term = B::gt_scalar_mul(&B::pair(&ct.gy[i], &sec.gm[s][e]), c);
+                    acc = B::gt_sub(&acc, &term);
+                }
+            }
+        }
+    }
+
+    // - ∑_{g, e, i} X[g, e, i] * pair(GY[i], GB[g, e])
+    for g in 0..5 {
+        for e in 0..(2 * p.n - 1) {
+            for i in 0..n_cols {
+                let c = cross_scalars[g][e] * x[i];
+                if !c.is_zero() {
+                    let term = B::gt_scalar_mul(&B::pair(&ct.gy[i], &sec.gb[g][e]), c);
+                    acc = B::gt_sub(&acc, &term);
+                }
+            }
+        }
+    }
+
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Blake3FormOracle, Blake3Kdf, ExpGroups, QapData, Relation, RowPoints, encrypt};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn factored_eval_comb_matches_literal_lean_definition() {
+        let params = Params::toy_bn254();
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+        rel.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
+        rel.gates[0].linear = vec![(3, Fr::one())];
+        let x = Relation::<Fr>::witness_from_bits(&[true, true, true, false]);
+
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        let qap = QapData::from_relation(&params, pts, &rel).unwrap();
+        let pp = PublicParams::setup(params.clone(), rel, qap).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0xCAFE);
+        let msg = [0xABu8; 32];
+        let ct = encrypt::<ExpGroups, _, _, _>(&pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
+            .unwrap();
+
+        let fm = Blake3FormOracle.sample_forms(&params, &ct.header.seed);
+        let v = expand_form_vecs(&params, &fm);
+        let weights = HonestWeights::compute(&params, pp.beta, &v, &x);
+        let quot = pp.qap.honest_quot(&params, &pp.relation, &x).unwrap();
+        let (_, tq) = honest_tie_scalars(&params, pp.beta, &weights);
+        let cs = honest_cross_scalars(&params, pp.beta, &weights);
+
+        for sector in Sector::ALL {
+            let fast = eval_lambda_comb::<ExpGroups>(&pp, &ct, sector, &x, &weights, &quot, &tq, &cs);
+            let lit = eval_lambda_comb_literal::<ExpGroups>(&pp, &ct, sector, &x, &weights, &quot, &tq, &cs);
+            assert_eq!(fast, lit, "factored vs literal mismatch in {sector:?}");
+        }
+    }
 }

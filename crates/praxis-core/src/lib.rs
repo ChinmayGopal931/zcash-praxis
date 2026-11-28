@@ -15,6 +15,7 @@ pub mod qap;
 pub mod relation;
 pub mod search;
 pub mod stack;
+pub mod wire;
 
 pub use dec::decrypt;
 pub use enc::{Ciphertext, Coins, PublicParams, encrypt, encrypt_with_coins};
@@ -25,6 +26,10 @@ pub use keys::{Blake3Kdf, Header, Kdf, Msg};
 pub use params::Params;
 pub use qap::{QapData, RowPoints};
 pub use relation::{Gate, Relation, SparseForm};
+pub use search::{find_t_auto, find_t_bsgs, find_t_kangaroo};
+pub use wire::{
+    params_fingerprint, read_ciphertext_bn254, wire_byte_len, write_ciphertext_bn254,
+};
 
 #[cfg(test)]
 mod tests {

@@ -22,13 +22,14 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 | `praxis-core::forms` | Negacyclic ring `R_q = F_q[Y]/(Y^d + 1)`, `FormOracle` (`Blake3FormOracle`), `phi`, `expand_form_vecs` | `praxis-lean/Praxis/Forms.lean` |
 | `praxis-core::kummer` | Kummer field `F_q[X]/(X^n - c0)`, `sigma`, `kmul`, `Uw`, `Vw`, `lam` | `praxis-lean/Praxis/Kummer.lean` |
 | `praxis-core::grid`, `stack` | Grid `Leg`/`Cell` indexing, honest rank-1 `weight`, `w_key`, `tie_poly`/`tie_quot` | `praxis-lean/Praxis/Grid.lean`, `Stack.lean` |
-| `praxis-core::search` | Centered grid sampler (`centeredZ`/`centeredF`), exact `c_x`, Baby-Step Giant-Step `find_t_bsgs` | `praxis-lean/Praxis/Search.lean`, `Algebra/Definitions/Sampler.lean` |
+| `praxis-core::search` | Centered grid sampler (`centeredZ`/`centeredF`), exact `c_x`, Baby-Step Giant-Step `find_t_bsgs`, and low-memory Pollard's Kangaroo `find_t_kangaroo` | `praxis-lean/Praxis/Search.lean`, `Algebra/Definitions/Sampler.lean` |
 | `praxis-core::groups` | `BilinearGroups` trait + `ExpGroups` (`ZMod q` test oracle) + `Bn254Groups` (`ark-bn254` pairings + `multi_pairing`) | `praxis-lean/Praxis/Setting.lean` |
-| `praxis-core::published` | Exact ciphertext indices `G1Idx`/`G2Idx` and canonical `g1_order`/`g2_order`/`count_g1`/`count_g2` | `praxis-lean/Praxis/Published.lean` |
+| `praxis-core::published`, `wire` | Exact ciphertext indices `G1Idx`/`G2Idx`, canonical `g1_order`/`g2_order`, streaming compressed BN254 wire serialization (~7.88 GiB at `Params.main`) | `praxis-lean/Praxis/Published.lean` |
 | `praxis-core::keys` | `Blake3Kdf` over canonical $[\kappa]_T$ (matching final paper rather than `praxis-lean`'s `Sym2` workaround) | `praxis-lean/Praxis/Keys.lean`, `README.md` |
-| `praxis-core::enc`, `dec` | `encrypt`, `encrypt_with_coins`, rank-1 factored `eval_lambda_comb`, `decrypt` | `praxis-lean/Praxis/Enc.lean`, `Dec.lean` |
+| `praxis-core::enc`, `dec` | `encrypt`, `encrypt_with_coins`, rank-1 factored `eval_lambda_comb` (cross-checked against literal Lean `evalComb`), `decrypt` | `praxis-lean/Praxis/Enc.lean`, `Dec.lean` |
 | `praxis-ironwood::types` | `IronwoodActionPublic`, `IronwoodNote`, `IronwoodMerklePath` (depth 32) on `pasta_curves::pallas` | `zcash/ironwood/Zcash/Circuits/Specs/Types.lean` |
-| `praxis-ironwood::compiler` | `BooleanRelationBuilder` compiling Boolean gates into Praxis `Relation<Fr>` | `praxis-lean/Praxis/Relation.lean` |
+| `praxis-ironwood::ironwood_crypto` | Deployed Ironwood Pallas bases (`NullifierK`, `ValueCommitV/R`, `SpendAuthG`, Sinsemilla `Q`s), exact `P128Pow5T3` Poseidon, `derive_nullifier`, `value_commit`, `spend_auth_rk`, NU6.3 cross-address check | `zcash/ironwood/Zcash/Circuits/Action/{Spec,DeriveNullifier,RealBases}.lean`, `Poseidon/Constants.lean` |
+| `praxis-ironwood::compiler`, `bn254_verifier` | `BooleanRelationBuilder` + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets compiling Groth16 proof checks into Praxis `Relation<Fr>` | `praxis-lean/Praxis/Relation.lean` |
 | `praxis-ironwood::groth16_bridge` | BN254 Groth16 wrapper (`ark-groth16`) anchored to `IronwoodActionPublic` | Architecture A bridge |
 
 ## Running Tests

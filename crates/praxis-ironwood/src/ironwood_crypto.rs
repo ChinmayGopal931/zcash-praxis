@@ -1,0 +1,309 @@
+//! Authentic Zcash Ironwood (NU6.3) / Orchard cryptographic primitives over `pasta_curves::pallas`,
+//! matching the formally verified specifications in `zcash/ironwood`:
+//! - `Zcash/Circuits/Poseidon/{Constants,Pow5,Permute,Hash}.lean` (`P128Pow5T3`)
+//! - `Zcash/Circuits/Action/{Spec,DeriveNullifier,RealBases}.lean`
+//! - `Zcash/Circuits/Ecc/MulFixed/Certs/{NullifierK,ValueCommitV,ValueCommitR,SpendAuthG}.lean`
+
+use ff::{Field, PrimeField};
+use pasta_curves::{
+    arithmetic::CurveAffine,
+    pallas,
+};
+
+use crate::poseidon_constants::{MDS_RAW, ROUND_CONSTANTS_RAW};
+use crate::types::IronwoodActionPublic;
+
+/// Construct a `pallas::Base` element from 4 little-endian 64-bit limbs (`fromRaw` in `zcash/ironwood`).
+pub fn fp_from_raw(limbs: [u64; 4]) -> pallas::Base {
+    pallas::Base::from_raw(limbs)
+}
+
+/// Parse a decimal string into `pallas::Base`.
+pub fn fp_from_dec(s: &str) -> pallas::Base {
+    pallas::Base::from_str_vartime(s).expect("valid decimal pallas::Base constant")
+}
+
+/// Construct a verified on-curve `pallas::Point` from decimal affine coordinates `(x, y)`.
+pub fn pallas_point_from_dec(x_dec: &str, y_dec: &str) -> pallas::Point {
+    let x = fp_from_dec(x_dec);
+    let y = fp_from_dec(y_dec);
+    let aff = pallas::Affine::from_xy(x, y);
+    assert!(bool::from(aff.is_some()), "point must lie on Pallas curve");
+    pallas::Point::from(aff.unwrap())
+}
+
+/// Extract the affine x-coordinate of a non-identity `pallas::Point` (returns `0` for identity),
+/// matching Orchard's `Extract_P`.
+pub fn extract_p(pt: &pallas::Point) -> pallas::Base {
+    let aff = pallas::Affine::from(*pt);
+    let coords = aff.coordinates();
+    if bool::from(coords.is_some()) {
+        *coords.unwrap().x()
+    } else {
+        pallas::Base::ZERO
+    }
+}
+
+/// Convert a `pallas::Base` element into `pallas::Scalar` by interpreting its canonical integer
+/// representative modulo `pallas::Scalar::MODULUS` (`(x.val : Fq)` in `zcash/ironwood`).
+pub fn base_to_scalar_mod_q(x: pallas::Base) -> pallas::Scalar {
+    let repr = x.to_repr();
+    // Pallas base field p = 0x40000000000000000000000000000000224698fc094cf91b992d30ed00000001
+    // Pallas scalar field q = 0x40000000000000000000000000000000224698fc0994a8dd8c46eb2100000001
+    // Notice p < q! So EVERY canonical element of pallas::Base fits strictly inside pallas::Scalar!
+    pallas::Scalar::from_repr(repr).expect("every canonical pallas::Base < pallas::Scalar modulus")
+}
+
+/// Deployed Ironwood / Orchard `NullifierK` fixed base (`Certs/NullifierK.lean`).
+pub fn nullifier_k() -> pallas::Point {
+    pallas_point_from_dec(
+        "17144890976040313974462754624161095328261290075490099718273142830262355741301",
+        "9661337292872073193100428608853316471968232023361741282759000480983323509196",
+    )
+}
+
+/// Deployed Ironwood / Orchard `ValueCommitV` fixed base (`Certs/ValueCommitV.lean`).
+pub fn value_commit_v() -> pallas::Point {
+    pallas_point_from_dec(
+        "21457208314186520936880902219424053485005045883401337627148481900742711001959",
+        "20379375922573002911833717643813254676246486412159279022689151936901102105230",
+    )
+}
+
+/// Deployed Ironwood / Orchard `ValueCommitR` fixed base (`Certs/ValueCommitR.lean`).
+pub fn value_commit_r() -> pallas::Point {
+    pallas_point_from_dec(
+        "3597772235883004661259329170144280297379687592370687591147658848249887611537",
+        "16317546749781193797530044795837656238506071957562073482938086095508632426954",
+    )
+}
+
+/// Deployed Ironwood / Orchard `SpendAuthG` fixed base (`Certs/SpendAuthG.lean`).
+pub fn spend_auth_g() -> pallas::Point {
+    pallas_point_from_dec(
+        "25027635063850382358429654596649554085117301901282348152423547104939793041763",
+        "12128007492603938773365931378340937928001494939630793217712875072231079427017",
+    )
+}
+
+/// Deployed Sinsemilla `Q_MERKLE_CRH` (`Action/RealBases.lean`).
+pub fn merkle_q() -> pallas::Point {
+    pallas_point_from_dec(
+        "9991206725476878888751475603038274618448000607209514551456795194094072219296",
+        "24209798415301550423396126020228723009317736024280831393239261884225294625378",
+    )
+}
+
+/// Deployed Sinsemilla `Q_COMMIT_IVK_M_GENERATOR` (`Action/RealBases.lean`).
+pub fn ivk_q() -> pallas::Point {
+    pallas_point_from_dec(
+        "2593820817260930114322133467408868473290945477826616247349533151445648376562",
+        "12214744946019415453501880094709511126888074367290315326445800415816181472958",
+    )
+}
+
+/// Deployed Sinsemilla `Q_NOTE_COMMITMENT_M_GENERATOR` (`Action/RealBases.lean`).
+pub fn note_q() -> pallas::Point {
+    pallas_point_from_dec(
+        "10629404576683096409262958701336170057000067777256141967953463442979689100381",
+        "22898949290933268079297281211505753011910178734473470279111609228438645877859",
+    )
+}
+
+#[inline]
+fn pow5(x: pallas::Base) -> pallas::Base {
+    let x2 = x.square();
+    let x4 = x2.square();
+    x4 * x
+}
+
+#[inline]
+fn apply_mds(s: [pallas::Base; 3]) -> [pallas::Base; 3] {
+    let mut out = [pallas::Base::ZERO; 3];
+    for i in 0..3 {
+        let mut acc = pallas::Base::ZERO;
+        for j in 0..3 {
+            acc += fp_from_raw(MDS_RAW[i][j]) * s[j];
+        }
+        out[i] = acc;
+    }
+    out
+}
+
+/// Exact Zcash Orchard/Ironwood `P128Pow5T3` Poseidon permutation over `pallas::Base`:
+/// 4 full rounds -> 56 partial rounds (S-box on lane 0) -> 4 full rounds.
+pub fn poseidon_permute(mut state: [pallas::Base; 3]) -> [pallas::Base; 3] {
+    // Rounds 0..4: full rounds
+    for r in 0..4 {
+        for i in 0..3 {
+            state[i] = pow5(state[i] + fp_from_raw(ROUND_CONSTANTS_RAW[r][i]));
+        }
+        state = apply_mds(state);
+    }
+    // Rounds 4..60: partial rounds (S-box on lane 0 only)
+    for r in 4..60 {
+        state[0] = pow5(state[0] + fp_from_raw(ROUND_CONSTANTS_RAW[r][0]));
+        state[1] += fp_from_raw(ROUND_CONSTANTS_RAW[r][1]);
+        state[2] += fp_from_raw(ROUND_CONSTANTS_RAW[r][2]);
+        state = apply_mds(state);
+    }
+    // Rounds 60..64: full rounds
+    for r in 60..64 {
+        for i in 0..3 {
+            state[i] = pow5(state[i] + fp_from_raw(ROUND_CONSTANTS_RAW[r][i]));
+        }
+        state = apply_mds(state);
+    }
+    state
+}
+
+/// Exact Orchard/Ironwood `Poseidon::Hash<ConstantLength<2>>` over `pallas::Base`
+/// with domain-separated capacity `2 * 2^64` (`Zcash/Circuits/Poseidon/Hash.lean`).
+pub fn poseidon_hash_2(a: pallas::Base, b: pallas::Base) -> pallas::Base {
+    // Capacity = 2 * 2^64 = [0, 2, 0, 0] in little-endian u64 limbs
+    let cap = fp_from_raw([0, 2, 0, 0]);
+    let out = poseidon_permute([a, b, cap]);
+    out[0]
+}
+
+/// Exact Ironwood / Orchard nullifier derivation (`Zcash/Circuits/Action/DeriveNullifier.lean`):
+/// `nf = Extract_P(cm + (Poseidon_2(nk, rho) + psi) • NullifierK)`.
+pub fn derive_nullifier(
+    nk: pallas::Base,
+    rho: pallas::Base,
+    psi: pallas::Base,
+    cm: pallas::Point,
+) -> pallas::Base {
+    let prf = poseidon_hash_2(nk, rho);
+    let scalar = base_to_scalar_mod_q(prf + psi);
+    extract_p(&(cm + nullifier_k() * scalar))
+}
+
+/// Exact Ironwood / Orchard value commitment (`Zcash/Circuits/Action/Spec.lean`):
+/// `cv_net = (v_old - v_new) • ValueCommitV + rcv • ValueCommitR`.
+pub fn value_commit(v_old: u64, v_new: u64, rcv: pallas::Scalar) -> pallas::Point {
+    let mag_term = if v_old >= v_new {
+        value_commit_v() * pallas::Scalar::from(v_old - v_new)
+    } else {
+        -(value_commit_v() * pallas::Scalar::from(v_new - v_old))
+    };
+    mag_term + value_commit_r() * rcv
+}
+
+/// Exact Ironwood / Orchard randomized spend validating key (`Zcash/Circuits/Action/Spec.lean`):
+/// `rk = alpha • SpendAuthG + ak`.
+pub fn spend_auth_rk(ak: pallas::Point, alpha: pallas::Scalar) -> pallas::Point {
+    spend_auth_g() * alpha + ak
+}
+
+/// Core Ironwood Action witness checked against `ActionSpec` (`Zcash/Circuits/Action/Spec.lean`).
+#[derive(Clone, Debug)]
+pub struct IronwoodActionCoreWitness {
+    pub v_old: u64,
+    pub v_new: u64,
+    pub rcv: pallas::Scalar,
+    pub nk: pallas::Base,
+    pub rho_old: pallas::Base,
+    pub psi_old: pallas::Base,
+    pub cm_old: pallas::Point,
+    pub ak: pallas::Point,
+    pub alpha: pallas::Scalar,
+    pub gd_old: pallas::Point,
+    pub pkd_old: pallas::Point,
+    pub gd_new: pallas::Point,
+    pub pkd_new: pallas::Point,
+}
+
+impl IronwoodActionCoreWitness {
+    /// Check the core algebraic equations of `Zcash.Circuits.Action.ActionSpec`,
+    /// including NU6.3 cross-address binding (`disable_cross_address`).
+    pub fn satisfies_core_spec(
+        &self,
+        public: &IronwoodActionPublic,
+        disable_cross_address: bool,
+    ) -> bool {
+        if value_commit(self.v_old, self.v_new, self.rcv) != public.cv_net {
+            return false;
+        }
+        if derive_nullifier(self.nk, self.rho_old, self.psi_old, self.cm_old) != public.nf_old {
+            return false;
+        }
+        if spend_auth_rk(self.ak, self.alpha) != public.rk {
+            return false;
+        }
+        if !public.enable_spends && self.v_old != 0 {
+            return false;
+        }
+        if !public.enable_outputs && self.v_new != 0 {
+            return false;
+        }
+        if disable_cross_address && (self.gd_old != self.gd_new || self.pkd_old != self.pkd_new) {
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use group::Group;
+
+    #[test]
+    fn deployed_ironwood_bases_are_on_pallas_and_non_identity() {
+        for pt in [
+            nullifier_k(),
+            value_commit_v(),
+            value_commit_r(),
+            spend_auth_g(),
+            merkle_q(),
+            ivk_q(),
+            note_q(),
+        ] {
+            assert!(!bool::from(pt.is_identity()));
+        }
+    }
+
+    #[test]
+    fn ironwood_poseidon_nullifier_and_action_core_spec_work() {
+        let g = pallas::Point::generator();
+        let wit = IronwoodActionCoreWitness {
+            v_old: 120_000_000,
+            v_new: 45_000_000,
+            rcv: pallas::Scalar::from(987_654u64),
+            nk: pallas::Base::from(111_222u64),
+            rho_old: pallas::Base::from(333_444u64),
+            psi_old: pallas::Base::from(555_666u64),
+            cm_old: g * pallas::Scalar::from(17u64),
+            ak: g * pallas::Scalar::from(29u64),
+            alpha: pallas::Scalar::from(43u64),
+            gd_old: g * pallas::Scalar::from(5u64),
+            pkd_old: g * pallas::Scalar::from(9u64),
+            gd_new: g * pallas::Scalar::from(5u64),
+            pkd_new: g * pallas::Scalar::from(9u64),
+        };
+
+        let public = IronwoodActionPublic {
+            rt: pallas::Base::from(1u64),
+            cv_net: value_commit(wit.v_old, wit.v_new, wit.rcv),
+            nf_old: derive_nullifier(wit.nk, wit.rho_old, wit.psi_old, wit.cm_old),
+            rk: spend_auth_rk(wit.ak, wit.alpha),
+            cm_x: extract_p(&(g * pallas::Scalar::from(99u64))),
+            enable_spends: true,
+            enable_outputs: true,
+        };
+
+        assert!(wit.satisfies_core_spec(&public, true));
+
+        // NU6.3 cross-address check catches mismatched gd_new
+        let mut cross_wit = wit.clone();
+        cross_wit.gd_new = g * pallas::Scalar::from(6u64);
+        assert!(cross_wit.satisfies_core_spec(&public, false));
+        assert!(!cross_wit.satisfies_core_spec(&public, true));
+
+        // Wrong nullifier breaks spec
+        let mut bad_pub = public;
+        bad_pub.nf_old += pallas::Base::ONE;
+        assert!(!wit.satisfies_core_spec(&bad_pub, true));
+    }
+}
