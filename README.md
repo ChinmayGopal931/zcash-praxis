@@ -90,6 +90,32 @@ All numbers below are measured on Apple Silicon (10 cores, `--release`, **49/49 
 | 4-File Hardened Marketplace CLI (`market-* --hardened`) | `market-list` `1.27s`, `market-buy` `628ms`, `market-settle` `3.44ms`, `market-open` `1.45s` (byte-exact `cmp`) |
 | Cut-and-Choose VWE (`vwe-demo --rounds 6`, `13.82 MiB` `ZVWE`) | Create `14.06s`, buyer **pre-pay verify** `7.11s` (**4/4 seller cheats caught**), post-pay claim `1.77s` (`s · SpendAuthG == Y`) |
 
+### Production 100-Bit Security Timings (Extrapolated from Measured Rates)
+
+Extrapolating directly from our measured 10-core Apple Silicon rates (`1.33 MiB/s` streaming encrypt, `3.30 MiB/s` parallel decrypt fold, `5.06M BN254 GT ops/s` across 10 cores) and exact `Params::main_bn254()` counts (`n = 4608, K1 = 192, K2 = 12, g ≈ 1.74×10¹⁵`):
+
+#### Single Ciphertext at 100-Bit Praxis Security
+
+| Regime | Wire Size (`ZCPX`) | Current 10-Core Laptop CPU | 64-Core Server (+ Fixed-Base Tables) | Single GPU (RTX 4090 / H100 est.) |
+|---|---|---|---|---|
+| **Small Circuit (`N = 256`, Arch B Swap/Pay)** | **19.4 MiB** | Enc: **15s** · Dec fold: **6s** · Kangaroo (`2⁵⁸.⁶`): **6.2 min** | Enc: **< 2s** · Dec fold: **~1s** · Kangaroo: **~1 min** | Enc: **< 1s** · Dec + Kangaroo: **~2–5s** |
+| **Medium Circuit (`N = 2,816`, Arch A `Fr2`)** | **72.0 MiB** | Enc: **54s** · Dec fold: **22s** · Kangaroo (`2⁶².¹`): **20.6 min** | Enc: **~4s** · Dec fold: **~3s** · Kangaroo: **~3.2 min** | Enc: **~1s** · Dec + Kangaroo: **~5–15s** |
+| **Full `Params::main_bn254()` (`N = 391,693`, Full Groth16 Verifier)** | **7.90 GiB** (`151.5M G1 + 56.8M G2`) | Enc: **~1.7 hr** · Dec fold: **~41 min** · Kangaroo (`2⁶⁹.²`, `7.4×10¹⁰` ops): **~4.05 hr** (**~4.7 hr total dec**) | Enc: **~4–6 min** · Dec fold: **~6 min** · Kangaroo: **~38 min** (**~45 min total dec**) | Enc: **~20–60s** · Dec fold + 836 pairings: **~15–30s** · Kangaroo: **~1–2.5 min** (**~2–4 min total dec**) |
+
+*(The 836 factored BN254 pairings themselves take `< 0.1s` on 10 cores; decrypt time is dominated by G1/G2 point folding and Pollard's Kangaroo.)*
+
+#### Cut-and-Choose VWE Overhead at 100-Bit Praxis Security
+
+Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_open = k_total / 2`, and wire size by `k_closed = k_total / 2`, while post-payment decryption remains **1×** (decrypting only the first honest closed ciphertext):
+
+| VWE Configuration | Soundness (`1 / C(k, k/2)`) | Small Circuit (`N = 256`, 100-bit Praxis) | Full `Params::main_bn254()` (`N = 391,693`) |
+|---|---|---|---|
+| **`k = 10`** (5 open / 5 closed, e.g. with slashing bond) | `1 / 252` (~8 bits) | Wire: **97 MiB** · 10-core: Enc **2.4 min**, Verify **1.2 min**, Dec **6.3 min** | Wire: **39.5 GiB** · 10-core: **17 hr** enc · GPU: **~4–10 min** enc, **~2–5 min** verify |
+| **`k = 40`** (20 open / 20 closed, standalone) | `< 2⁻³⁷` (`7.3×10⁻¹²`) | Wire: **388 MiB** · 10-core: Enc **9.7 min**, Verify **4.9 min**, Dec **6.3 min** · 64-core: Enc **~1.5 min**, Verify **~45s** | Wire: **158 GiB** · 10-core: **~68 hr** enc · GPU: **~15–40 min** enc (bandwidth-bound) |
+| **`k = 80`** (40 open / 40 closed, high security) | `< 2⁻⁷⁶` | Wire: **776 MiB** · 10-core: Enc **19.5 min**, Verify **9.7 min** · GPU: **~20–40s** enc | Wire: **316 GiB** (impractical without `zk-PoCE`) |
+
+**Key takeaway:** 100-bit small-circuit Praxis (`N = 256`, `19.4 MiB`) is already practical on a laptop CPU today (including `k = 40` Cut-and-Choose VWE in ~10 min). Full `Params::main_bn254()` (`7.90 GiB`) runs in ~2–4 minutes on a single GPU, while full-size pre-payment verifiability favors either small `k` + an economic bond or replacing cut-and-choose with a `zk-PoCE` (`k = 1`).
+
 ---
 
 ## Quickstart & CLI Reference
