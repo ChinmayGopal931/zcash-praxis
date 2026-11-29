@@ -33,15 +33,26 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 | `praxis-ironwood::groth16_bridge`, `trustless_circuit`, `pallas_in_groth16`, `ironwood_in_groth16` | Outer BN254 Groth16 circuits: `TrustlessIronwoodPayCircuit` / `TrustlessIronwoodSwapCircuit` (in-circuit depth-32 Poseidon Merkle + block finality), `IronwoodPallasInGroth16Circuit`, and complete non-native Pallas Ironwood Action gadgets inside BN254 R1CS (`32×32` 1,024-table private Sinsemilla lookup, 4-bit windowed fixed-base scalar mul, `CommitIvk`, `NoteCommit`, `DeriveNullifier`, `MerkleCRH`, and 5-stage `IronwoodFullActionGroth16Circuit`) | Architecture A bridge |
 | `praxis-ironwood::arch_a_we` | End-to-end Architecture A streaming BN254 Witness Encryption (`N = 2,816`, ~8.8 MiB `ZPXE`+`ZCPX`) locked directly to a native-`Fr` `Fr2` pairing-verifier `Relation<Fr>` (zero `MQCommit`, zero shared secret) | Architecture A WE |
 | `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope (with full manifest AAD) + zero-auxiliary-variable Boolean Multivariate Quadratic (`MQ`) one-way commitment native to Praxis gates | Hybrid WE layer |
-| `praxis-ironwood::usecases`, `secure_apps` | End-to-end demo apps for **Shielded Atomic Swap** and **Pay-to-Decrypt Shielded Marketplace**, including hardened v2 workflows with strict public/private file separation, `SecurityProfile` (`LaptopDemo` / `Hardened`), `zcashd`/`zebra` RPC Orchard bundles, serialized BN254 Groth16 proofs, and replay/expiry/finality enforcement | Realistic Demo Apps |
-| `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, streaming `ZCPX` WE, `demo-secure`, and file-based `market-*` / `swap-*` / `pay-*` workflows | CLI binary |
+| `praxis-ironwood::usecases`, `secure_apps`, `vwe_swap` | End-to-end demo apps for **Shielded Atomic Swap**, **Pay-to-Decrypt Shielded Marketplace** (hardened v2 with strict public/private file split, RPC Orchard bundles, Groth16 proofs), and **Cut-and-Choose Verifiable Witness Encryption (`ZVWE` v1)** proving ahead of time (`R_i + D_i == Y` + deterministic BN254 `PraxisEnc` replay) that a valid proof unlocks adaptor key `Y = s * SpendAuthG` | Realistic Demo Apps & VWE |
+| `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, streaming `ZCPX` WE, `demo-secure`, `vwe-demo`, and file-based `vwe-*` / `market-*` / `swap-*` / `pay-*` workflows | CLI binary |
 
 ## Quickstart
 
-Run the full release test suite (48 unit & integration tests across `praxis-core` and `praxis-ironwood`):
+Run the full release test suite (49 unit & integration tests across `praxis-core` and `praxis-ironwood`):
 
 ```bash
 cargo test --workspace --release
+```
+
+Run **Cut-and-Choose Verifiable Witness Encryption** (buyer verifies `ZVWE` bundle **before paying** via additive Pallas blinding `R_i + D_i == Y` and deterministic BN254 encryption replay, then unlocks `s` with `s * SpendAuthG == Y`):
+
+```bash
+cargo run --release --bin zcash-praxis -- vwe-demo --rounds 6
+
+# Or run the 3-step file-based VWE workflow:
+zcash-praxis vwe-lock   --out swap.zvwe --out-witness wit.json --out-key key.json --rounds 10
+zcash-praxis vwe-verify --in swap.zvwe   # Buyer runs BEFORE paying!
+zcash-praxis vwe-claim  --in swap.zvwe --witness wit.json
 ```
 
 Run the hardened v2 realistic demo apps (finality-bound Atomic Swap + strict public/private Pay-to-Decrypt Marketplace + 9 live adversarial attack tests):

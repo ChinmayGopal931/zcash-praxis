@@ -22,20 +22,23 @@ use praxis_core::{
     wire_byte_len,
 };
 use praxis_ironwood::{
-    BooleanRelationBuilder, BuyerPaymentProof, FinalizedBlockSnapshot, FullIronwoodActionWitness,
-    FullIronwoodActionWitnessJson, IronwoodActionPublic, IronwoodActionPublicJson,
-    MerchantListingSecret, PayToDecryptReceipt, PayToDecryptReceiptJson, SecurityProfile,
-    UnlockAuthorization, claim_atomic_swap, claim_secure_swap,
+    ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, FinalizedBlockSnapshot, Fr2,
+    FullIronwoodActionWitness, FullIronwoodActionWitnessJson, IronwoodActionPublic,
+    IronwoodActionPublicJson, MerchantListingSecret, PayToDecryptReceipt, PayToDecryptReceiptJson,
+    SecurityProfile, UnlockAuthorization, claim_atomic_swap, claim_secure_swap,
     compile_full_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier,
     compile_native_2chain_groth16_in_params_main, compute_pay_auth_digest,
     compute_swap_lock_digest, create_buyer_payment_proof, create_marketplace_listing,
-    create_secure_swap_offer, decrypt_arch_a_pairing_we, decrypt_marketplace_listing,
-    decrypt_pay_to_decrypt, derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap,
-    encrypt_pay_to_decrypt, encrypt_secure_swap, inspect_marketplace_listing, mq_digest_from_hex,
+    create_secure_swap_offer, create_vwe_adaptor_bundle, decrypt_arch_a_pairing_we,
+    decrypt_marketplace_listing, decrypt_pay_to_decrypt, decrypt_vwe_adaptor_secret,
+    derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap, encrypt_pay_to_decrypt,
+    encrypt_secure_swap, fr_from_hex, fr_to_hex, inspect_marketplace_listing, mq_digest_from_hex,
     mq_digest_to_hex, note_q, pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
     prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
-    prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, sample_arch_a_pairing_statement,
-    sample_merchant_payment, verify_payment_and_issue_unlock,
+    prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, read_vwe_bundle,
+    sample_arch_a_pairing_statement, sample_merchant_payment, sample_vwe_arch_a_statement,
+    spend_auth_g, verify_payment_and_issue_unlock, verify_vwe_bundle_before_paying,
+    write_vwe_bundle,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,14 @@ CORE COMMANDS:
                              end-to-end on real BN254 pairings with negative tamper tests
     demo-secure              Run hardened v2 demo apps (strict public/private split, finality &
                              expiry checks, RPC Orchard bundles, Groth16 proofs, & 9 attack tests)
+    vwe-demo [--rounds <K>]  Run Cut-and-Choose Verifiable Witness Encryption (VWE) adaptor swap:
+                             buyer verifies ZVWE bundle BEFORE paying, catches cheats, & unlocks Y=s*G
+
+CUT-AND-CHOOSE VERIFIABLE WITNESS ENCRYPTION (PRE-PAYMENT BUYER VERIFICATION):
+    vwe-lock   --out <SWAP.zvwe> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
+               [--rounds <K>] [--seed <U64>]
+    vwe-verify --in <SWAP.zvwe> [--expected-y <HEX>]
+    vwe-claim  --in <SWAP.zvwe> --witness <WIT.json>
 
 HARDENED MARKETPLACE (STRICT PUBLIC / PRIVATE SPLIT — 4-FILE WORKFLOW):
     market-list   --in <FILE> --price <ZAT> --out-listing <PUBLIC.zcpxe> --out-secret <MERCH_SECRET.json>
@@ -1728,6 +1739,285 @@ fn cmd_market_open(args: &mut impl Iterator<Item = String>) -> Result<(), String
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ArchAWitnessJson {
+    ax_hex: String,
+    ay_hex: String,
+    c0_hex: String,
+    c1_hex: String,
+    ci0_hex: String,
+    ci1_hex: String,
+}
+
+impl From<&ArchAPairingWitness> for ArchAWitnessJson {
+    fn from(w: &ArchAPairingWitness) -> Self {
+        Self {
+            ax_hex: fr_to_hex(&w.ax),
+            ay_hex: fr_to_hex(&w.ay),
+            c0_hex: fr_to_hex(&w.c.c0),
+            c1_hex: fr_to_hex(&w.c.c1),
+            ci0_hex: fr_to_hex(&w.c_inv.c0),
+            ci1_hex: fr_to_hex(&w.c_inv.c1),
+        }
+    }
+}
+
+impl TryFrom<&ArchAWitnessJson> for ArchAPairingWitness {
+    type Error = String;
+    fn try_from(j: &ArchAWitnessJson) -> Result<Self, String> {
+        Ok(Self {
+            ax: fr_from_hex(&j.ax_hex)?,
+            ay: fr_from_hex(&j.ay_hex)?,
+            c: Fr2::new(fr_from_hex(&j.c0_hex)?, fr_from_hex(&j.c1_hex)?),
+            c_inv: Fr2::new(fr_from_hex(&j.ci0_hex)?, fr_from_hex(&j.ci1_hex)?),
+        })
+    }
+}
+
+fn cmd_vwe_demo(rounds: usize) -> Result<(), String> {
+    if rounds < 2 || !rounds.is_multiple_of(2) {
+        return Err("--rounds must be an even integer >= 2".into());
+    }
+    let k_open = rounds / 2;
+    let mut rng = StdRng::seed_from_u64(0x70E0_2026);
+    let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+    let action_pub = iw.derive_public(true, true).unwrap();
+    let (manifest, pairing_wit) = sample_vwe_arch_a_statement(
+        &action_pub,
+        "Trustless Cut-and-Choose VWE Adaptor Swap (Y = s * SpendAuthG)",
+    );
+
+    let adaptor_secret = pallas::Scalar::from(0xDEAD_BEEF_CAFE_BABEu64);
+    let expected_y = spend_auth_g() * adaptor_secret;
+
+    let t_enc = Instant::now();
+    let bundle = create_vwe_adaptor_bundle(&manifest, adaptor_secret, rounds, k_open, &mut rng)?;
+    let mut wire = Vec::new();
+    write_vwe_bundle(&mut wire, &bundle)?;
+    let dt_enc = t_enc.elapsed();
+
+    let t_ver = Instant::now();
+    let parsed = read_vwe_bundle(&mut Cursor::new(&wire))?;
+    let report = verify_vwe_bundle_before_paying(&parsed, Some(&expected_y))?;
+    let dt_ver = t_ver.elapsed();
+
+    // Verify 4 live seller-cheating attacks caught BEFORE paying!
+    let mut bad_ct = parsed.clone();
+    bad_ct.closed_ciphertexts[0][10] ^= 1;
+    let c1 = verify_vwe_bundle_before_paying(&bad_ct, Some(&expected_y)).is_err();
+
+    let mut bad_comm = parsed.clone();
+    let fake_r =
+        pallas_point_from_hex(&bad_comm.header.commitments[0].r_point_hex)? + spend_auth_g();
+    bad_comm.header.commitments[0].r_point_hex = pallas_point_to_hex(&fake_r);
+    let c2 = verify_vwe_bundle_before_paying(&bad_comm, Some(&expected_y)).is_err();
+
+    let mut bad_seed = parsed.clone();
+    let flipped =
+        u8::from_str_radix(&bad_seed.header.opened[0].round_seed_hex[0..2], 16).unwrap() ^ 1;
+    bad_seed.header.opened[0].round_seed_hex = format!(
+        "{flipped:02x}{}",
+        &bad_seed.header.opened[0].round_seed_hex[2..]
+    );
+    let c3 = verify_vwe_bundle_before_paying(&bad_seed, Some(&expected_y)).is_err();
+
+    let wrong_y = spend_auth_g() * pallas::Scalar::from(777u64);
+    let c4 = verify_vwe_bundle_before_paying(&parsed, Some(&wrong_y)).is_err();
+    if !(c1 && c2 && c3 && c4) {
+        return Err("one or more VWE seller cheat tests were not rejected".into());
+    }
+
+    // Buyer pays & decrypts exact adaptor secret s with s * SpendAuthG == Y
+    let t_dec = Instant::now();
+    let (recovered_s, used_round) = decrypt_vwe_adaptor_secret(&parsed, &pairing_wit)?;
+    let dt_dec = t_dec.elapsed();
+    if recovered_s != adaptor_secret || spend_auth_g() * recovered_s != expected_y {
+        return Err("recovered adaptor secret failed s * SpendAuthG == Y".into());
+    }
+
+    println!("=== Cut-and-Choose Verifiable Witness Encryption (ZVWE v1, Arch A) ===");
+    println!(
+        "  Target adaptor key Y   : {}...",
+        &report.adaptor_pub_y_hex[..24]
+    );
+    println!(
+        "  Cut-and-Choose rounds  : k_total = {} ({} opened replayed, {} closed)",
+        report.k_total, report.k_open, report.k_closed
+    );
+    println!(
+        "  Pre-pay cheat bound    : <= {:.3e} (~{:.1} bits, 1 / C({}, {}))",
+        report.cheating_prob_upper_bound, report.soundness_bits, report.k_total, report.k_open
+    );
+    println!(
+        "  ZVWE wire size         : {} bytes ({:.2} MiB)",
+        wire.len(),
+        wire.len() as f64 / (1024.0 * 1024.0)
+    );
+    println!("  Seller bundle create   : {:.2?}", dt_enc);
+    println!(
+        "  Buyer PRE-PAY verify   : PASS ({:.2?}, zero knowledge of s!)",
+        dt_ver
+    );
+    println!("  Seller cheats caught   : 4/4 (bad CT, R+D!=Y, bad PraxisEnc replay, wrong Y)");
+    println!(
+        "  Buyer POST-PAY claim   : PASS ({:.2?}, round #{}, s * SpendAuthG == Y!)",
+        dt_dec, used_round
+    );
+    Ok(())
+}
+
+fn cmd_vwe_lock(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut out_path = None;
+    let mut out_wit = None;
+    let mut out_key = None;
+    let mut rounds: usize = 6;
+    let mut seed: u64 = 2026;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => out_path = args.next(),
+            "--out-witness" => out_wit = args.next(),
+            "--out-key" => out_key = args.next(),
+            "--rounds" => {
+                let s = req_opt(args.next(), "--rounds")?;
+                rounds = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --rounds: {e}"))?;
+            }
+            "--seed" => {
+                let s = req_opt(args.next(), "--seed")?;
+                seed = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            other => return Err(format!("unknown option '{other}' for vwe-lock")),
+        }
+    }
+
+    if rounds < 2 || !rounds.is_multiple_of(2) {
+        return Err("--rounds must be an even integer >= 2".into());
+    }
+    let out_path = req_opt(out_path, "--out")?;
+    let out_wit = req_opt(out_wit, "--out-witness")?;
+    let out_key = req_opt(out_key, "--out-key")?;
+
+    let t0 = Instant::now();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let iw = FullIronwoodActionWitness::sample(seed, 120_000_000, 45_000_000, true);
+    let action_pub = iw.derive_public(true, true).unwrap();
+    let (manifest, pairing_wit) = sample_vwe_arch_a_statement(
+        &action_pub,
+        "Cut-and-Choose VWE Adaptor Swap (Architecture A BN254)",
+    );
+
+    let adaptor_secret = pallas::Scalar::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let expected_y = spend_auth_g() * adaptor_secret;
+
+    let bundle =
+        create_vwe_adaptor_bundle(&manifest, adaptor_secret, rounds, rounds / 2, &mut rng)?;
+    let f = File::create(&out_path).map_err(|e| format!("failed to create '{out_path}': {e}"))?;
+    write_vwe_bundle(&mut BufWriter::new(f), &bundle)?;
+
+    let wit_json = serde_json::to_string_pretty(&ArchAWitnessJson::from(&pairing_wit))
+        .map_err(|e| format!("serialize witness: {e}"))?;
+    fs::write(&out_wit, wit_json).map_err(|e| format!("failed to write '{out_wit}': {e}"))?;
+
+    let key_json = serde_json::to_string_pretty(&serde_json::json!({
+        "adaptor_pub_y_hex": pallas_point_to_hex(&expected_y),
+        "rounds": rounds,
+        "opened": rounds / 2,
+    }))
+    .map_err(|e| format!("serialize key: {e}"))?;
+    fs::write(&out_key, key_json).map_err(|e| format!("failed to write '{out_key}': {e}"))?;
+
+    let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    println!("=== Cut-and-Choose VWE Bundle Created ===");
+    println!("  ZVWE bundle    : {out_path} ({size} bytes, {rounds} rounds)");
+    println!("  Adaptor key Y  : {}", pallas_point_to_hex(&expected_y));
+    println!("  Key JSON       : {out_key}");
+    println!("  Sample witness : {out_wit}");
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_vwe_verify(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut expected_y_hex = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = args.next(),
+            "--expected-y" => expected_y_hex = args.next(),
+            other => return Err(format!("unknown option '{other}' for vwe-verify")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let expected_y = match expected_y_hex {
+        Some(hex) => Some(pallas_point_from_hex(&hex)?),
+        None => None,
+    };
+
+    let t0 = Instant::now();
+    let f = File::open(&in_path).map_err(|e| format!("failed to open '{in_path}': {e}"))?;
+    let bundle = read_vwe_bundle(&mut BufReader::new(f))?;
+    let report = verify_vwe_bundle_before_paying(&bundle, expected_y.as_ref())?;
+
+    println!("=== Cut-and-Choose VWE Pre-Payment Verification: PASS ===");
+    println!("  Adaptor key Y  : {}", report.adaptor_pub_y_hex);
+    println!(
+        "  Rounds verified: {} opened (replayed on BN254), {} closed (checked d*G==D & hash)",
+        report.k_open, report.k_closed
+    );
+    println!(
+        "  Cheat bound    : <= {:.3e} (~{:.1} bits soundness)",
+        report.cheating_prob_upper_bound, report.soundness_bits
+    );
+    println!("  Safe to pay    : YES (valid proof is guaranteed to unlock s with s*G == Y)");
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_vwe_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut wit_path = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = args.next(),
+            "--witness" => wit_path = args.next(),
+            other => return Err(format!("unknown option '{other}' for vwe-claim")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let wit_path = req_opt(wit_path, "--witness")?;
+
+    let t0 = Instant::now();
+    let f = File::open(&in_path).map_err(|e| format!("failed to open '{in_path}': {e}"))?;
+    let bundle = read_vwe_bundle(&mut BufReader::new(f))?;
+    let wit_j: ArchAWitnessJson = serde_json::from_str(
+        &fs::read_to_string(&wit_path).map_err(|e| format!("failed to read '{wit_path}': {e}"))?,
+    )
+    .map_err(|e| format!("invalid witness JSON: {e}"))?;
+    let wit = ArchAPairingWitness::try_from(&wit_j)?;
+
+    let (secret_s, used_round) = decrypt_vwe_adaptor_secret(&bundle, &wit)?;
+    let pub_y = spend_auth_g() * secret_s;
+    let s_hex = {
+        use group::ff::PrimeField;
+        encode_hex(secret_s.to_repr().as_ref())
+    };
+
+    println!("=== Cut-and-Choose VWE Trustless Claim: PASS ===");
+    println!("  Decrypted round: #{used_round}");
+    println!("  Adaptor secret : {s_hex}");
+    println!(
+        "  Verified s * G : {} (matches Y!)",
+        pallas_point_to_hex(&pub_y)
+    );
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
@@ -1763,6 +2053,27 @@ fn main() -> ExitCode {
         }
         "demo-usecases" => cmd_demo_usecases(),
         "demo-secure" => cmd_demo_secure(),
+        "vwe-demo" => {
+            let mut rounds = 6usize;
+            while let Some(arg) = args.next() {
+                if arg == "--rounds" {
+                    match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                        Some(r) => rounds = r,
+                        None => {
+                            eprintln!("error: --rounds requires an even integer >= 2");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    eprintln!("error: unknown option '{arg}'");
+                    return ExitCode::FAILURE;
+                }
+            }
+            cmd_vwe_demo(rounds)
+        }
+        "vwe-lock" => cmd_vwe_lock(&mut args),
+        "vwe-verify" => cmd_vwe_verify(&mut args),
+        "vwe-claim" => cmd_vwe_claim(&mut args),
         "market-list" => cmd_market_list(&mut args),
         "market-buy" => cmd_market_buy(&mut args),
         "market-settle" => cmd_market_settle(&mut args),

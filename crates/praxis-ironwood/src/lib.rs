@@ -22,6 +22,7 @@ pub mod sinsemilla_generators;
 pub mod trustless_circuit;
 pub mod types;
 pub mod usecases;
+pub mod vwe_swap;
 
 pub use arch_a_we::{
     ArchAPairingManifest, ArchAPairingWitness, arch_a_pairing_we_params,
@@ -104,6 +105,13 @@ pub use usecases::{
     derive_swap_secret, encrypt_atomic_swap, encrypt_pay_to_decrypt, pallas_base_from_hex,
     pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex, pay_listing_context,
     pay_to_decrypt_praxis_params, sample_merchant_payment,
+};
+pub use vwe_swap::{
+    VweAdaptorBundle, VweBundleHeader, VweClosedRoundMeta, VweOpenedRound, VweRoundCommitment,
+    VweVerificationReport, ZVWE_MAGIC, ZVWE_VERSION, binomial_f64, create_vwe_adaptor_bundle,
+    decrypt_vwe_adaptor_secret, derive_fiat_shamir_open_set, read_vwe_bundle,
+    sample_vwe_arch_a_statement, verify_vwe_bundle_before_paying, vwe_arch_a_praxis_params,
+    write_vwe_bundle,
 };
 
 #[cfg(test)]

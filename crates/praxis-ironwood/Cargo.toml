@@ -21,6 +21,7 @@ ff.workspace = true
 group.workspace = true
 pasta_curves.workspace = true
 rand.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
