@@ -408,22 +408,30 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w.write_all(&header.cm).map_err(io_err)?;
 
     let write_g1_batch = |w: &mut W, exps: &[Fr]| -> Result<()> {
-        let proj: Vec<G1Projective> = exps.par_iter().map(|&e| Bn254Groups::enc1(e)).collect();
-        let aff = G1Projective::normalize_batch(&proj);
-        for pt in aff {
-            pt.serialize_compressed(&mut *w)
-                .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
-        }
+        let aff = Bn254Groups::batch_enc1_affine(exps);
+        let mut buf = vec![0u8; aff.len() * 32];
+        aff.par_iter()
+            .zip(buf.par_chunks_exact_mut(32))
+            .try_for_each(|(pt, mut slot)| {
+                pt.serialize_compressed(&mut slot)
+                    .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))
+            })?;
+        w.write_all(&buf)
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
         Ok(())
     };
 
     let write_g2_batch = |w: &mut W, exps: &[Fr]| -> Result<()> {
-        let proj: Vec<G2Projective> = exps.par_iter().map(|&e| Bn254Groups::enc2(e)).collect();
-        let aff = G2Projective::normalize_batch(&proj);
-        for pt in aff {
-            pt.serialize_compressed(&mut *w)
-                .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
-        }
+        let aff = Bn254Groups::batch_enc2_affine(exps);
+        let mut buf = vec![0u8; aff.len() * 64];
+        aff.par_iter()
+            .zip(buf.par_chunks_exact_mut(64))
+            .try_for_each(|(pt, mut slot)| {
+                pt.serialize_compressed(&mut slot)
+                    .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))
+            })?;
+        w.write_all(&buf)
+            .map_err(|e| PraxisError::EncryptionError(format!("G2 write failed: {e}")))?;
         Ok(())
     };
 
