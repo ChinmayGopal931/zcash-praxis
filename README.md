@@ -30,24 +30,44 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 | `praxis-ironwood::sinsemilla`, `sinsemilla_generators` | All 1,024 deployed Pallas Sinsemilla generators `S[0..1024]`, exact incomplete addition `⸭`, `CommitIvk`, `NoteCommit`, depth-32 `MerkleCRH` | `zcash/ironwood/Zcash/Circuits/Specs/{Sinsemilla,SinsemillaGenerators}.lean`, `Sinsemilla/Merkle.lean` |
 | `praxis-ironwood::compiler`, `bn254_verifier` | `BooleanRelationBuilder` + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets | `praxis-lean/Praxis/Relation.lean` |
 | `praxis-ironwood::groth16_pairing`, `groth16_fused`, `groth16_2chain` | Complete BN254 Groth16 optimal Ate pairing verifiers compiled into Praxis Boolean gates: baseline Karatsuba, 3×90-bit fused CRT (`U = 2,048`), and native-`Fr` `k = 6` 2-chain compiling strictly inside `Params::main_bn254()` | Architecture A verifier |
-| `praxis-ironwood::groth16_bridge`, `trustless_circuit`, `pallas_in_groth16` | Outer BN254 Groth16 circuits: `TrustlessIronwoodPayCircuit` / `TrustlessIronwoodSwapCircuit` (in-circuit depth-32 Poseidon Merkle + block finality) and `IronwoodPallasInGroth16Circuit` + complete in-circuit `DeriveNullifier` (`P128Pow5T3` Poseidon + 2-bit windowed fixed-base Pallas `NullifierK` scalar mul + Sinsemilla `doubleAndAdd` inside BN254 R1CS) | Architecture A bridge |
+| `praxis-ironwood::groth16_bridge`, `trustless_circuit`, `pallas_in_groth16`, `ironwood_in_groth16` | Outer BN254 Groth16 circuits: `TrustlessIronwoodPayCircuit` / `TrustlessIronwoodSwapCircuit` (in-circuit depth-32 Poseidon Merkle + block finality), `IronwoodPallasInGroth16Circuit`, and complete non-native Pallas Ironwood Action gadgets inside BN254 R1CS (`32×32` 1,024-table private Sinsemilla lookup, 4-bit windowed fixed-base scalar mul, `CommitIvk`, `NoteCommit`, `DeriveNullifier`, `MerkleCRH`, and 5-stage `IronwoodFullActionGroth16Circuit`) | Architecture A bridge |
 | `praxis-ironwood::arch_a_we` | End-to-end Architecture A streaming BN254 Witness Encryption (`N = 2,816`, ~8.8 MiB `ZPXE`+`ZCPX`) locked directly to a native-`Fr` `Fr2` pairing-verifier `Relation<Fr>` (zero `MQCommit`, zero shared secret) | Architecture A WE |
-| `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope + zero-auxiliary-variable Boolean Multivariate Quadratic (`MQ`) one-way commitment native to Praxis gates | Hybrid WE layer |
-| `praxis-ironwood::usecases` | End-to-end POCs for **Use Case 1 (Shielded Atomic Swap)** and **Use Case 2 (Pay-to-Decrypt Shielded Data Marketplace)** over real BN254 pairings | Application POCs |
-| `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, streaming `ZCPX` WE, and file-based `swap-*` / `pay-*` POC workflows | CLI binary |
+| `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope (with full manifest AAD) + zero-auxiliary-variable Boolean Multivariate Quadratic (`MQ`) one-way commitment native to Praxis gates | Hybrid WE layer |
+| `praxis-ironwood::usecases`, `secure_apps` | End-to-end demo apps for **Shielded Atomic Swap** and **Pay-to-Decrypt Shielded Marketplace**, including hardened v2 workflows with strict public/private file separation, `SecurityProfile` (`LaptopDemo` / `Hardened`), `zcashd`/`zebra` RPC Orchard bundles, serialized BN254 Groth16 proofs, and replay/expiry/finality enforcement | Realistic Demo Apps |
+| `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, streaming `ZCPX` WE, `demo-secure`, and file-based `market-*` / `swap-*` / `pay-*` workflows | CLI binary |
 
 ## Quickstart
 
-Run the full release test suite (41 unit & integration tests across `praxis-core` and `praxis-ironwood`):
+Run the full release test suite (48 unit & integration tests across `praxis-core` and `praxis-ironwood`):
 
 ```bash
 cargo test --workspace --release
 ```
 
-Run both end-to-end use-case POCs (Atomic Swap + Pay-to-Decrypt) on real BN254 pairings:
+Run the hardened v2 realistic demo apps (finality-bound Atomic Swap + strict public/private Pay-to-Decrypt Marketplace + 9 live adversarial attack tests):
 
 ```bash
-cargo run --release --bin zcash-praxis -- demo-usecases
+cargo run --release --bin zcash-praxis -- demo-secure
+```
+
+### Hardened 4-File Marketplace Workflow (Strict Public / Private Separation)
+
+```bash
+# 1. Seller Alice publishes PUBLIC listing.zcpxe (zero secrets inside!) & keeps secret.json private
+zcash-praxis market-list --in dataset.bin --price 50000000 --out-listing listing.zcpxe \
+  --out-secret merchant_secret.json --hardened
+
+# 2. Buyer Bob inspects ONLY public listing.zcpxe, pays 0.75 ZEC, and emits ZK payment proof (zero spending keys!)
+zcash-praxis market-buy --listing listing.zcpxe --amount 75000000 \
+  --out-proof buyer_proof.json --out-block block.json
+
+# 3. Stateless settlement verifier validates Groth16 + RPC bundle + finalized block -> issues unlock.json
+zcash-praxis market-settle --secret merchant_secret.json --proof buyer_proof.json \
+  --block block.json --out-unlock unlock.json
+
+# 4. Buyer decrypts listing.zcpxe via parallel BN254 Praxis WE (v_new >= min_price + AEAD manifest AAD)
+zcash-praxis market-open --listing listing.zcpxe --amount 75000000 \
+  --unlock unlock.json --out unlocked.bin
 ```
 
 ### Interactive File-Based Use-Case Workflows

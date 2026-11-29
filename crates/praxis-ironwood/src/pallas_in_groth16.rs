@@ -92,15 +92,30 @@ pub fn pallas_ark_to_bn254_halves(x: PallasFpArk) -> (Bn254Fr, Bn254Fr) {
     (Bn254Fr::from(lo), Bn254Fr::from(hi))
 }
 
+/// Normalize an `EmulatedFpVar<PallasFpArk, Bn254Fr>` into `is_in_the_normal_form = true`
+/// via `AllocatedEmulatedFpVar::mul` by constant `1` (using exact `MulResultVar::reduce`,
+/// bypassing `ark-r1cs-std 0.5.0`'s `Reducer::pre_eq_reduce` carry edge case when `p_Pallas > q_BN254`).
+pub fn normalize_pallas_var(var: &PallasFpVar) -> Result<PallasFpVar, SynthesisError> {
+    use ark_r1cs_std::fields::emulated_fp::AllocatedEmulatedFpVar;
+    match var {
+        EmulatedFpVar::Var(a) if !a.is_in_the_normal_form => {
+            let one_var = AllocatedEmulatedFpVar::constant(a.cs(), PallasFpArk::one())?;
+            Ok(EmulatedFpVar::Var(a.mul(&one_var)?))
+        }
+        _ => Ok(var.clone()),
+    }
+}
+
 /// Enforce that `var` (an emulated Pallas `Fp` element) matches the two 128-bit BN254 `Fr`
 /// public inputs `(lo_pub, hi_pub)`.
-fn enforce_pallas_eq_bn254_halves(
+pub fn enforce_pallas_eq_bn254_halves(
     var: &PallasFpVar,
     lo_pub: &FpVar<Bn254Fr>,
     hi_pub: &FpVar<Bn254Fr>,
 ) -> Result<(), SynthesisError> {
     use ark_r1cs_std::convert::ToBitsGadget;
-    let bits = var.to_bits_le()?;
+    let norm = normalize_pallas_var(var)?;
+    let bits = norm.to_bits_le()?;
     let mut lo_acc = FpVar::zero();
     let mut hi_acc = FpVar::zero();
     let mut pow = Bn254Fr::one();
@@ -206,8 +221,8 @@ pub struct PallasPointVar {
 /// unreduced-form `enforce_equal` pitfall when `p_Pallas > q_BN254`).
 fn enforce_pallas_eq(a: &PallasFpVar, b: &PallasFpVar) -> Result<(), SynthesisError> {
     use ark_r1cs_std::convert::ToBitsGadget;
-    let ab = a.to_bits_le()?;
-    let bb = b.to_bits_le()?;
+    let ab = normalize_pallas_var(a)?.to_bits_le()?;
+    let bb = normalize_pallas_var(b)?.to_bits_le()?;
     ab.enforce_equal(&bb)
 }
 

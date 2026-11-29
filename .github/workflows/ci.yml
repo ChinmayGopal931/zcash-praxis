@@ -44,3 +44,4 @@ jobs:
           cargo run --release --bin zcash-praxis -- bench
           cargo run --release --bin zcash-praxis -- demo-we
           cargo run --release --bin zcash-praxis -- demo-usecases
+          cargo run --release --bin zcash-praxis -- demo-secure

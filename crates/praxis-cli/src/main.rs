@@ -22,16 +22,20 @@ use praxis_core::{
     wire_byte_len,
 };
 use praxis_ironwood::{
-    BooleanRelationBuilder, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
-    IronwoodActionPublic, IronwoodActionPublicJson, PayToDecryptReceipt, PayToDecryptReceiptJson,
-    claim_atomic_swap, compile_full_groth16_pairing_verifier,
-    compile_fused_groth16_pairing_verifier, compile_native_2chain_groth16_in_params_main,
-    compute_pay_auth_digest, compute_swap_lock_digest, decrypt_arch_a_pairing_we,
+    BooleanRelationBuilder, BuyerPaymentProof, FinalizedBlockSnapshot, FullIronwoodActionWitness,
+    FullIronwoodActionWitnessJson, IronwoodActionPublic, IronwoodActionPublicJson,
+    MerchantListingSecret, PayToDecryptReceipt, PayToDecryptReceiptJson, SecurityProfile,
+    UnlockAuthorization, claim_atomic_swap, claim_secure_swap,
+    compile_full_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier,
+    compile_native_2chain_groth16_in_params_main, compute_pay_auth_digest,
+    compute_swap_lock_digest, create_buyer_payment_proof, create_marketplace_listing,
+    create_secure_swap_offer, decrypt_arch_a_pairing_we, decrypt_marketplace_listing,
     decrypt_pay_to_decrypt, derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap,
-    encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex, note_q, pallas_base_to_hex,
-    pallas_point_from_hex, pallas_point_to_hex, prove_full_ironwood_action_groth16,
-    prove_ironwood_pallas_in_groth16, prove_trustless_ironwood_pay, prove_trustless_ironwood_swap,
-    sample_arch_a_pairing_statement, sample_merchant_payment,
+    encrypt_pay_to_decrypt, encrypt_secure_swap, inspect_marketplace_listing, mq_digest_from_hex,
+    mq_digest_to_hex, note_q, pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
+    prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
+    prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, sample_arch_a_pairing_statement,
+    sample_merchant_payment, verify_payment_and_issue_unlock,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -62,6 +66,17 @@ CORE COMMANDS:
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
+    demo-secure              Run hardened v2 demo apps (strict public/private split, finality &
+                             expiry checks, RPC Orchard bundles, Groth16 proofs, & 9 attack tests)
+
+HARDENED MARKETPLACE (STRICT PUBLIC / PRIVATE SPLIT — 4-FILE WORKFLOW):
+    market-list   --in <FILE> --price <ZAT> --out-listing <PUBLIC.zcpxe> --out-secret <MERCH_SECRET.json>
+                  [--network <NET>] [--confs <N>] [--hardened] [--desc <TEXT>]
+    market-buy    --listing <PUBLIC.zcpxe> --amount <ZAT> --out-proof <BUYER_PROOF.json>
+                  --out-block <BLOCK.json> [--seed <U64>]
+    market-settle --secret <MERCH_SECRET.json> --proof <BUYER_PROOF.json> --block <BLOCK.json>
+                  --out-unlock <UNLOCK.json>
+    market-open   --listing <PUBLIC.zcpxe> --amount <ZAT> --unlock <UNLOCK.json> --out <OUT_FILE>
 
 USE CASE 1 — SHIELDED ATOMIC SWAP (FILE LOCKED TO IRONWOOD NOTE SPEND):
     swap-setup   --out-lock <LOCK.json> --out-witness <WIT.json> [--seed <U64>]
@@ -1225,6 +1240,494 @@ fn cmd_demo_usecases() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_demo_secure() -> Result<(), String> {
+    let mut rng = StdRng::seed_from_u64(0x5EC0_2026);
+
+    // --- Hardened App 1: Finality-Bound Shielded Cross-Chain Atomic Swap ---
+    let t1 = Instant::now();
+    let bob_wit = FullIronwoodActionWitness::sample(4242, 150_000_000, 149_990_000, true);
+    let offer = create_secure_swap_offer("zcash-mainnet", 3_000_100, 10, true, &bob_wit, &mut rng)?;
+
+    let swap_secret_file =
+        b"BTC-HTLC-PREIMAGE::0xdeadbeefcafebabe::finality-and-expiry-bound-swap-v2";
+    let mut swap_wire = Vec::new();
+    encrypt_secure_swap(
+        &mut swap_wire,
+        &offer,
+        SecurityProfile::LaptopDemo,
+        "ZEC<->BTC Hardened Atomic Swap (10 confs, expiry 3000100)",
+        swap_secret_file,
+        &mut rng,
+    )?;
+
+    let finalized = FinalizedBlockSnapshot::new(
+        "zcash-mainnet",
+        3_000_050,
+        3_000_060,
+        Fr::from(0x1111u64),
+        Fr::from(0x2222u64),
+        Fr::from(0x3333u64),
+    );
+    let claim_res = claim_secure_swap(
+        &mut Cursor::new(&swap_wire),
+        &bob_wit,
+        &offer.rpc_orchard_bundle,
+        &finalized,
+        &mut rng,
+    )?;
+    if claim_res.plaintext != swap_secret_file {
+        return Err("hardened swap plaintext mismatch".into());
+    }
+
+    // 4 live adversarial attacks on App 1
+    let mut unfinal = finalized.clone();
+    unfinal.block_height = 3_000_059;
+    let rej_unfinal = claim_secure_swap(
+        &mut Cursor::new(&swap_wire),
+        &bob_wit,
+        &offer.rpc_orchard_bundle,
+        &unfinal,
+        &mut rng,
+    )
+    .is_err();
+
+    let mut expired = finalized.clone();
+    expired.tx_block_height = 3_000_101;
+    expired.block_height = 3_000_120;
+    let rej_expired = claim_secure_swap(
+        &mut Cursor::new(&swap_wire),
+        &bob_wit,
+        &offer.rpc_orchard_bundle,
+        &expired,
+        &mut rng,
+    )
+    .is_err();
+
+    let mut wrong_net = finalized.clone();
+    wrong_net.network = "zcash-testnet".into();
+    let rej_net = claim_secure_swap(
+        &mut Cursor::new(&swap_wire),
+        &bob_wit,
+        &offer.rpc_orchard_bundle,
+        &wrong_net,
+        &mut rng,
+    )
+    .is_err();
+
+    let mut tampered = swap_wire.clone();
+    if let Some(pos) = tampered.windows(4).position(|w| w == b"ZEC<") {
+        tampered[pos] ^= 1;
+    }
+    let rej_aad = claim_secure_swap(
+        &mut Cursor::new(&tampered),
+        &bob_wit,
+        &offer.rpc_orchard_bundle,
+        &finalized,
+        &mut rng,
+    )
+    .is_err();
+    if !(rej_unfinal && rej_expired && rej_net && rej_aad) {
+        return Err("one or more hardened swap attack tests unexpectedly succeeded".into());
+    }
+    let dt1 = t1.elapsed();
+
+    println!("=== Hardened App 1: Finality-Bound Shielded Atomic Swap (v2) ===");
+    println!(
+        "  Profile                : {}",
+        SecurityProfile::LaptopDemo.label()
+    );
+    println!(
+        "  Envelope size          : {} bytes ({:.2} MiB)",
+        swap_wire.len(),
+        swap_wire.len() as f64 / (1024.0 * 1024.0)
+    );
+    println!("  RPC Orchard bundle     : verified against locked action_public");
+    println!("  Finality Groth16       : PASS (depth-32 Merkle + 10 confs <= expiry)");
+    println!("  Recovered secret       : PASS (exact match)");
+    println!("  Attacks rejected (4/4) : unfinalized, expired, wrong-network, manifest-AAD tamper");
+    println!("  Elapsed                : {:.2?}", dt1);
+
+    // --- Hardened App 2: Strict Public/Private Pay-to-Decrypt Marketplace (Hardened Profile!) ---
+    let t2 = Instant::now();
+    let g = pallas::Point::generator();
+    let merchant_gd = g * pallas::Scalar::from(314u64);
+    let merchant_pkd = merchant_gd * pallas::Scalar::from(159u64);
+    let min_price: u64 = 50_000_000;
+    let dataset = b"CONFIDENTIAL ZCASH IRONWOOD MARKET DATASET v2 (strict public/private split)";
+
+    let mut listing_wire = Vec::new();
+    let (manifest, merchant_secret) = create_marketplace_listing(
+        &mut listing_wire,
+        "zcash-mainnet",
+        &merchant_gd,
+        &merchant_pkd,
+        min_price,
+        6,
+        false,
+        SecurityProfile::Hardened,
+        "Ironwood Shielded Dataset (0.5 ZEC min, 6 confs, Hardened profile)",
+        dataset,
+        &mut rng,
+    )?;
+
+    // Buyer reads ONLY public LISTING.zcpxe header and proves payment in zero knowledge
+    let inspected = inspect_marketplace_listing(&mut Cursor::new(&listing_wire))?;
+    let (pay_pub, pay_wit) =
+        sample_merchant_payment(9090, 120_000_000, 75_000_000, merchant_gd, merchant_pkd)?;
+    let (buyer_proof, trusted_block) = create_buyer_payment_proof(
+        &inspected,
+        &pay_pub,
+        &pay_wit,
+        3_100_000,
+        3_100_006,
+        Fr::from(0xCAFE_BABEu64),
+        Fr::from(0xDEAD_BEEFu64),
+        &mut rng,
+    )?;
+
+    // Stateless merchant settlement verifier checks Groth16 + trusted block -> issues unlock
+    let unlock = verify_payment_and_issue_unlock(&merchant_secret, &buyer_proof, &trusted_block)?;
+    let (_, recovered_data) =
+        decrypt_marketplace_listing(&mut Cursor::new(&listing_wire), pay_wit.v_new, &unlock)?;
+    if recovered_data != dataset {
+        return Err("hardened marketplace dataset mismatch".into());
+    }
+
+    // 5 live adversarial attacks on App 2
+    let mut other_secret = merchant_secret.clone();
+    other_secret.listing_id_hex = "ff".repeat(32);
+    let rej_replay =
+        verify_payment_and_issue_unlock(&other_secret, &buyer_proof, &trusted_block).is_err();
+
+    let mut low_conf = trusted_block.clone();
+    low_conf.block_height = 3_100_005;
+    let rej_conf =
+        verify_payment_and_issue_unlock(&merchant_secret, &buyer_proof, &low_conf).is_err();
+
+    let mut forged_hdr = trusted_block.clone();
+    forged_hdr.header_digest_hex = "00".repeat(32);
+    let rej_hdr =
+        verify_payment_and_issue_unlock(&merchant_secret, &buyer_proof, &forged_hdr).is_err();
+
+    let rej_underpay =
+        decrypt_marketplace_listing(&mut Cursor::new(&listing_wire), min_price - 1, &unlock)
+            .is_err();
+
+    let mut bad_g16 = buyer_proof.clone();
+    let first_byte = u8::from_str_radix(&bad_g16.groth16.proof_hex[0..2], 16).unwrap() ^ 1;
+    bad_g16.groth16.proof_hex = format!("{first_byte:02x}{}", &bad_g16.groth16.proof_hex[2..]);
+    let rej_g16 =
+        verify_payment_and_issue_unlock(&merchant_secret, &bad_g16, &trusted_block).is_err();
+
+    if !(rej_replay && rej_conf && rej_hdr && rej_underpay && rej_g16) {
+        return Err("one or more hardened marketplace attack tests unexpectedly succeeded".into());
+    }
+    let dt2 = t2.elapsed();
+
+    println!();
+    println!("=== Hardened App 2: Shielded Pay-to-Decrypt Marketplace (v2) ===");
+    println!(
+        "  Profile                : {}",
+        SecurityProfile::Hardened.label()
+    );
+    println!(
+        "  Listing ID             : {}...",
+        &manifest.listing_id_hex[..16]
+    );
+    println!(
+        "  Public LISTING.zcpxe   : {} bytes ({:.2} MiB, zero secrets inside!)",
+        listing_wire.len(),
+        listing_wire.len() as f64 / (1024.0 * 1024.0)
+    );
+    println!("  Buyer ZK Payment Proof : PASS (TrustlessIronwoodPayCircuit Groth16 + RPC bundle)");
+    println!("  Settlement Verifier    : PASS (trusted block header + 6 confs + listing_id)");
+    println!("  Buyer Decrypt (0.75ZEC): PASS (exact dataset recovered via parallel BN254 WE)");
+    println!(
+        "  Attacks rejected (5/5) : cross-listing replay, low-confs, forged-header, underpay, bad-Groth16"
+    );
+    println!("  Elapsed                : {:.2?}", dt2);
+    Ok(())
+}
+
+fn cmd_market_list(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut out_listing = None;
+    let mut out_secret = None;
+    let mut price: Option<u64> = None;
+    let mut network = "zcash-mainnet".to_string();
+    let mut confs: u64 = 6;
+    let mut hardened = false;
+    let mut desc = "Zcash Ironwood Shielded Listing (v2)".to_string();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = args.next(),
+            "--out-listing" => out_listing = args.next(),
+            "--out-secret" => out_secret = args.next(),
+            "--price" => {
+                let s = req_opt(args.next(), "--price")?;
+                price = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --price: {e}"))?,
+                );
+            }
+            "--network" => network = req_opt(args.next(), "--network")?,
+            "--confs" => {
+                let s = req_opt(args.next(), "--confs")?;
+                confs = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --confs: {e}"))?;
+            }
+            "--hardened" => hardened = true,
+            "--desc" => desc = req_opt(args.next(), "--desc")?,
+            other => return Err(format!("unknown option '{other}' for market-list")),
+        }
+    }
+
+    let in_path = req_opt(in_path, "--in")?;
+    let out_listing = req_opt(out_listing, "--out-listing")?;
+    let out_secret = req_opt(out_secret, "--out-secret")?;
+    let min_price = price.ok_or_else(|| "missing required option --price".to_string())?;
+    let profile = if hardened {
+        SecurityProfile::Hardened
+    } else {
+        SecurityProfile::LaptopDemo
+    };
+
+    let t0 = Instant::now();
+    let plaintext = fs::read(&in_path).map_err(|e| format!("failed to read '{in_path}': {e}"))?;
+    let mut rng = StdRng::from_entropy();
+    let g = pallas::Point::generator();
+    let gd_s = pallas::Scalar::from(rng.next_u64() | 1);
+    let pkd_s = pallas::Scalar::from(rng.next_u64() | 1);
+    let merchant_gd = g * gd_s;
+    let merchant_pkd = merchant_gd * pkd_s;
+
+    let file =
+        File::create(&out_listing).map_err(|e| format!("failed to create '{out_listing}': {e}"))?;
+    let mut writer = BufWriter::new(file);
+    let (manifest, secret) = create_marketplace_listing(
+        &mut writer,
+        network,
+        &merchant_gd,
+        &merchant_pkd,
+        min_price,
+        confs,
+        false,
+        profile,
+        desc,
+        &plaintext,
+        &mut rng,
+    )?;
+    drop(writer);
+
+    let secret_json = serde_json::to_string_pretty(&secret)
+        .map_err(|e| format!("serialize merchant secret failed: {e}"))?;
+    fs::write(&out_secret, secret_json)
+        .map_err(|e| format!("failed to write '{out_secret}': {e}"))?;
+
+    let size = fs::metadata(&out_listing).map(|m| m.len()).unwrap_or(0);
+    println!("=== Hardened Marketplace: Listing Published ===");
+    println!("  Profile        : {}", profile.label());
+    println!("  Listing ID     : {}", manifest.listing_id_hex);
+    println!(
+        "  Network        : {} (min {} confs)",
+        manifest.network, confs
+    );
+    println!("  Minimum price  : {} zatoshis", min_price);
+    println!("  PUBLIC listing : {out_listing} ({size} bytes — safe to publish!)");
+    println!("  PRIVATE secret : {out_secret} (KEEP ON MERCHANT NODE ONLY!)");
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_market_buy(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut listing_path = None;
+    let mut out_proof = None;
+    let mut out_block = None;
+    let mut amount: Option<u64> = None;
+    let mut seed: u64 = 9090;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--listing" => listing_path = args.next(),
+            "--out-proof" => out_proof = args.next(),
+            "--out-block" => out_block = args.next(),
+            "--amount" => {
+                let s = req_opt(args.next(), "--amount")?;
+                amount = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --amount: {e}"))?,
+                );
+            }
+            "--seed" => {
+                let s = req_opt(args.next(), "--seed")?;
+                seed = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            other => return Err(format!("unknown option '{other}' for market-buy")),
+        }
+    }
+
+    let listing_path = req_opt(listing_path, "--listing")?;
+    let out_proof = req_opt(out_proof, "--out-proof")?;
+    let out_block = req_opt(out_block, "--out-block")?;
+    let amount = amount.ok_or_else(|| "missing required option --amount".to_string())?;
+
+    let t0 = Instant::now();
+    let f =
+        File::open(&listing_path).map_err(|e| format!("failed to open '{listing_path}': {e}"))?;
+    let manifest = inspect_marketplace_listing(&mut BufReader::new(f))?;
+
+    let merchant_gd = pallas_point_from_hex(&manifest.merchant_gd_hex)?;
+    let merchant_pkd = pallas_point_from_hex(&manifest.merchant_pkd_hex)?;
+    let v_old = amount.saturating_add(25_000_000);
+    let (pay_pub, pay_wit) =
+        sample_merchant_payment(seed, v_old, amount, merchant_gd, merchant_pkd)?;
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0xB0B0_1234);
+    let tx_height = 3_100_000u64;
+    let finalized_height = tx_height + manifest.min_confirmations;
+    let (proof, block) = create_buyer_payment_proof(
+        &manifest,
+        &pay_pub,
+        &pay_wit,
+        tx_height,
+        finalized_height,
+        Fr::from(0xCAFE_BABEu64),
+        Fr::from(0xDEAD_BEEFu64),
+        &mut rng,
+    )?;
+
+    fs::write(
+        &out_proof,
+        serde_json::to_string_pretty(&proof).map_err(|e| format!("serialize proof: {e}"))?,
+    )
+    .map_err(|e| format!("failed to write '{out_proof}': {e}"))?;
+    fs::write(
+        &out_block,
+        serde_json::to_string_pretty(&block).map_err(|e| format!("serialize block: {e}"))?,
+    )
+    .map_err(|e| format!("failed to write '{out_block}': {e}"))?;
+
+    println!("=== Hardened Marketplace: Buyer ZK Payment Proof Created ===");
+    println!("  Listing ID     : {}", manifest.listing_id_hex);
+    println!(
+        "  Paid amount    : {amount} zat (min {} zat)",
+        manifest.min_price_zatoshis
+    );
+    println!("  ZK Proof JSON  : {out_proof} (zero buyer spending keys inside!)");
+    println!("  Finalized Block: {out_block} (height {finalized_height})");
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_market_settle(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut secret_path = None;
+    let mut proof_path = None;
+    let mut block_path = None;
+    let mut out_unlock = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--secret" => secret_path = args.next(),
+            "--proof" => proof_path = args.next(),
+            "--block" => block_path = args.next(),
+            "--out-unlock" => out_unlock = args.next(),
+            other => return Err(format!("unknown option '{other}' for market-settle")),
+        }
+    }
+
+    let secret_path = req_opt(secret_path, "--secret")?;
+    let proof_path = req_opt(proof_path, "--proof")?;
+    let block_path = req_opt(block_path, "--block")?;
+    let out_unlock = req_opt(out_unlock, "--out-unlock")?;
+
+    let t0 = Instant::now();
+    let secret: MerchantListingSecret = serde_json::from_str(
+        &fs::read_to_string(&secret_path)
+            .map_err(|e| format!("failed to read '{secret_path}': {e}"))?,
+    )
+    .map_err(|e| format!("invalid merchant secret JSON: {e}"))?;
+    let proof: BuyerPaymentProof = serde_json::from_str(
+        &fs::read_to_string(&proof_path)
+            .map_err(|e| format!("failed to read '{proof_path}': {e}"))?,
+    )
+    .map_err(|e| format!("invalid buyer proof JSON: {e}"))?;
+    let block: FinalizedBlockSnapshot = serde_json::from_str(
+        &fs::read_to_string(&block_path)
+            .map_err(|e| format!("failed to read '{block_path}': {e}"))?,
+    )
+    .map_err(|e| format!("invalid finalized block JSON: {e}"))?;
+
+    let unlock = verify_payment_and_issue_unlock(&secret, &proof, &block)?;
+    fs::write(
+        &out_unlock,
+        serde_json::to_string_pretty(&unlock).map_err(|e| format!("serialize unlock: {e}"))?,
+    )
+    .map_err(|e| format!("failed to write '{out_unlock}': {e}"))?;
+
+    println!("=== Hardened Marketplace: Settlement Verified & Unlock Issued ===");
+    println!("  Listing ID     : {}", unlock.listing_id_hex);
+    println!(
+        "  Groth16 & RPC  : VERIFIED against trusted finalized block {}",
+        block.block_height
+    );
+    println!("  Unlock token   : {out_unlock}");
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_market_open(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut listing_path = None;
+    let mut unlock_path = None;
+    let mut out_path = None;
+    let mut amount: Option<u64> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--listing" => listing_path = args.next(),
+            "--unlock" => unlock_path = args.next(),
+            "--out" => out_path = args.next(),
+            "--amount" => {
+                let s = req_opt(args.next(), "--amount")?;
+                amount = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --amount: {e}"))?,
+                );
+            }
+            other => return Err(format!("unknown option '{other}' for market-open")),
+        }
+    }
+
+    let listing_path = req_opt(listing_path, "--listing")?;
+    let unlock_path = req_opt(unlock_path, "--unlock")?;
+    let out_path = req_opt(out_path, "--out")?;
+    let amount = amount.ok_or_else(|| "missing required option --amount".to_string())?;
+
+    let t0 = Instant::now();
+    let unlock: UnlockAuthorization = serde_json::from_str(
+        &fs::read_to_string(&unlock_path)
+            .map_err(|e| format!("failed to read '{unlock_path}': {e}"))?,
+    )
+    .map_err(|e| format!("invalid unlock JSON: {e}"))?;
+
+    let f =
+        File::open(&listing_path).map_err(|e| format!("failed to open '{listing_path}': {e}"))?;
+    let (manifest, plaintext) =
+        decrypt_marketplace_listing(&mut BufReader::new(f), amount, &unlock)?;
+    fs::write(&out_path, &plaintext).map_err(|e| format!("failed to write '{out_path}': {e}"))?;
+
+    println!("=== Hardened Marketplace: Listing Decrypted ===");
+    println!("  Listing ID     : {}", manifest.listing_id_hex);
+    println!("  Description    : {}", manifest.description);
+    println!("  Profile        : {}", manifest.security_profile.label());
+    println!("  Output file    : {out_path} ({} bytes)", plaintext.len());
+    println!("  Elapsed        : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
@@ -1259,6 +1762,11 @@ fn main() -> ExitCode {
             cmd_demo_we(out_path)
         }
         "demo-usecases" => cmd_demo_usecases(),
+        "demo-secure" => cmd_demo_secure(),
+        "market-list" => cmd_market_list(&mut args),
+        "market-buy" => cmd_market_buy(&mut args),
+        "market-settle" => cmd_market_settle(&mut args),
+        "market-open" => cmd_market_open(&mut args),
         "swap-setup" => cmd_swap_setup(&mut args),
         "swap-lock" => cmd_swap_lock(&mut args),
         "swap-claim" => cmd_swap_claim(&mut args),
