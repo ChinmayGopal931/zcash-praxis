@@ -30,14 +30,15 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 | `praxis-ironwood::sinsemilla`, `sinsemilla_generators` | All 1,024 deployed Pallas Sinsemilla generators `S[0..1024]`, exact incomplete addition `⸭`, `CommitIvk`, `NoteCommit`, depth-32 `MerkleCRH` | `zcash/ironwood/Zcash/Circuits/Specs/{Sinsemilla,SinsemillaGenerators}.lean`, `Sinsemilla/Merkle.lean` |
 | `praxis-ironwood::compiler`, `bn254_verifier` | `BooleanRelationBuilder` + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets | `praxis-lean/Praxis/Relation.lean` |
 | `praxis-ironwood::groth16_pairing`, `groth16_fused`, `groth16_2chain` | Complete BN254 Groth16 optimal Ate pairing verifiers compiled into Praxis Boolean gates: baseline Karatsuba, 3×90-bit fused CRT (`U = 2,048`), and native-`Fr` `k = 6` 2-chain compiling strictly inside `Params::main_bn254()` | Architecture A verifier |
-| `praxis-ironwood::groth16_bridge`, `trustless_circuit`, `pallas_in_groth16` | Outer BN254 Groth16 circuits: `TrustlessIronwoodPayCircuit` / `TrustlessIronwoodSwapCircuit` (in-circuit depth-32 Poseidon Merkle + block finality) and `IronwoodPallasInGroth16Circuit` (non-native Pallas `Fp` `P128Pow5T3` Poseidon + Pallas curve + Sinsemilla `doubleAndAdd` inside BN254 R1CS) | Architecture A bridge |
+| `praxis-ironwood::groth16_bridge`, `trustless_circuit`, `pallas_in_groth16` | Outer BN254 Groth16 circuits: `TrustlessIronwoodPayCircuit` / `TrustlessIronwoodSwapCircuit` (in-circuit depth-32 Poseidon Merkle + block finality) and `IronwoodPallasInGroth16Circuit` + complete in-circuit `DeriveNullifier` (`P128Pow5T3` Poseidon + 2-bit windowed fixed-base Pallas `NullifierK` scalar mul + Sinsemilla `doubleAndAdd` inside BN254 R1CS) | Architecture A bridge |
+| `praxis-ironwood::arch_a_we` | End-to-end Architecture A streaming BN254 Witness Encryption (`N = 2,816`, ~8.8 MiB `ZPXE`+`ZCPX`) locked directly to a native-`Fr` `Fr2` pairing-verifier `Relation<Fr>` (zero `MQCommit`, zero shared secret) | Architecture A WE |
 | `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope + zero-auxiliary-variable Boolean Multivariate Quadratic (`MQ`) one-way commitment native to Praxis gates | Hybrid WE layer |
 | `praxis-ironwood::usecases` | End-to-end POCs for **Use Case 1 (Shielded Atomic Swap)** and **Use Case 2 (Pay-to-Decrypt Shielded Data Marketplace)** over real BN254 pairings | Application POCs |
 | `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, streaming `ZCPX` WE, and file-based `swap-*` / `pay-*` POC workflows | CLI binary |
 
 ## Quickstart
 
-Run the full release test suite (39 unit & integration tests across `praxis-core` and `praxis-ironwood`):
+Run the full release test suite (41 unit & integration tests across `praxis-core` and `praxis-ironwood`):
 
 ```bash
 cargo test --workspace --release
@@ -85,6 +86,7 @@ cargo run --release --bin zcash-praxis -- ironwood-verify
 cargo run --release --bin zcash-praxis -- groth16-compile
 cargo run --release --bin zcash-praxis -- groth16-fused
 cargo run --release --bin zcash-praxis -- pallas-groth16
+cargo run --release --bin zcash-praxis -- arch-a-demo
 cargo run --release --bin zcash-praxis -- bench
 cargo run --release --bin zcash-praxis -- demo-we
 ```

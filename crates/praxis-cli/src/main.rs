@@ -26,11 +26,12 @@ use praxis_ironwood::{
     IronwoodActionPublic, IronwoodActionPublicJson, PayToDecryptReceipt, PayToDecryptReceiptJson,
     claim_atomic_swap, compile_full_groth16_pairing_verifier,
     compile_fused_groth16_pairing_verifier, compile_native_2chain_groth16_in_params_main,
-    compute_pay_auth_digest, compute_swap_lock_digest, decrypt_pay_to_decrypt, derive_swap_secret,
-    encrypt_atomic_swap, encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex, note_q,
-    pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
-    prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
-    prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, sample_merchant_payment,
+    compute_pay_auth_digest, compute_swap_lock_digest, decrypt_arch_a_pairing_we,
+    decrypt_pay_to_decrypt, derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap,
+    encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex, note_q, pallas_base_to_hex,
+    pallas_point_from_hex, pallas_point_to_hex, prove_full_ironwood_action_groth16,
+    prove_ironwood_pallas_in_groth16, prove_trustless_ironwood_pay, prove_trustless_ironwood_swap,
+    sample_arch_a_pairing_statement, sample_merchant_payment,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,8 @@ CORE COMMANDS:
     pallas-groth16           Prove authentic Zcash Ironwood Pallas P128Pow5T3 Poseidon &
                              Sinsemilla doubleAndAdd INSIDE BN254 Groth16 (non-native Fp),
                              verify Zcash RPC JSON roundtrip, and compile to Praxis Relation
+    arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
+                             locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
                              GT ops/sec, and Params.main Groth16 verifier fit on this CPU
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
@@ -559,6 +562,70 @@ fn cmd_pallas_groth16() -> Result<(), String> {
         "  Fused Praxis compile   : PASS ({} vars, {} gates, {:.2?})",
         pm.num_vars, pm.num_gates, dt_praxis
     );
+    Ok(())
+}
+
+fn cmd_arch_a_demo() -> Result<(), String> {
+    let mut rng = StdRng::seed_from_u64(0xA4C4_2026);
+    let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+    let action_pub = iw
+        .derive_public(true, true)
+        .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
+    let (manifest, pairing_wit) = sample_arch_a_pairing_statement(
+        &action_pub,
+        "Trustless Architecture A Fr6 Pairing-Verifier Witness Encryption",
+    );
+
+    let secret_payload =
+        b"TRUSTLESS ARCHITECTURE-A PAYLOAD: unlocked purely by valid Fr2 pairing proof on BN254!";
+
+    let te = Instant::now();
+    let mut envelope = Vec::new();
+    encrypt_arch_a_pairing_we(&mut envelope, &manifest, secret_payload, &mut rng)?;
+    let dt_enc = te.elapsed();
+
+    let td = Instant::now();
+    let mut cur = Cursor::new(&envelope);
+    let (_m, recovered) = decrypt_arch_a_pairing_we(&mut cur, &pairing_wit)?;
+    let dt_dec = td.elapsed();
+    if recovered != secret_payload {
+        return Err("Architecture A decrypted payload mismatch".into());
+    }
+
+    let mut bad_wit = pairing_wit;
+    bad_wit.ax += Fr::from(1u64);
+    let mut bad_cur = Cursor::new(&envelope);
+    if decrypt_arch_a_pairing_we(&mut bad_cur, &bad_wit).is_ok() {
+        return Err("tampered pairing proof was not rejected".into());
+    }
+
+    let mb = (envelope.len() as f64) / (1024.0 * 1024.0);
+    println!("=== End-to-End Architecture A Pairing-Verifier Witness Encryption (BN254) ===");
+    println!("  Statement              : G1 curve check + c*c_inv==1 + Fr2 Miller step + f*M==1");
+    println!(
+        "  Praxis circuit         : N = {}, gates = {}, U = {}",
+        manifest.praxis_params.n_vars, manifest.praxis_params.gates_max, manifest.praxis_params.u
+    );
+    println!(
+        "  ZPXE+ZCPX envelope     : {} bytes ({:.2} MiB)",
+        envelope.len(),
+        mb
+    );
+    println!(
+        "  Streaming encrypt      : {:.2?} ({:.2} MiB/s) [encryptor never sees witness!]",
+        dt_enc,
+        mb / dt_enc.as_secs_f64()
+    );
+    println!(
+        "  Streaming decrypt      : {:.2?} ({:.2} MiB/s, constant RAM)",
+        dt_dec,
+        mb / dt_dec.as_secs_f64()
+    );
+    println!(
+        "  Recovered payload      : {:?}",
+        std::str::from_utf8(&recovered).unwrap_or("<bytes>")
+    );
+    println!("  Tampered proof rejected: PASS");
     Ok(())
 }
 
@@ -1171,6 +1238,7 @@ fn main() -> ExitCode {
         "groth16-compile" => cmd_groth16_compile(),
         "groth16-fused" => cmd_groth16_fused(),
         "pallas-groth16" => cmd_pallas_groth16(),
+        "arch-a-demo" => cmd_arch_a_demo(),
         "bench" => cmd_bench(),
         "demo-we" => {
             let mut out_path = None;

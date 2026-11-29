@@ -674,18 +674,28 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     let legs = leg_list(p);
     let cells = cell_list(p);
 
-    // Helper: fold a streamed G1 row of length n_cols into ∑ x[i] * pt[i]
-    let fold_g1_row = |r: &mut R| -> Result<G1Projective> {
-        let mut acc = G1Projective::zero();
-        for &xi in x.iter().take(n_cols) {
-            let pt = read_g1(r)?;
-            if xi.is_one() {
-                acc += pt;
-            } else if !xi.is_zero() {
-                acc += pt * xi;
-            }
-        }
-        Ok(acc)
+    // Helper: fold a streamed G1 row of length n_cols into ∑ x[i] * pt[i] in parallel with rayon
+    let mut g1_row_buf = vec![0u8; n_cols * BN254_G1_COMPRESSED_BYTES];
+    let mut fold_g1_row = |r: &mut R| -> Result<G1Projective> {
+        r.read_exact(&mut g1_row_buf).map_err(io_err)?;
+        g1_row_buf
+            .par_chunks_exact(BN254_G1_COMPRESSED_BYTES)
+            .zip(x[..n_cols].par_iter())
+            .try_fold(G1Projective::zero, |mut acc, (chunk, &xi)| {
+                if !xi.is_zero() {
+                    let aff = G1Affine::deserialize_compressed(chunk).map_err(|e| {
+                        PraxisError::DecryptionError(format!("G1 deserialize failed: {e}"))
+                    })?;
+                    let pt: G1Projective = aff.into();
+                    if xi.is_one() {
+                        acc += pt;
+                    } else {
+                        acc += pt * xi;
+                    }
+                }
+                Ok(acc)
+            })
+            .try_reduce(G1Projective::zero, |a, b| Ok(a + b))
     };
 
     // 1. Stream G1 block
@@ -736,18 +746,28 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     let gy_x = fold_g1_row(r)?;
 
     // 2. Stream Plain then Alpha G2 sectors and evaluate (lam0, psi0), (lam1, psi1)
-    let eval_sector = |r: &mut R| -> Result<(PairingOutput<Bn254>, PairingOutput<Bn254>)> {
-        let fold_g2_row = |r: &mut R| -> Result<G2Projective> {
-            let mut acc = G2Projective::zero();
-            for &xj in x.iter().take(n_cols) {
-                let pt = read_g2(r)?;
-                if xj.is_one() {
-                    acc += pt;
-                } else if !xj.is_zero() {
-                    acc += pt * xj;
-                }
-            }
-            Ok(acc)
+    let mut g2_row_buf = vec![0u8; n_cols * BN254_G2_COMPRESSED_BYTES];
+    let mut eval_sector = |r: &mut R| -> Result<(PairingOutput<Bn254>, PairingOutput<Bn254>)> {
+        let mut fold_g2_row = |r: &mut R| -> Result<G2Projective> {
+            r.read_exact(&mut g2_row_buf).map_err(io_err)?;
+            g2_row_buf
+                .par_chunks_exact(BN254_G2_COMPRESSED_BYTES)
+                .zip(x[..n_cols].par_iter())
+                .try_fold(G2Projective::zero, |mut acc, (chunk, &xj)| {
+                    if !xj.is_zero() {
+                        let aff = G2Affine::deserialize_compressed(chunk).map_err(|e| {
+                            PraxisError::DecryptionError(format!("G2 deserialize failed: {e}"))
+                        })?;
+                        let pt: G2Projective = aff.into();
+                        if xj.is_one() {
+                            acc += pt;
+                        } else {
+                            acc += pt * xj;
+                        }
+                    }
+                    Ok(acc)
+                })
+                .try_reduce(G2Projective::zero, |a, b| Ok(a + b))
         };
 
         let mut r1_x = Vec::with_capacity(legs.len());

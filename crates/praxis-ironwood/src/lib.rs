@@ -3,6 +3,7 @@
 //! Bridges Ironwood's Pasta/Pallas shielded pool types (aligned with `zcash/ironwood`)
 //! with Praxis witness encryption over BN254 (aligned with `psivesely/praxis-lean`).
 
+pub mod arch_a_we;
 pub mod bn254_verifier;
 pub mod compiler;
 pub mod envelope;
@@ -20,6 +21,11 @@ pub mod trustless_circuit;
 pub mod types;
 pub mod usecases;
 
+pub use arch_a_we::{
+    ArchAPairingManifest, ArchAPairingWitness, arch_a_pairing_we_params,
+    build_arch_a_pairing_relation, decrypt_arch_a_pairing_we, encrypt_arch_a_pairing_we,
+    sample_arch_a_pairing_statement,
+};
 pub use bn254_verifier::{
     Bn254G1Var, Bn254G2Var, Groth16RelationSummary, NonNativeFq2Var, NonNativeFqVar,
     compile_groth16_proof_curve_checks,
@@ -52,8 +58,9 @@ pub use mq_commit::{
 };
 pub use pallas_in_groth16::{
     IronwoodPallasInGroth16Circuit, PallasFpArk, PallasFpVar, PallasInGroth16Metrics,
-    PallasPointVar, ironwood_poseidon_hash_2_var, pallas_ark_from_raw, pallas_ark_to_bn254_halves,
-    pallas_ark_to_pasta, pasta_to_pallas_ark, prove_ironwood_pallas_in_groth16,
+    PallasPointVar, ironwood_derive_nullifier_var, ironwood_poseidon_hash_2_var,
+    pallas_ark_from_raw, pallas_ark_to_bn254_halves, pallas_ark_to_pasta, pasta_to_pallas_ark,
+    prove_ironwood_pallas_in_groth16,
 };
 pub use sinsemilla::{
     SINSEMILLA_K, commit_ivk, commit_ivk_chunks, compute_merkle_root, incomplete_add,

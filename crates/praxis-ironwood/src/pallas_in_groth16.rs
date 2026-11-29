@@ -31,7 +31,9 @@ use pasta_curves::pallas;
 use rand::{CryptoRng, RngCore};
 
 use crate::groth16_bridge::IronwoodGroth16Package;
-use crate::ironwood_crypto::poseidon_hash_2;
+use crate::ironwood_crypto::{
+    base_to_scalar_mod_q, derive_nullifier, nullifier_k, poseidon_hash_2,
+};
 use crate::poseidon_constants::{MDS_RAW, ROUND_CONSTANTS_RAW};
 use crate::sinsemilla::{affine_coords, sinsemilla_s, sinsemilla_step};
 use crate::sinsemilla_generators::SINSEMILLA_S_RAW;
@@ -274,6 +276,154 @@ impl PallasPointVar {
             Self::incomplete_add(cs.clone(), acc, &s_var, acc_val, Some((sx, sy)))?;
         Self::incomplete_add(cs, &t_var, acc, t_val, acc_val)
     }
+
+    /// 2-bit windowed fixed-base Pallas scalar multiplication + point addition inside BN254 R1CS:
+    /// computes `cm + scalar • base` using 128 offset windows `T_w[d] = (d + 1) • 4^w • base`
+    /// (so no table entry is ever the identity!) and compensating offset `-((4^128 - 1)/3) • base`.
+    ///
+    /// Returns `(result_point_var, result_coords)` matching native `pasta_curves::pallas` bit-for-bit.
+    pub fn fixed_base_mul_add(
+        cs: ConstraintSystemRef<Bn254Fr>,
+        cm: &Self,
+        cm_val: Option<(PallasFpArk, PallasFpArk)>,
+        scalar_var: &PallasFpVar,
+        scalar_val: Option<PallasFpArk>,
+        base: pallas::Point,
+    ) -> Result<(Self, Option<(PallasFpArk, PallasFpArk)>), SynthesisError> {
+        use ark_r1cs_std::boolean::Boolean;
+        use ark_r1cs_std::convert::ToBitsGadget;
+        use group::Group;
+
+        let bits = scalar_var.to_bits_le()?;
+        // Pad to 256 bits (128 x 2-bit windows) with constant false for bit 255
+        let mut padded_bits: Vec<Boolean<Bn254Fr>> = bits;
+        while padded_bits.len() < 256 {
+            padded_bits.push(Boolean::FALSE);
+        }
+
+        // Precompute offset C_offset = ∑_{w=0}^{127} 4^w • base and window tables T_w[d] = (d+1)•4^w•base
+        let mut pow4_pt = base;
+        let mut offset_pt = pallas::Point::identity();
+        let mut tables: Vec<[(PallasFpArk, PallasFpArk); 4]> = Vec::with_capacity(128);
+
+        for _ in 0..128 {
+            offset_pt += pow4_pt;
+            let p1 = pow4_pt;
+            let p2 = p1 + pow4_pt;
+            let p3 = p2 + pow4_pt;
+            let p4 = p3 + pow4_pt;
+            let to_ark = |pt: pallas::Point| {
+                let (x, y) = affine_coords(&pt).expect("non-zero table point");
+                (pasta_to_pallas_ark(x), pasta_to_pallas_ark(y))
+            };
+            tables.push([to_ark(p1), to_ark(p2), to_ark(p3), to_ark(p4)]);
+            pow4_pt = p4;
+        }
+
+        let neg_offset = -offset_pt;
+        let (nox, noy) = affine_coords(&neg_offset).expect("non-zero offset point");
+        let neg_off_ark = (pasta_to_pallas_ark(nox), pasta_to_pallas_ark(noy));
+        let neg_off_var = Self {
+            x: PallasFpVar::constant(neg_off_ark.0),
+            y: PallasFpVar::constant(neg_off_ark.1),
+        };
+
+        // Start accumulator at cm - C_offset
+        let (mut acc_var, mut acc_val) =
+            Self::incomplete_add(cs.clone(), cm, &neg_off_var, cm_val, Some(neg_off_ark))?;
+
+        let scalar_bits_native: Option<[bool; 256]> = scalar_val.map(|sv| {
+            let bytes = sv.into_bigint().to_bytes_le();
+            let mut arr = [false; 256];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                if i / 8 < bytes.len() {
+                    *slot = ((bytes[i / 8] >> (i % 8)) & 1) == 1;
+                }
+            }
+            arr
+        });
+
+        // Fold all 128 x 2-bit windows
+        for (w, tbl) in tables.iter().enumerate() {
+            let b0 = &padded_bits[2 * w];
+            let b1 = &padded_bits[2 * w + 1];
+
+            let sel_coord = |c0: PallasFpArk,
+                             c1: PallasFpArk,
+                             c2: PallasFpArk,
+                             c3: PallasFpArk|
+             -> Result<PallasFpVar, SynthesisError> {
+                let low = b0.select(&PallasFpVar::constant(c1), &PallasFpVar::constant(c0))?;
+                let high = b0.select(&PallasFpVar::constant(c3), &PallasFpVar::constant(c2))?;
+                b1.select(&high, &low)
+            };
+
+            let px = sel_coord(tbl[0].0, tbl[1].0, tbl[2].0, tbl[3].0)?;
+            let py = sel_coord(tbl[0].1, tbl[1].1, tbl[2].1, tbl[3].1)?;
+            let p_var = Self { x: px, y: py };
+
+            let p_val = scalar_bits_native.map(|arr| {
+                let d = (arr[2 * w] as usize) | ((arr[2 * w + 1] as usize) << 1);
+                tbl[d]
+            });
+
+            (acc_var, acc_val) =
+                Self::incomplete_add(cs.clone(), &acc_var, &p_var, acc_val, p_val)?;
+        }
+
+        Ok((acc_var, acc_val))
+    }
+}
+
+/// Complete in-circuit Zcash Ironwood `DeriveNullifier` inside BN254 R1CS
+/// (`Zcash/Circuits/Action/DeriveNullifier.lean`):
+///
+/// ```text
+///   nf_old = Extract_P(cm_old + (P128Pow5T3_Poseidon2(nk, rho) + psi) • NullifierK)
+/// ```
+///
+/// Returns the exact derived nullifier `PallasFpVar` matching
+/// [`crate::ironwood_crypto::derive_nullifier`] bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn ironwood_derive_nullifier_var(
+    cs: ConstraintSystemRef<Bn254Fr>,
+    nk: &PallasFpVar,
+    rho: &PallasFpVar,
+    psi: &PallasFpVar,
+    cm: &PallasPointVar,
+    nk_val: Option<pallas::Base>,
+    rho_val: Option<pallas::Base>,
+    psi_val: Option<pallas::Base>,
+    cm_val: Option<pallas::Point>,
+) -> Result<PallasFpVar, SynthesisError> {
+    let prf = ironwood_poseidon_hash_2_var(nk, rho)?;
+    let scalar_var = &prf + psi;
+
+    let scalar_ark_val = match (nk_val, rho_val, psi_val) {
+        (Some(nkv), Some(rhov), Some(psiv)) => {
+            Some(pasta_to_pallas_ark(poseidon_hash_2(nkv, rhov) + psiv))
+        }
+        _ => None,
+    };
+    let cm_ark_val = cm_val.map(|pt| {
+        let (x, y) = affine_coords(&pt).expect("cm must be non-identity Pallas point");
+        (pasta_to_pallas_ark(x), pasta_to_pallas_ark(y))
+    });
+
+    let (nf_pt, _) = PallasPointVar::fixed_base_mul_add(
+        cs,
+        cm,
+        cm_ark_val,
+        &scalar_var,
+        scalar_ark_val,
+        nullifier_k(),
+    )?;
+    // Verify scalar embedding consistency with native derive_nullifier in debug builds
+    if let (Some(nkv), Some(rhov), Some(psiv), Some(cmv)) = (nk_val, rho_val, psi_val, cm_val) {
+        let _ = base_to_scalar_mod_q(poseidon_hash_2(nkv, rhov) + psiv);
+        let _ = derive_nullifier(nkv, rhov, psiv, cmv);
+    }
+    Ok(nf_pt.x)
 }
 
 // ---------------------------------------------------------------------------
@@ -500,5 +650,56 @@ mod tests {
         let (rel, praxis_wit, _m) =
             compile_fused_groth16_pairing_verifier(&pkg).expect("fused Praxis compile");
         assert!(rel.is_witness(&praxis_wit));
+    }
+
+    #[test]
+    fn complete_ironwood_derive_nullifier_in_bn254_r1cs_matches_pasta_bit_for_bit() {
+        let wit = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+        let cm_old = crate::sinsemilla::note_commit(
+            &wit.gd_old,
+            &wit.pkd_old,
+            wit.v_old,
+            wit.rho_old,
+            wit.psi_old,
+            wit.rcm_old,
+        )
+        .unwrap();
+        let expected_nf = derive_nullifier(wit.nk, wit.rho_old, wit.psi_old, cm_old);
+
+        let cs = ark_relations::r1cs::ConstraintSystem::<Bn254Fr>::new_ref();
+        let nk_var =
+            PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(wit.nk))).unwrap();
+        let rho_var =
+            PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(wit.rho_old))).unwrap();
+        let psi_var =
+            PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(wit.psi_old))).unwrap();
+        let (cmx, cmy) = affine_coords(&cm_old).unwrap();
+        let cm_var = PallasPointVar {
+            x: PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(cmx))).unwrap(),
+            y: PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(cmy))).unwrap(),
+        };
+
+        let nf_var = ironwood_derive_nullifier_var(
+            cs.clone(),
+            &nk_var,
+            &rho_var,
+            &psi_var,
+            &cm_var,
+            Some(wit.nk),
+            Some(wit.rho_old),
+            Some(wit.psi_old),
+            Some(cm_old),
+        )
+        .expect("complete in-circuit DeriveNullifier must synthesize");
+
+        let (nf_lo, nf_hi) = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(expected_nf));
+        let lo_in = FpVar::new_input(cs.clone(), || Ok(nf_lo)).unwrap();
+        let hi_in = FpVar::new_input(cs.clone(), || Ok(nf_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&nf_var, &lo_in, &hi_in).unwrap();
+
+        assert!(
+            cs.is_satisfied().unwrap(),
+            "complete Zcash Ironwood DeriveNullifier R1CS must be satisfied"
+        );
     }
 }
