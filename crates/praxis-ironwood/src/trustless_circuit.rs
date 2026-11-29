@@ -18,11 +18,11 @@
 //! through [`crate::groth16_fused::compile_fused_groth16_pairing_verifier`] into Praxis
 //! Boolean quadratic `Relation<Fr>` gates.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ark_bn254::{Bn254, Fr};
 use ark_ff::{AdditiveGroup, Field, PrimeField, Zero};
-use ark_groth16::{Groth16, ProvingKey};
+use ark_groth16::{Groth16, ProvingKey, VerifyingKey};
 use ark_r1cs_std::{
     alloc::AllocVar,
     boolean::Boolean,
@@ -34,7 +34,7 @@ use ark_snark::SNARK;
 use ff::PrimeField as FfPrimeField;
 use group::GroupEncoding;
 use pasta_curves::pallas;
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
 
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::ironwood_crypto::FullIronwoodActionWitness;
@@ -422,6 +422,47 @@ impl ConstraintSynthesizer<Fr> for TrustlessIronwoodPayCircuit {
     }
 }
 
+type CachedGroth16KeyPair = Arc<(ProvingKey<Bn254>, VerifyingKey<Bn254>)>;
+
+fn trustless_pay_keys() -> Result<CachedGroth16KeyPair, SynthesisError> {
+    static PAY_KEYS: OnceLock<Result<CachedGroth16KeyPair, SynthesisError>> = OnceLock::new();
+    PAY_KEYS
+        .get_or_init(|| {
+            let seed = *blake3::hash(b"zcash-praxis/trustless-pay-groth16/setup/v1").as_bytes();
+            let mut setup_rng = StdRng::from_seed(seed);
+            let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
+                TrustlessIronwoodPayCircuit::empty_for_setup(),
+                &mut setup_rng,
+            )?;
+            Ok(Arc::new((pk, vk)))
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|&e| e)
+}
+
+/// Canonical deterministic BN254 Groth16 verifying key for [`TrustlessIronwoodPayCircuit`].
+pub fn trustless_pay_verifying_key() -> Result<VerifyingKey<Bn254>, SynthesisError> {
+    Ok(trustless_pay_keys()?.1.clone())
+}
+
+fn trustless_swap_keys() -> Result<CachedGroth16KeyPair, SynthesisError> {
+    static SWAP_KEYS: OnceLock<Result<CachedGroth16KeyPair, SynthesisError>> = OnceLock::new();
+    SWAP_KEYS
+        .get_or_init(|| {
+            let seed = *blake3::hash(b"zcash-praxis/trustless-swap-groth16/setup/v1").as_bytes();
+            let mut setup_rng = StdRng::from_seed(seed);
+            let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
+                TrustlessIronwoodSwapCircuit::empty_for_setup(),
+                &mut setup_rng,
+            )?;
+            Ok(Arc::new((pk, vk)))
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|&e| e)
+}
+
 /// Generate a trustless BN254 Groth16 proof for a verified Zcash Ironwood payment to
 /// `(merchant_gd, merchant_pkd)` with `v_new >= min_price_zatoshis`, included in a finalized
 /// Zcash block header.
@@ -467,10 +508,8 @@ pub fn prove_trustless_ironwood_pay<R: RngCore + CryptoRng>(
         finality_qc_digest,
     );
 
-    let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
-        TrustlessIronwoodPayCircuit::empty_for_setup(),
-        rng,
-    )?;
+    let keys = trustless_pay_keys()?;
+    let (pk, vk) = &*keys;
 
     let circuit = TrustlessIronwoodPayCircuit {
         merchant_addr_digest: Some(merchant_addr_digest),
@@ -493,15 +532,15 @@ pub fn prove_trustless_ironwood_pay<R: RngCore + CryptoRng>(
         finalized_block_digest,
         listing_domain,
     ];
-    let proof = Groth16::<Bn254>::prove(&pk, circuit, rng)?;
+    let proof = Groth16::<Bn254>::prove(pk, circuit, rng)?;
 
     Ok((
-        pk,
+        pk.clone(),
         IronwoodGroth16Package {
             action_public,
             public_inputs,
             proof,
-            vk,
+            vk: vk.clone(),
         },
         finalized_block_digest,
     ))
@@ -635,10 +674,8 @@ pub fn prove_trustless_ironwood_swap<R: RngCore + CryptoRng>(
     let finalized_block_digest =
         finalized_block_header_digest(prev_block_hash, block_height, nf_root, finality_qc_digest);
 
-    let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
-        TrustlessIronwoodSwapCircuit::empty_for_setup(),
-        rng,
-    )?;
+    let keys = trustless_swap_keys()?;
+    let (pk, vk) = &*keys;
 
     let circuit = TrustlessIronwoodSwapCircuit {
         expected_nf_digest: Some(expected_nf_digest),
@@ -657,15 +694,15 @@ pub fn prove_trustless_ironwood_swap<R: RngCore + CryptoRng>(
         finalized_block_digest,
         swap_terms_digest,
     ];
-    let proof = Groth16::<Bn254>::prove(&pk, circuit, rng)?;
+    let proof = Groth16::<Bn254>::prove(pk, circuit, rng)?;
 
     Ok((
-        pk,
+        pk.clone(),
         IronwoodGroth16Package {
             action_public,
             public_inputs,
             proof,
-            vk,
+            vk: vk.clone(),
         },
         finalized_block_digest,
     ))
@@ -677,7 +714,6 @@ mod tests {
     use crate::groth16_fused::compile_fused_groth16_pairing_verifier;
     use crate::usecases::sample_merchant_payment;
     use group::Group;
-    use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
     fn trustless_pay_and_swap_groth16_circuits_prove_verify_and_compile_to_fused_praxis() {
@@ -692,7 +728,7 @@ mod tests {
                 .unwrap();
 
         let (_pk, pay_pkg, _blk) = prove_trustless_ironwood_pay(
-            pay_pub,
+            pay_pub.clone(),
             &pay_wit,
             &merchant_gd,
             &merchant_pkd,
@@ -705,6 +741,24 @@ mod tests {
         )
         .expect("trustless pay Groth16 prove");
         assert!(pay_pkg.verify().unwrap());
+
+        // Repeat pay call reuses cached PK/VK and yields a distinct verifying proof
+        let (_pk_rep, pay_pkg_rep, _blk_rep) = prove_trustless_ironwood_pay(
+            pay_pub,
+            &pay_wit,
+            &merchant_gd,
+            &merchant_pkd,
+            50_000_000,
+            Fr::from(0xAAAA_BBBBu64),
+            2_950_000,
+            Fr::from(0xCCCC_DDDDu64),
+            Fr::from(43u64),
+            &mut rng,
+        )
+        .expect("cached trustless pay Groth16 prove");
+        assert_eq!(pay_pkg.vk, pay_pkg_rep.vk);
+        assert_ne!(pay_pkg.proof, pay_pkg_rep.proof);
+        assert!(pay_pkg_rep.verify().unwrap());
 
         // Underpayment is rejected in-circuit (Unsatisfiable)
         let (low_pub, low_wit) =
@@ -736,7 +790,7 @@ mod tests {
         let swap_wit = FullIronwoodActionWitness::sample(777, 100_000_000, 99_990_000, true);
         let swap_pub = swap_wit.derive_public(true, true).unwrap();
         let (_pk2, swap_pkg, _blk2) = prove_trustless_ironwood_swap(
-            swap_pub,
+            swap_pub.clone(),
             &swap_wit,
             Fr::from(0x1111_2222u64),
             2_950_100,
@@ -747,6 +801,37 @@ mod tests {
         )
         .expect("trustless swap Groth16 prove");
         assert!(swap_pkg.verify().unwrap());
+
+        // Repeat swap call reuses cached PK/VK and yields a distinct verifying proof
+        let (_pk2_rep, swap_pkg_rep, _blk2_rep) = prove_trustless_ironwood_swap(
+            swap_pub.clone(),
+            &swap_wit,
+            Fr::from(0x1111_2222u64),
+            2_950_100,
+            2_950_000,
+            Fr::from(0x3333_4444u64),
+            Fr::from(1000u64),
+            &mut rng,
+        )
+        .expect("cached trustless swap Groth16 prove");
+        assert_eq!(swap_pkg.vk, swap_pkg_rep.vk);
+        assert_ne!(swap_pkg.proof, swap_pkg_rep.proof);
+        assert!(swap_pkg_rep.verify().unwrap());
+
+        // Below minimum block height is rejected
+        assert!(
+            prove_trustless_ironwood_swap(
+                swap_pub,
+                &swap_wit,
+                Fr::from(0x1111_2222u64),
+                2_949_999,
+                2_950_000,
+                Fr::from(0x3333_4444u64),
+                Fr::from(999u64),
+                &mut rng,
+            )
+            .is_err()
+        );
 
         // Tampering finalized_block_digest invalidates the swap proof
         let mut bad_swap = swap_pkg;

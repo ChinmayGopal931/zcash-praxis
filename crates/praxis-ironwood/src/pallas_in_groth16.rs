@@ -16,19 +16,33 @@
 //! and the resulting BN254 Groth16 proof compiles directly into a Praxis `Relation<Fr>`
 //! via [`crate::groth16_fused::compile_fused_groth16_pairing_verifier`].
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use ark_bn254::{Bn254, Fr as Bn254Fr};
-use ark_ff::{BigInteger, Field, One, PrimeField};
-use ark_groth16::{Groth16, ProvingKey};
+use ark_ff::{BigInteger, Field, One, PrimeField, Zero};
+use ark_groth16::{Groth16, ProvingKey, VerifyingKey};
 use ark_r1cs_std::{
     alloc::AllocVar,
     eq::EqGadget,
-    fields::{FieldVar, emulated_fp::EmulatedFpVar, fp::FpVar},
+    fields::{
+        FieldVar,
+        emulated_fp::{
+            AllocatedEmulatedFpVar, AllocatedMulResultVar, EmulatedFpVar,
+            params::{OptimizationType, get_params},
+        },
+        fp::{AllocatedFp, FpVar},
+    },
 };
-use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
+use ark_relations::r1cs::{
+    ConstraintSynthesizer, ConstraintSystemRef, LinearCombination, OptimizationGoal,
+    SynthesisError, Variable,
+};
 use ark_snark::SNARK;
 use ff::PrimeField as FfPrimeField;
 use pasta_curves::pallas;
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
 
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::ironwood_crypto::{
@@ -148,21 +162,380 @@ fn pow5_pallas_var(x: &PallasFpVar) -> Result<PallasFpVar, SynthesisError> {
     Ok(x4 * x)
 }
 
-fn apply_ironwood_mds_var(state: &[PallasFpVar; 3]) -> Result<[PallasFpVar; 3], SynthesisError> {
-    let mut out: [PallasFpVar; 3] = [
-        PallasFpVar::zero(),
-        PallasFpVar::zero(),
-        PallasFpVar::zero(),
-    ];
-    for i in 0..3 {
-        let mut acc = PallasFpVar::zero();
-        for j in 0..3 {
-            let m = pallas_ark_from_raw(MDS_RAW[i][j]);
-            acc += &state[j] * PallasFpVar::constant(m);
+const POSEIDON_FULL_HALF: usize = 4;
+const POSEIDON_PARTIAL_ROUNDS: usize = 56;
+const POSEIDON_TOTAL_ROUNDS: usize = 64;
+
+struct PartialS0Step {
+    beta1: PallasFpArk,
+    beta2: PallasFpArk,
+    alphas: Vec<PallasFpArk>,
+    const0: PallasFpArk,
+}
+
+struct PoseidonSparsePlan {
+    m: [[PallasFpArk; 3]; 3],
+    m_init: [[PallasFpArk; 3]; 3],
+    rc: [[PallasFpArk; 3]; POSEIDON_TOTAL_ROUNDS],
+    partial_s0: Vec<PartialS0Step>,
+    partial_s1_w: [PallasFpArk; POSEIDON_PARTIAL_ROUNDS],
+    partial_s1_const: PallasFpArk,
+    partial_s2_w: [PallasFpArk; POSEIDON_PARTIAL_ROUNDS],
+    partial_s2_const: PallasFpArk,
+}
+
+impl PoseidonSparsePlan {
+    fn build() -> Self {
+        let mut m = [[PallasFpArk::zero(); 3]; 3];
+        for (i, row) in MDS_RAW.iter().enumerate() {
+            for (j, &limbs) in row.iter().enumerate() {
+                m[i][j] = pallas_ark_from_raw(limbs);
+            }
         }
-        out[i] = acc;
+
+        let mut rc = [[PallasFpArk::zero(); 3]; POSEIDON_TOTAL_ROUNDS];
+        for (r, row) in ROUND_CONSTANTS_RAW.iter().enumerate() {
+            for (j, &limbs) in row.iter().enumerate() {
+                rc[r][j] = pallas_ark_from_raw(limbs);
+            }
+        }
+
+        let mut s00 = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+        let mut v1_arr = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+        let mut v2_arr = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+        let mut w1 = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+        let mut w2 = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+        let mut rc_p1 = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+        let mut rc_p2 = [PallasFpArk::zero(); POSEIDON_PARTIAL_ROUNDS];
+
+        let mut a = m;
+        let mut m_init = [[PallasFpArk::zero(); 3]; 3];
+
+        for k in (0..POSEIDON_PARTIAL_ROUNDS).rev() {
+            let d00 = a[1][1];
+            let d01 = a[1][2];
+            let d10 = a[2][1];
+            let d11 = a[2][2];
+
+            let det = d00 * d11 - d01 * d10;
+            let det_inv = det
+                .inverse()
+                .expect("Ironwood Poseidon partial MDS submatrix must be invertible");
+
+            let v1 = (a[0][1] * d11 - a[0][2] * d10) * det_inv;
+            let v2 = (-a[0][1] * d01 + a[0][2] * d00) * det_inv;
+
+            s00[k] = a[0][0];
+            v1_arr[k] = v1;
+            v2_arr[k] = v2;
+            w1[k] = a[1][0];
+            w2[k] = a[2][0];
+
+            let rc_k = rc[POSEIDON_FULL_HALF + k];
+            rc_p1[k] = d00 * rc_k[1] + d01 * rc_k[2];
+            rc_p2[k] = d10 * rc_k[1] + d11 * rc_k[2];
+
+            let mut next_a = [[PallasFpArk::zero(); 3]; 3];
+            next_a[0] = m[0];
+            for j in 0..3 {
+                next_a[1][j] = d00 * m[1][j] + d01 * m[2][j];
+                next_a[2][j] = d10 * m[1][j] + d11 * m[2][j];
+            }
+            if k == 0 {
+                m_init = next_a;
+            } else {
+                a = next_a;
+            }
+        }
+
+        let mut partial_s0 = Vec::with_capacity(POSEIDON_PARTIAL_ROUNDS);
+        let mut c1 = PallasFpArk::zero();
+        let mut c2 = PallasFpArk::zero();
+        for k in 0..POSEIDON_PARTIAL_ROUNDS {
+            c1 += rc_p1[k];
+            c2 += rc_p2[k];
+
+            let mut alphas = Vec::with_capacity(k + 1);
+            for m_idx in 0..k {
+                alphas.push(v1_arr[k] * w1[m_idx] + v2_arr[k] * w2[m_idx]);
+            }
+            alphas.push(s00[k]);
+
+            let next_rc0 = rc[POSEIDON_FULL_HALF + k + 1][0];
+            let const0 = v1_arr[k] * c1 + v2_arr[k] * c2 + next_rc0;
+            partial_s0.push(PartialS0Step {
+                beta1: v1_arr[k],
+                beta2: v2_arr[k],
+                alphas,
+                const0,
+            });
+        }
+
+        let r60 = POSEIDON_FULL_HALF + POSEIDON_PARTIAL_ROUNDS;
+        let partial_s1_const = c1 + rc[r60][1];
+        let partial_s2_const = c2 + rc[r60][2];
+
+        Self {
+            m,
+            m_init,
+            rc,
+            partial_s0,
+            partial_s1_w: w1,
+            partial_s1_const,
+            partial_s2_w: w2,
+            partial_s2_const,
+        }
     }
-    Ok(out)
+
+    #[cfg(test)]
+    fn hash_2_native(&self, a: PallasFpArk, b: PallasFpArk) -> PallasFpArk {
+        let pow5 = |x: PallasFpArk| {
+            let x2 = x.square();
+            let x4 = x2.square();
+            x4 * x
+        };
+        let cap = pallas_ark_from_raw([0, 2, 0, 0]);
+        let mut shifted = [a + self.rc[0][0], b + self.rc[0][1], cap + self.rc[0][2]];
+
+        for r in 0..3 {
+            let y = [pow5(shifted[0]), pow5(shifted[1]), pow5(shifted[2])];
+            for (i, slot) in shifted.iter_mut().enumerate() {
+                *slot = self.m[i][0] * y[0]
+                    + self.m[i][1] * y[1]
+                    + self.m[i][2] * y[2]
+                    + self.rc[r + 1][i];
+            }
+        }
+
+        let y = [pow5(shifted[0]), pow5(shifted[1]), pow5(shifted[2])];
+        let mut s0_shifted = self.m_init[0][0] * y[0]
+            + self.m_init[0][1] * y[1]
+            + self.m_init[0][2] * y[2]
+            + self.rc[4][0];
+        let s1_init =
+            self.m_init[1][0] * y[0] + self.m_init[1][1] * y[1] + self.m_init[1][2] * y[2];
+        let s2_init =
+            self.m_init[2][0] * y[0] + self.m_init[2][1] * y[1] + self.m_init[2][2] * y[2];
+
+        let mut ys = Vec::with_capacity(POSEIDON_PARTIAL_ROUNDS);
+        for step in &self.partial_s0 {
+            let y_k = pow5(s0_shifted);
+            ys.push(y_k);
+            let mut acc = step.beta1 * s1_init + step.beta2 * s2_init + step.const0;
+            for (&y_m, &alpha) in ys.iter().zip(step.alphas.iter()) {
+                acc += y_m * alpha;
+            }
+            s0_shifted = acc;
+        }
+
+        let mut s1_shifted = s1_init + self.partial_s1_const;
+        let mut s2_shifted = s2_init + self.partial_s2_const;
+        for (m_idx, &y_m) in ys.iter().enumerate() {
+            s1_shifted += y_m * self.partial_s1_w[m_idx];
+            s2_shifted += y_m * self.partial_s2_w[m_idx];
+        }
+
+        shifted = [s0_shifted, s1_shifted, s2_shifted];
+        for r in 60..63 {
+            let y = [pow5(shifted[0]), pow5(shifted[1]), pow5(shifted[2])];
+            for (i, slot) in shifted.iter_mut().enumerate() {
+                *slot = self.m[i][0] * y[0]
+                    + self.m[i][1] * y[1]
+                    + self.m[i][2] * y[2]
+                    + self.rc[r + 1][i];
+            }
+        }
+
+        let y = [pow5(shifted[0]), pow5(shifted[1]), pow5(shifted[2])];
+        self.m[0][0] * y[0] + self.m[0][1] * y[1] + self.m[0][2] * y[2]
+    }
+}
+
+fn poseidon_sparse_plan() -> &'static PoseidonSparsePlan {
+    static PLAN: OnceLock<PoseidonSparsePlan> = OnceLock::new();
+    PLAN.get_or_init(PoseidonSparsePlan::build)
+}
+
+#[inline]
+fn pallas_const_limbs_17(c: PallasFpArk) -> [Bn254Fr; 17] {
+    let words = c.into_bigint().0;
+    let mut out = [Bn254Fr::from(0u64); 17];
+    for k in 0..17 {
+        let bit_pos = k * 15;
+        let word_idx = bit_pos / 64;
+        let bit_off = bit_pos % 64;
+        let mut limb = words[word_idx] >> bit_off;
+        if bit_off + 15 > 64 && word_idx + 1 < 4 {
+            limb |= words[word_idx + 1] << (64 - bit_off);
+        }
+        limb &= (1u64 << 15) - 1;
+        out[16 - k] = Bn254Fr::from(limb);
+    }
+    out
+}
+
+/// Zero-constraint linear combination of `PallasFpVar`s with known `PallasFpArk` constant
+/// coefficients plus `const_offset`, fused into a single `AllocatedMulResultVar::reduce()`.
+fn linear_comb_reduce(
+    terms: &[(&PallasFpVar, PallasFpArk)],
+    const_offset: PallasFpArk,
+) -> Result<PallasFpVar, SynthesisError> {
+    let mut const_acc = const_offset;
+    let mut cs = ConstraintSystemRef::None;
+    let mut var_terms: Vec<(AllocatedEmulatedFpVar<PallasFpArk, Bn254Fr>, PallasFpArk)> =
+        Vec::new();
+
+    for &(var, coeff) in terms {
+        if coeff.is_zero() {
+            continue;
+        }
+        match var {
+            EmulatedFpVar::Constant(v) => {
+                const_acc += *v * coeff;
+            }
+            EmulatedFpVar::Var(alloc_v) => {
+                if cs.is_none() {
+                    cs = alloc_v.cs();
+                } else {
+                    cs = cs.or(alloc_v.cs());
+                }
+                let reduced_v = if alloc_v.num_of_additions_over_normal_form != Bn254Fr::zero()
+                    && alloc_v.num_of_additions_over_normal_form != Bn254Fr::one()
+                {
+                    AllocatedMulResultVar::from(alloc_v).reduce()?
+                } else {
+                    alloc_v.clone()
+                };
+                var_terms.push((reduced_v, coeff));
+            }
+        }
+    }
+
+    if var_terms.is_empty() {
+        return Ok(EmulatedFpVar::Constant(const_acc));
+    }
+
+    let opt_type = match cs.optimization_goal() {
+        OptimizationGoal::None | OptimizationGoal::Constraints => OptimizationType::Constraints,
+        OptimizationGoal::Weight => OptimizationType::Weight,
+    };
+    let params = get_params(
+        PallasFpArk::MODULUS_BIT_SIZE as usize,
+        Bn254Fr::MODULUS_BIT_SIZE as usize,
+        opt_type,
+    );
+    let num_limbs = params.num_limbs;
+    let res_limbs_len = 2 * num_limbs - 1;
+
+    let mut lcs: Vec<LinearCombination<Bn254Fr>> = vec![LinearCombination::zero(); res_limbs_len];
+    let mut vals: Vec<Bn254Fr> = vec![Bn254Fr::zero(); res_limbs_len];
+    let mut has_values = !cs.is_in_setup_mode();
+    let mut prod_of_num_of_additions = Bn254Fr::zero();
+
+    for (alloc_v, coeff) in &var_terms {
+        debug_assert_eq!(alloc_v.limbs.len(), num_limbs);
+        prod_of_num_of_additions += alloc_v.num_of_additions_over_normal_form + Bn254Fr::one();
+
+        let c_buf;
+        let c_vec;
+        let c_limbs: &[Bn254Fr] = if opt_type == OptimizationType::Constraints && num_limbs == 17
+        {
+            c_buf = pallas_const_limbs_17(*coeff);
+            &c_buf
+        } else {
+            c_vec = AllocatedEmulatedFpVar::<PallasFpArk, Bn254Fr>::get_limbs_representations(
+                coeff, opt_type,
+            )?;
+            &c_vec
+        };
+
+        for (i, limb_var) in alloc_v.limbs.iter().enumerate() {
+            match limb_var {
+                FpVar::Constant(lv) => {
+                    if lv.is_zero() {
+                        continue;
+                    }
+                    for (j, &cl) in c_limbs.iter().enumerate() {
+                        if cl.is_zero() {
+                            continue;
+                        }
+                        let prod = *lv * cl;
+                        lcs[i + j].0.push((prod, Variable::One));
+                        if has_values {
+                            vals[i + j] += prod;
+                        }
+                    }
+                }
+                FpVar::Var(afp) => {
+                    let lv_opt = if has_values {
+                        match afp.value() {
+                            Ok(v) => Some(v),
+                            Err(_) => {
+                                has_values = false;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    for (j, &cl) in c_limbs.iter().enumerate() {
+                        if cl.is_zero() {
+                            continue;
+                        }
+                        lcs[i + j].0.push((cl, afp.variable));
+                        if let Some(lv) = lv_opt {
+                            vals[i + j] += lv * cl;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !const_acc.is_zero() {
+        let off_buf;
+        let off_vec;
+        let off_limbs: &[Bn254Fr] = if opt_type == OptimizationType::Constraints && num_limbs == 17
+        {
+            off_buf = pallas_const_limbs_17(const_acc);
+            &off_buf
+        } else {
+            off_vec = AllocatedEmulatedFpVar::<PallasFpArk, Bn254Fr>::get_limbs_representations(
+                &const_acc, opt_type,
+            )?;
+            &off_vec
+        };
+        let low_offset = num_limbs - 1;
+        for (j, &ol) in off_limbs.iter().enumerate() {
+            if ol.is_zero() {
+                continue;
+            }
+            lcs[low_offset + j].0.push((ol, Variable::One));
+            if has_values {
+                vals[low_offset + j] += ol;
+            }
+        }
+        prod_of_num_of_additions += Bn254Fr::one();
+    }
+
+    let mut prod_limbs = Vec::with_capacity(res_limbs_len);
+    for (lc, val) in lcs.into_iter().zip(vals) {
+        if lc.0.is_empty() {
+            prod_limbs.push(FpVar::zero());
+        } else {
+            let lc_var = cs.new_lc(lc)?;
+            let assigned = if has_values { Some(val) } else { None };
+            prod_limbs.push(FpVar::Var(AllocatedFp::new(assigned, lc_var, cs.clone())));
+        }
+    }
+
+    let mul_res = AllocatedMulResultVar::<PallasFpArk, Bn254Fr> {
+        cs,
+        limbs: prod_limbs,
+        prod_of_num_of_additions,
+        target_phantom: std::marker::PhantomData,
+    };
+    Ok(EmulatedFpVar::Var(mul_res.reduce()?))
 }
 
 /// Exact in-circuit Zcash Ironwood `P128Pow5T3` Poseidon `ConstantLength<2>` hash over
@@ -171,38 +544,122 @@ pub fn ironwood_poseidon_hash_2_var(
     a: &PallasFpVar,
     b: &PallasFpVar,
 ) -> Result<PallasFpVar, SynthesisError> {
+    let plan = poseidon_sparse_plan();
     // Domain-separated capacity = 2 * 2^64 = [0, 2, 0, 0]
     let cap = PallasFpVar::constant(pallas_ark_from_raw([0, 2, 0, 0]));
-    let mut state = [a.clone(), b.clone(), cap];
+    let mut shifted = [
+        a + PallasFpVar::constant(plan.rc[0][0]),
+        b + PallasFpVar::constant(plan.rc[0][1]),
+        &cap + PallasFpVar::constant(plan.rc[0][2]),
+    ];
 
-    // 4 full rounds
-    for rc in ROUND_CONSTANTS_RAW.iter().take(4) {
-        for i in 0..3 {
-            let shifted = &state[i] + PallasFpVar::constant(pallas_ark_from_raw(rc[i]));
-            state[i] = pow5_pallas_var(&shifted)?;
+    // Full rounds 0..3: fuse next round's rc into linear_comb_reduce
+    for r in 0..3 {
+        let y0 = pow5_pallas_var(&shifted[0])?;
+        let y1 = pow5_pallas_var(&shifted[1])?;
+        let y2 = pow5_pallas_var(&shifted[2])?;
+        for (i, slot) in shifted.iter_mut().enumerate() {
+            *slot = linear_comb_reduce(
+                &[
+                    (&y0, plan.m[i][0]),
+                    (&y1, plan.m[i][1]),
+                    (&y2, plan.m[i][2]),
+                ],
+                plan.rc[r + 1][i],
+            )?;
         }
-        state = apply_ironwood_mds_var(&state)?;
     }
 
-    // 56 partial rounds (S-box on lane 0 only)
-    for rc in ROUND_CONSTANTS_RAW.iter().take(60).skip(4) {
-        let shifted0 = &state[0] + PallasFpVar::constant(pallas_ark_from_raw(rc[0]));
-        state[0] = pow5_pallas_var(&shifted0)?;
-        state[1] = &state[1] + PallasFpVar::constant(pallas_ark_from_raw(rc[1]));
-        state[2] = &state[2] + PallasFpVar::constant(pallas_ark_from_raw(rc[2]));
-        state = apply_ironwood_mds_var(&state)?;
-    }
+    // Full round 3: transition via M_init into sparse-MDS partial rounds
+    let y0 = pow5_pallas_var(&shifted[0])?;
+    let y1 = pow5_pallas_var(&shifted[1])?;
+    let y2 = pow5_pallas_var(&shifted[2])?;
+    let mut s0_shifted = linear_comb_reduce(
+        &[
+            (&y0, plan.m_init[0][0]),
+            (&y1, plan.m_init[0][1]),
+            (&y2, plan.m_init[0][2]),
+        ],
+        plan.rc[4][0],
+    )?;
+    let s1_init = linear_comb_reduce(
+        &[
+            (&y0, plan.m_init[1][0]),
+            (&y1, plan.m_init[1][1]),
+            (&y2, plan.m_init[1][2]),
+        ],
+        PallasFpArk::zero(),
+    )?;
+    let s2_init = linear_comb_reduce(
+        &[
+            (&y0, plan.m_init[2][0]),
+            (&y1, plan.m_init[2][1]),
+            (&y2, plan.m_init[2][2]),
+        ],
+        PallasFpArk::zero(),
+    )?;
 
-    // 4 full rounds
-    for rc in ROUND_CONSTANTS_RAW.iter().skip(60) {
-        for i in 0..3 {
-            let shifted = &state[i] + PallasFpVar::constant(pallas_ark_from_raw(rc[i]));
-            state[i] = pow5_pallas_var(&shifted)?;
+    // 56 partial rounds (S-box on lane 0 only; lanes 1 & 2 symbolically unrolled)
+    let mut ys: Vec<PallasFpVar> = Vec::with_capacity(POSEIDON_PARTIAL_ROUNDS);
+    for step in &plan.partial_s0 {
+        let y_k = pow5_pallas_var(&s0_shifted)?;
+        ys.push(y_k);
+        let mut terms: Vec<(&PallasFpVar, PallasFpArk)> = Vec::with_capacity(step.alphas.len() + 2);
+        terms.push((&s1_init, step.beta1));
+        terms.push((&s2_init, step.beta2));
+        for (y_m, &alpha) in ys.iter().zip(step.alphas.iter()) {
+            terms.push((y_m, alpha));
         }
-        state = apply_ironwood_mds_var(&state)?;
+        s0_shifted = linear_comb_reduce(&terms, step.const0)?;
     }
 
-    Ok(state[0].clone())
+    // Materialize lanes 1 & 2 once at entry to full round 60
+    let mut terms_s1: Vec<(&PallasFpVar, PallasFpArk)> =
+        Vec::with_capacity(POSEIDON_PARTIAL_ROUNDS + 1);
+    terms_s1.push((&s1_init, PallasFpArk::one()));
+    for (y_m, &w) in ys.iter().zip(plan.partial_s1_w.iter()) {
+        terms_s1.push((y_m, w));
+    }
+    let s1_shifted = linear_comb_reduce(&terms_s1, plan.partial_s1_const)?;
+
+    let mut terms_s2: Vec<(&PallasFpVar, PallasFpArk)> =
+        Vec::with_capacity(POSEIDON_PARTIAL_ROUNDS + 1);
+    terms_s2.push((&s2_init, PallasFpArk::one()));
+    for (y_m, &w) in ys.iter().zip(plan.partial_s2_w.iter()) {
+        terms_s2.push((y_m, w));
+    }
+    let s2_shifted = linear_comb_reduce(&terms_s2, plan.partial_s2_const)?;
+
+    // Final full rounds 60..63
+    shifted = [s0_shifted, s1_shifted, s2_shifted];
+    for r in 60..63 {
+        let y0 = pow5_pallas_var(&shifted[0])?;
+        let y1 = pow5_pallas_var(&shifted[1])?;
+        let y2 = pow5_pallas_var(&shifted[2])?;
+        for (i, slot) in shifted.iter_mut().enumerate() {
+            *slot = linear_comb_reduce(
+                &[
+                    (&y0, plan.m[i][0]),
+                    (&y1, plan.m[i][1]),
+                    (&y2, plan.m[i][2]),
+                ],
+                plan.rc[r + 1][i],
+            )?;
+        }
+    }
+
+    // Round 63: only lane 0 is returned
+    let y0 = pow5_pallas_var(&shifted[0])?;
+    let y1 = pow5_pallas_var(&shifted[1])?;
+    let y2 = pow5_pallas_var(&shifted[2])?;
+    linear_comb_reduce(
+        &[
+            (&y0, plan.m[0][0]),
+            (&y1, plan.m[0][1]),
+            (&y2, plan.m[0][2]),
+        ],
+        PallasFpArk::zero(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +997,68 @@ impl ConstraintSynthesizer<Bn254Fr> for IronwoodPallasInGroth16Circuit {
     }
 }
 
+struct CachedPallasGroth16Keys {
+    pk: ProvingKey<Bn254>,
+    vk: VerifyingKey<Bn254>,
+    num_r1cs_constraints: usize,
+}
+
+struct CountingSetupCircuit<'a> {
+    chunk: u16,
+    num_constraints: &'a Cell<usize>,
+}
+
+impl ConstraintSynthesizer<Bn254Fr> for CountingSetupCircuit<'_> {
+    fn generate_constraints(self, cs: ConstraintSystemRef<Bn254Fr>) -> Result<(), SynthesisError> {
+        IronwoodPallasInGroth16Circuit::empty_for_setup(self.chunk)
+            .generate_constraints(cs.clone())?;
+        self.num_constraints.set(cs.num_constraints());
+        Ok(())
+    }
+}
+
+static PALLAS_GROTH16_KEY_CACHE: OnceLock<Mutex<HashMap<u16, Arc<CachedPallasGroth16Keys>>>> =
+    OnceLock::new();
+
+fn get_or_init_pallas_groth16_keys(
+    chunk: u16,
+) -> Result<Arc<CachedPallasGroth16Keys>, SynthesisError> {
+    let cache = PALLAS_GROTH16_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .expect("PALLAS_GROTH16_KEY_CACHE mutex poisoned")
+        .get(&chunk)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"zcash-praxis/pallas-in-groth16/setup/v1");
+    hasher.update(&chunk.to_le_bytes());
+    let seed: [u8; 32] = *hasher.finalize().as_bytes();
+    let mut setup_rng = StdRng::from_seed(seed);
+
+    let num_constraints = Cell::new(0usize);
+    let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
+        CountingSetupCircuit {
+            chunk,
+            num_constraints: &num_constraints,
+        },
+        &mut setup_rng,
+    )?;
+
+    let new_entry = Arc::new(CachedPallasGroth16Keys {
+        pk,
+        vk,
+        num_r1cs_constraints: num_constraints.get(),
+    });
+    let mut guard = cache
+        .lock()
+        .expect("PALLAS_GROTH16_KEY_CACHE mutex poisoned");
+    Ok(guard.entry(chunk).or_insert(new_entry).clone())
+}
+
 /// Metrics returned by [`prove_ironwood_pallas_in_groth16`].
 #[derive(Clone, Debug)]
 pub struct PallasInGroth16Metrics {
@@ -579,9 +1098,7 @@ pub fn prove_ironwood_pallas_in_groth16<R: RngCore + CryptoRng>(
     let (prf_lo, prf_hi) = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(native_prf_plus_psi));
     let (next_x_lo, next_x_hi) = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(native_next_x));
 
-    // Measure exact R1CS constraint count
-    let cs = ark_relations::r1cs::ConstraintSystem::<Bn254Fr>::new_ref();
-    let probe = IronwoodPallasInGroth16Circuit {
+    let circuit = IronwoodPallasInGroth16Circuit {
         chunk,
         prf_plus_psi_lo: Some(prf_lo),
         prf_plus_psi_hi: Some(prf_hi),
@@ -592,29 +1109,21 @@ pub fn prove_ironwood_pallas_in_groth16<R: RngCore + CryptoRng>(
         psi: Some(pasta_to_pallas_ark(psi)),
         acc: Some((pasta_to_pallas_ark(acc_x), pasta_to_pallas_ark(acc_y))),
     };
-    probe.clone().generate_constraints(cs.clone())?;
-    if !cs.is_satisfied()? {
-        return Err(SynthesisError::Unsatisfiable);
-    }
-    let num_r1cs_constraints = cs.num_constraints();
 
-    let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
-        IronwoodPallasInGroth16Circuit::empty_for_setup(chunk),
-        rng,
-    )?;
-    let proof = Groth16::<Bn254>::prove(&pk, probe, rng)?;
+    let keys = get_or_init_pallas_groth16_keys(chunk)?;
+    let proof = Groth16::<Bn254>::prove(&keys.pk, circuit, rng)?;
     let public_inputs = vec![prf_lo, prf_hi, next_x_lo, next_x_hi];
 
     Ok((
-        pk,
+        keys.pk.clone(),
         IronwoodGroth16Package {
             action_public,
             public_inputs,
             proof,
-            vk,
+            vk: keys.vk.clone(),
         },
         PallasInGroth16Metrics {
-            num_r1cs_constraints,
+            num_r1cs_constraints: keys.num_r1cs_constraints,
             prf_plus_psi_pallas: native_prf_plus_psi,
             sinsemilla_next_x_pallas: native_next_x,
         },
@@ -626,7 +1135,8 @@ mod tests {
     use super::*;
     use crate::groth16_fused::compile_fused_groth16_pairing_verifier;
     use crate::ironwood_crypto::{FullIronwoodActionWitness, note_q};
-    use rand::{SeedableRng, rngs::StdRng};
+    use ark_r1cs_std::R1CSVar;
+    use ark_relations::r1cs::ConstraintSystem;
 
     #[test]
     fn pallas_ark_roundtrips_with_pasta_curves_losslessly() {
@@ -637,13 +1147,144 @@ mod tests {
     }
 
     #[test]
+    fn poseidon_sparse_plan_matches_native_ironwood_poseidon_bit_for_bit() {
+        let plan = poseidon_sparse_plan();
+        let mut pairs: Vec<(pallas::Base, pallas::Base)> = vec![
+            (pallas::Base::zero(), pallas::Base::zero()),
+            (pallas::Base::one(), pallas::Base::from(2u64)),
+            (-pallas::Base::one(), -pallas::Base::from(2u64)),
+            (-pallas::Base::one(), pallas::Base::zero()),
+            (pallas::Base::zero(), -pallas::Base::one()),
+        ];
+
+        let mut rng = StdRng::seed_from_u64(0x505E_1D04);
+        for _ in 0..25 {
+            let mut b1 = [0u8; 64];
+            let mut b2 = [0u8; 64];
+            rng.fill_bytes(&mut b1);
+            rng.fill_bytes(&mut b2);
+            use ff::FromUniformBytes;
+            pairs.push((
+                pallas::Base::from_uniform_bytes(&b1),
+                pallas::Base::from_uniform_bytes(&b2),
+            ));
+        }
+
+        for (a, b) in pairs {
+            let expected = poseidon_hash_2(a, b);
+            let ark_a = pasta_to_pallas_ark(a);
+            let ark_b = pasta_to_pallas_ark(b);
+            let got = pallas_ark_to_pasta(plan.hash_2_native(ark_a, ark_b));
+            assert_eq!(got, expected, "PoseidonSparsePlan native mismatch");
+
+            let fast_limbs = pallas_const_limbs_17(ark_a);
+            let ref_limbs = AllocatedEmulatedFpVar::<PallasFpArk, Bn254Fr>::get_limbs_representations(
+                &ark_a,
+                OptimizationType::Constraints,
+            )
+            .unwrap();
+            assert_eq!(fast_limbs.as_slice(), ref_limbs.as_slice());
+        }
+    }
+
+    #[test]
+    fn ironwood_poseidon_hash_2_var_parity_modes_and_soundness() {
+        let a_native = pallas::Base::from(0x1234_5678_9ABC_DEF0u64);
+        let b_native = pallas::Base::from(0x0FED_CBA9_8765_4321u64);
+        let expected = poseidon_hash_2(a_native, b_native);
+        let (exp_lo, exp_hi) = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(expected));
+        let a_ark = pasta_to_pallas_ark(a_native);
+        let b_ark = pasta_to_pallas_ark(b_native);
+
+        // 1. (Var, Var) in OptimizationGoal::Constraints
+        let cs = ConstraintSystem::<Bn254Fr>::new_ref();
+        let a_var = PallasFpVar::new_witness(cs.clone(), || Ok(a_ark)).unwrap();
+        let b_var = PallasFpVar::new_witness(cs.clone(), || Ok(b_ark)).unwrap();
+        let out_var = ironwood_poseidon_hash_2_var(&a_var, &b_var).unwrap();
+        let poseidon_constraints = cs.num_constraints();
+        assert!(
+            poseidon_constraints < 220_000,
+            "expected Poseidon constraints < 220,000, got {poseidon_constraints}"
+        );
+        let lo_in = FpVar::new_input(cs.clone(), || Ok(exp_lo)).unwrap();
+        let hi_in = FpVar::new_input(cs.clone(), || Ok(exp_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&out_var, &lo_in, &hi_in).unwrap();
+        assert!(cs.is_satisfied().unwrap());
+
+        // Negative soundness: tampered public output halves fail satisfaction
+        let cs_bad = ConstraintSystem::<Bn254Fr>::new_ref();
+        let a_bad = PallasFpVar::new_witness(cs_bad.clone(), || Ok(a_ark)).unwrap();
+        let b_bad = PallasFpVar::new_witness(cs_bad.clone(), || Ok(b_ark)).unwrap();
+        let out_bad = ironwood_poseidon_hash_2_var(&a_bad, &b_bad).unwrap();
+        let lo_bad = FpVar::new_input(cs_bad.clone(), || Ok(exp_lo + Bn254Fr::one())).unwrap();
+        let hi_ok = FpVar::new_input(cs_bad.clone(), || Ok(exp_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&out_bad, &lo_bad, &hi_ok).unwrap();
+        assert!(!cs_bad.is_satisfied().unwrap());
+
+        // 2. (Constant, Var), (Var, Constant), and (Constant, Constant)
+        let cs_cv = ConstraintSystem::<Bn254Fr>::new_ref();
+        let b_cv = PallasFpVar::new_witness(cs_cv.clone(), || Ok(b_ark)).unwrap();
+        let out_cv = ironwood_poseidon_hash_2_var(&PallasFpVar::constant(a_ark), &b_cv).unwrap();
+        let lo_cv = FpVar::new_input(cs_cv.clone(), || Ok(exp_lo)).unwrap();
+        let hi_cv = FpVar::new_input(cs_cv.clone(), || Ok(exp_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&out_cv, &lo_cv, &hi_cv).unwrap();
+        assert!(cs_cv.is_satisfied().unwrap());
+
+        let cs_vc = ConstraintSystem::<Bn254Fr>::new_ref();
+        let a_vc = PallasFpVar::new_witness(cs_vc.clone(), || Ok(a_ark)).unwrap();
+        let out_vc = ironwood_poseidon_hash_2_var(&a_vc, &PallasFpVar::constant(b_ark)).unwrap();
+        let lo_vc = FpVar::new_input(cs_vc.clone(), || Ok(exp_lo)).unwrap();
+        let hi_vc = FpVar::new_input(cs_vc.clone(), || Ok(exp_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&out_vc, &lo_vc, &hi_vc).unwrap();
+        assert!(cs_vc.is_satisfied().unwrap());
+
+        let out_cc = ironwood_poseidon_hash_2_var(
+            &PallasFpVar::constant(a_ark),
+            &PallasFpVar::constant(b_ark),
+        )
+        .unwrap();
+        assert_eq!(pallas_ark_to_pasta(out_cc.value().unwrap()), expected);
+
+        // 3. Non-normal-form summed inputs (a1 + a2, b1 + b2)
+        let a1 = pallas::Base::from(11111u64);
+        let a2 = pallas::Base::from(22222u64);
+        let b1 = pallas::Base::from(33333u64);
+        let b2 = pallas::Base::from(44444u64);
+        let sum_expected = poseidon_hash_2(a1 + a2, b1 + b2);
+        let (sum_lo, sum_hi) = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(sum_expected));
+        let cs_sum = ConstraintSystem::<Bn254Fr>::new_ref();
+        let a_sum = &PallasFpVar::new_witness(cs_sum.clone(), || Ok(pasta_to_pallas_ark(a1)))
+            .unwrap()
+            + &PallasFpVar::new_witness(cs_sum.clone(), || Ok(pasta_to_pallas_ark(a2))).unwrap();
+        let b_sum = &PallasFpVar::new_witness(cs_sum.clone(), || Ok(pasta_to_pallas_ark(b1)))
+            .unwrap()
+            + &PallasFpVar::new_witness(cs_sum.clone(), || Ok(pasta_to_pallas_ark(b2))).unwrap();
+        let out_sum = ironwood_poseidon_hash_2_var(&a_sum, &b_sum).unwrap();
+        let lo_s = FpVar::new_input(cs_sum.clone(), || Ok(sum_lo)).unwrap();
+        let hi_s = FpVar::new_input(cs_sum.clone(), || Ok(sum_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&out_sum, &lo_s, &hi_s).unwrap();
+        assert!(cs_sum.is_satisfied().unwrap());
+
+        // 4. OptimizationGoal::Weight mode
+        let cs_w = ConstraintSystem::<Bn254Fr>::new_ref();
+        cs_w.set_optimization_goal(OptimizationGoal::Weight);
+        let a_w = PallasFpVar::new_witness(cs_w.clone(), || Ok(a_ark)).unwrap();
+        let b_w = PallasFpVar::new_witness(cs_w.clone(), || Ok(b_ark)).unwrap();
+        let out_w = ironwood_poseidon_hash_2_var(&a_w, &b_w).unwrap();
+        let lo_w = FpVar::new_input(cs_w.clone(), || Ok(exp_lo)).unwrap();
+        let hi_w = FpVar::new_input(cs_w.clone(), || Ok(exp_hi)).unwrap();
+        enforce_pallas_eq_bn254_halves(&out_w, &lo_w, &hi_w).unwrap();
+        assert!(cs_w.is_satisfied().unwrap());
+    }
+
+    #[test]
     fn real_ironwood_pallas_poseidon_and_sinsemilla_prove_in_bn254_groth16_and_compile_to_praxis() {
         let mut rng = StdRng::seed_from_u64(0x9A11_A501);
         let wit = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
         let action_pub = wit.derive_public(true, true).unwrap();
 
-        let (_pk, pkg, metrics) = prove_ironwood_pallas_in_groth16(
-            action_pub,
+        let (_pk1, pkg1, metrics1) = prove_ironwood_pallas_in_groth16(
+            action_pub.clone(),
             wit.nk,
             wit.rho_old,
             wit.psi_old,
@@ -653,17 +1294,46 @@ mod tests {
         )
         .expect("non-native Pallas Poseidon + Sinsemilla BN254 Groth16 prove must succeed");
 
-        assert!(pkg.verify().expect("BN254 Groth16 verify must succeed"));
-        assert!(metrics.num_r1cs_constraints > 0);
+        assert!(pkg1.verify().expect("BN254 Groth16 verify must succeed"));
+        assert!(metrics1.num_r1cs_constraints > 0);
+        assert!(
+            metrics1.num_r1cs_constraints < 551_329,
+            "expected compressed Pallas circuit < 551,329 constraints, got {}",
+            metrics1.num_r1cs_constraints
+        );
+
+        // Verify cached key count matches a fresh setup synthesis of empty_for_setup(421)
+        let cs_ref = ConstraintSystem::<Bn254Fr>::new_ref();
+        cs_ref.set_mode(ark_relations::r1cs::SynthesisMode::Setup);
+        IronwoodPallasInGroth16Circuit::empty_for_setup(421)
+            .generate_constraints(cs_ref.clone())
+            .unwrap();
+        assert_eq!(metrics1.num_r1cs_constraints, cs_ref.num_constraints());
+
+        // Second call with same chunk reuses cached PK/VK and produces a distinct valid proof
+        let (_pk2, pkg2, metrics2) = prove_ironwood_pallas_in_groth16(
+            action_pub,
+            wit.nk,
+            wit.rho_old,
+            wit.psi_old,
+            note_q(),
+            421,
+            &mut rng,
+        )
+        .expect("cached Pallas Groth16 prove must succeed");
+        assert_eq!(pkg1.vk, pkg2.vk);
+        assert_ne!(pkg1.proof, pkg2.proof);
+        assert_eq!(metrics1.num_r1cs_constraints, metrics2.num_r1cs_constraints);
+        assert!(pkg2.verify().expect("second BN254 Groth16 verify must succeed"));
 
         // Tampering with the public Poseidon output invalidates the BN254 Groth16 proof
-        let mut bad_pkg = pkg.clone();
+        let mut bad_pkg = pkg1.clone();
         bad_pkg.public_inputs[0] += Bn254Fr::one();
         assert!(!bad_pkg.verify().unwrap());
 
         // Compile the real non-native Pallas BN254 Groth16 proof into a fused Praxis Relation!
         let (rel, praxis_wit, _m) =
-            compile_fused_groth16_pairing_verifier(&pkg).expect("fused Praxis compile");
+            compile_fused_groth16_pairing_verifier(&pkg1).expect("fused Praxis compile");
         assert!(rel.is_witness(&praxis_wit));
     }
 

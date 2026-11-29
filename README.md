@@ -39,7 +39,7 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 
 ## Binary Wire Formats
 
-- **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`~7.88 GiB` at `Params::main_bn254()`), produced by `rayon` row-batched streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) and opened in constant RAM by parallel streaming decryption (`decrypt_streaming_bn254`, skipping G1/G2 point deserialization & subgroup checks whenever witness bit `x[i] == 0`).
+- **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`~7.88 GiB` at `Params::main_bn254()`), produced by coalesced `1–2 MiB` `rayon`-parallel streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) with 10-bit signed Booth comb tables and opened in constant RAM (`56.3 MiB` RSS for streaming forms at `Params.main`) by parallel streaming decryption (`decrypt_streaming_bn254`, using Pippenger `VariableBaseMSM`, mixed projective+affine folding, batched 128-bit RLC `G2` subgroup checks, and byte-skipping for unused or `x[i] == 0` entries).
 - **`ZPXE` v1 (`praxis-ironwood::envelope`)**: Hybrid authenticated envelope combining a UTF-8 JSON manifest (authenticated as AEAD AAD), BLAKE3 keyed XOF stream cipher + constant-time Encrypt-then-MAC for arbitrary-length files, and a trailing `ZCPX` stream encrypting the 256-bit DEK.
 - **`ZVWE` v1 (`praxis-ironwood::vwe_swap`)**: Compact binary Cut-and-Choose VWE bundle storing the JSON header (manifest, `Y`, all `(R_i, D_i, ct_blake3_i)` commitments, 64-byte `(r_i, round_seed_i)` openings for `OPEN`, and `d_j` offsets for `CLOSED`) followed by raw `ZCPX` ciphertexts only for `CLOSED` rounds.
 
@@ -51,13 +51,13 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 |---|---|---|
 | `praxis-core::params` | `Params`, `Params::main_bn254()`, `Params::for_bn254_circuit()`, `Params::validate_bn254()` (`Params.Valid` + `BetaLaws` + `KummerIrreducible`) | `praxis-lean/Praxis/{Params,Constants}.lean` |
 | `praxis-core::relation` | Generic Boolean quadratic-gate `Gate<F>`, `Relation<F>`, `InShape`, `Sat` | `praxis-lean/Praxis/Relation.lean` |
-| `praxis-core::qap` | Constructive `RowPoints::construct_bn254`, dense `QapData`, and scalable barycentric `SparseQap` (`O(D + nnz(S))` with `rayon` + batch inversion) | `praxis-lean/Praxis/{Domain,QAP}.lean` |
-| `praxis-core::forms` | Negacyclic ring `R_q = F_q[Y]/(Y^d + 1)`, `Blake3FormOracle`, `phi`, `expand_form_vecs` | `praxis-lean/Praxis/Forms.lean` |
-| `praxis-core::kummer` | Kummer field `F_q[X]/(X^n - c0)`, `sigma`, `kmul`, `Uw`, `Vw`, `lam` | `praxis-lean/Praxis/Kummer.lean` |
+| `praxis-core::qap` | Constructive `RowPoints::construct_bn254`, dense `QapData`, and scalable `O(D log D)` `SparseQap` (coset-factorized `Z_gates(X) = P_delta(X^U)`, `O(N)` factorial `Z0'`, coset FFTs, 2-piece CRT, `O(D)` `hk` linear division) | `praxis-lean/Praxis/{Domain,QAP}.lean` |
+| `praxis-core::forms` | Negacyclic ring `R_q = F_q[Y]/(Y^d + 1)`, parallel zero-expansion `Blake3FormOracle::{eval_z, eval_lam_batch, sample_forms}` (`56.3 MiB` peak RSS at `Params.main`), `phi` | `praxis-lean/Praxis/Forms.lean` |
+| `praxis-core::kummer` | Kummer field `F_q[X]/(X^n - c0)`, `sigma`, `kmul`, `Uw`, `Vw`, `lam`, `HonestWeights::compute_streaming` | `praxis-lean/Praxis/Kummer.lean` |
 | `praxis-core::grid`, `stack` | Grid `Leg`/`Cell` indexing, honest rank-1 `weight`, `w_key`, `tie_poly`/`tie_quot` | `praxis-lean/Praxis/{Grid,Stack}.lean` |
-| `praxis-core::search` | Centered grid sampler, `c_x`, BSGS (`find_t_bsgs`), single-threaded & multi-threaded Pollard's Kangaroo (`find_t_kangaroo`, `find_t_kangaroo_parallel`) | `praxis-lean/Praxis/Search.lean` |
-| `praxis-core::groups` | `BilinearGroups` trait + `ExpGroups` (`ZMod q` oracle) + `Bn254Groups` (`ark-bn254` pairings, `multi_pairing`, cached L2-resident 8-bit fixed-base `G1`/`G2` comb tables, `batch_enc1_affine`/`batch_enc2_affine`, and cached `GT` generator) | `praxis-lean/Praxis/Setting.lean` |
-| `praxis-core::published`, `wire` | Canonical `ZCPX` wire format (`7.90 GiB` at `Params.main`), fixed-base + `rayon` parallel-serialized `encrypt_streaming_bn254[_with_coins]` & constant-RAM parallel `decrypt_streaming_bn254` | `praxis-lean/Praxis/Published.lean` |
+| `praxis-core::search` | Centered grid sampler, `c_x`, BSGS (`find_t_bsgs`), multi-threaded Pollard's Kangaroo with zero-alloc `gt_u64_tag` and 2-stage sub-Gaussian `[-6σ_t, +6σ_t]` windowing (`find_t_auto_windowed`) | `praxis-lean/Praxis/Search.lean` |
+| `praxis-core::groups` | `BilinearGroups` trait + `ExpGroups` (`ZMod q` oracle) + `Bn254Groups` (`ark-bn254` pairings, `multi_pairing`, cached 10-bit signed Booth fixed-base `G1`/`G2` comb tables, `batch_enc1_affine`/`batch_enc2_affine`, zero-alloc `gt_u64_tag`, and cached `GT` generator) | `praxis-lean/Praxis/Setting.lean` |
+| `praxis-core::published`, `wire` | Canonical `ZCPX` wire format (`7.90 GiB` at `Params.main`), coalesced `1–2 MiB` parallel-serialized `encrypt_streaming_bn254[_with_coins]` & constant-RAM Pippenger-MSM `decrypt_streaming_bn254` | `praxis-lean/Praxis/Published.lean` |
 | `praxis-core::keys`, `enc`, `dec` | `Blake3Kdf`, `encrypt`, `decrypt`, and factored `2*K1 + 2*Mq + Wr + 1` (`418` pairings/sector at `Params.main`) `eval_lambda_comb` cross-checked against literal Lean `evalComb` | `praxis-lean/Praxis/{Keys,Enc,Dec}.lean` |
 | `praxis-ironwood::types`, `ironwood_crypto`, `poseidon_constants` | Deployed Ironwood Pallas bases (`NullifierK`, `ValueCommitV/R`, `SpendAuthG`, `CommitIvkR`, `NoteCommitR`, Sinsemilla `Q`s), exact `P128Pow5T3` Poseidon, `FullIronwoodActionWitness::satisfies_full_action_spec`, and `zcashd`/`zebra` `ZcashRpcOrchardBundle` JSON roundtrip | `zcash/ironwood/Zcash/Circuits/Action/{Spec,DeriveNullifier,RealBases}.lean`, `Poseidon/Constants.lean` |
 | `praxis-ironwood::sinsemilla`, `sinsemilla_generators` | All 1,024 deployed Pallas Sinsemilla generators `S[0..1024]`, exact incomplete addition `⸭`, `CommitIvk`, `NoteCommit`, depth-32 `MerkleCRH` | `zcash/ironwood/Zcash/Circuits/Specs/{Sinsemilla,SinsemillaGenerators}.lean`, `Sinsemilla/Merkle.lean` |
@@ -75,34 +75,34 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 
 ## Verified Benchmarks & Circuit Metrics
 
-All numbers below are measured on Apple Silicon (10 cores, `--release` with `lto = "thin"`, `codegen-units = 1`, and 8-bit fixed-base BN254 `G1`/`G2` comb tables; **50/50 tests passing** across `praxis-core` and `praxis-ironwood`):
+All numbers below are measured on Apple Silicon (10 cores, `--release` with `lto = "thin"`, `codegen-units = 1`, `ark-ff/{parallel,asm}`, `ark-ec/parallel`, `ark-poly/parallel`, `blake3/rayon`, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM streaming decrypt, zero-expansion streaming forms, and `O(D log D)` `SparseQap`; **312/312 tests passing** including full E2E suites across `praxis-core` and `praxis-ironwood`, 0 `clippy` warnings):
 
 | Component / Benchmark | Measured Metric |
 |---|---|
 | `Params::main_bn254()` (`params-info`) | `N = 391,693`, `gates_max = 1,694`, `U = 2,048`, `D = 3,861,007`, `418` pairings/sector, `7.90 GiB` `ZCPX` |
-| Groth16 Pairing Verifier — Baseline (`groth16_pairing`) | `43,922,190` Boolean vars, `385,489` gates |
-| Groth16 Pairing Verifier — 3×90-bit Fused CRT (`groth16_fused`) | `3,398,946` Boolean vars (**12.9× fewer**), `16,517` gates (**23.3× fewer**) |
-| Native-`Fr` `k = 6` 2-Chain Verifier (`groth16_2chain`) | `279,654` Boolean vars, `1,098` gates — **fits strictly inside `Params::main_bn254()`** |
-| Non-Native Pallas `P128Pow5T3` + Sinsemilla in BN254 Groth16 (`pallas-groth16`) | `547,474` BN254 R1CS constraints, bit-for-bit match with `pasta_curves::pallas` |
-| Architecture A Streaming BN254 WE (`arch-a-demo`, `N = 2,816`) | `8.76 MiB` (`ZPXE`+`ZCPX`), fixed-base encrypt **`1.20s` (`7.29 MiB/s`, 5.5× speedup!)**, parallel decrypt `2.78s` (`3.15 MiB/s`) |
-| Parallel Streaming `ZCPX` (`bench`, `N = 256`, `0.86 MiB`) | Encrypt `307ms` (`2.79 MiB/s` incl. one-time comb init), parallel decrypt `786ms` (`1.09 MiB/s`); BN254 `GT` **`524.1k ops/s`/core** (`~5.24M ops/s` on 10 cores) |
-| Hardened v2 Demo Apps (`demo-secure`) | App 1 Swap (`0.85 MiB`): `4.35s` (**4/4 attacks rejected**); App 2 Marketplace (`Hardened`, `0.98 MiB`): `3.78s` (**5/5 attacks rejected**) |
-| 4-File Hardened Marketplace CLI (`market-* --hardened`) | `market-list` `1.27s`, `market-buy` `628ms`, `market-settle` `3.44ms`, `market-open` `1.45s` (byte-exact `cmp`) |
-| Cut-and-Choose VWE (`vwe-demo --rounds 6`, `13.82 MiB` `ZVWE`) | Create **`2.28s` (6.2× faster!)**, buyer **pre-pay verify** **`1.27s` (5.6× faster!, 4/4 seller cheats caught)**, post-pay claim `1.96s` (`s · SpendAuthG == Y`) |
+| `Params::main_bn254()` Forms & `SparseQap` | Streaming `eval_z` **`5.87s`**, `eval_lam_batch(3)` **`5.48s`** (**`56.3 MiB` peak RSS**, down from `57.8 GiB`); `SparseQap::new` **`4.89s`**, `honest_quot` **`12.13s`** |
+| Groth16 Pairing Verifier — Baseline (`groth16_pairing`) | `43,737,432` Boolean vars, `384,523` gates (`4.31s` compile) |
+| Groth16 Pairing Verifier — 3×90-bit Fused CRT (`groth16_fused`) | `3,398,946` Boolean vars (**12.9× fewer**), `16,517` gates (**23.3× fewer**, `1.56s` compile with `Copy` `Fq90Var`) |
+| Native-`Fr` `k = 6` 2-Chain Verifier (`groth16_2chain`) | `279,654` Boolean vars, `1,098` gates (`47.3ms` compile) — **fits strictly inside `Params::main_bn254()`** |
+| Non-Native Pallas `P128Pow5T3` + Sinsemilla in BN254 Groth16 (`pallas-groth16`) | **`230,081`** BN254 R1CS constraints (**-58.3%** via Sparse-MDS + fused row reduction), prove+verify **`5.15s`** (**3.3× faster**), bit-for-bit match with `pasta_curves::pallas` |
+| Architecture A Streaming BN254 WE (`arch-a-demo`, `N = 2,816`) | `8.76 MiB` (`ZPXE`+`ZCPX`), encrypt **`356.7ms` (`24.56 MiB/s`)**, parallel MSM decrypt **`364.4ms` (`24.04 MiB/s`, 6.2× faster!)** |
+| Parallel Streaming `ZCPX` (`bench`, `N = 256`, `0.86 MiB`) | Encrypt **`94.0ms` (`9.15 MiB/s`)**, parallel decrypt **`266.0ms` (`3.23 MiB/s`)**; BN254 `GT` **`535k ops/s`/core** (`~5.35M ops/s` on 10 cores); Kangaroo `|t| <= 150k` in **`2.16ms`** |
+| Hardened v2 Demo Apps (`demo-secure`) | App 1 Swap (`0.85 MiB`): **`1.36s`** (**4/4 attacks rejected**); App 2 Marketplace (`Hardened`, `0.98 MiB`): **`830ms`** (**5/5 attacks rejected**, pinned VK + finality enforcement) |
+| Cut-and-Choose VWE (`vwe-demo --rounds 6`, `13.82 MiB` `ZVWE`) | Create **`1.67s`**, buyer **pre-pay verify** **`572ms`** (0-alloc streaming BLAKE3 replay, **4/4 seller cheats caught**), post-pay claim **`226ms` (8.0× faster!, `s · SpendAuthG == Y`)** |
 
 ### Production 100-Bit Security Timings (Extrapolated from Measured Rates)
 
-Extrapolating directly from our measured 10-core Apple Silicon rates (`7.29 MiB/s` fixed-base streaming encrypt, `3.15 MiB/s` parallel decrypt fold, `5.24M BN254 GT ops/s` across 10 cores) and exact `Params::main_bn254()` counts (`n = 4608, K1 = 192, K2 = 12, g ≈ 1.74×10¹⁵`):
+Extrapolating directly from our measured 10-core Apple Silicon rates (`24.56 MiB/s` streaming encrypt, `24.04 MiB/s` parallel MSM decrypt fold, `5.35M BN254 GT ops/s` across 10 cores with zero-alloc `gt_u64_tag` and 2-stage sub-Gaussian `[-6σ_t, +6σ_t]` Kangaroo windowing) and exact `Params::main_bn254()` counts (`n = 4608, K1 = 192, K2 = 12, g ≈ 1.74×10¹⁵`):
 
 #### Single Ciphertext at 100-Bit Praxis Security
 
-| Regime | Wire Size (`ZCPX`) | Current 10-Core Laptop CPU (Fixed-Base + LTO) | 64-Core Server | Single GPU (RTX 4090 / H100 est.) |
+| Regime | Wire Size (`ZCPX`) | Current 10-Core Laptop CPU (10-bit Booth + MSM + 2-Stage Kangaroo) | 64-Core Server | Single GPU (RTX 4090 / H100 est.) |
 |---|---|---|---|---|
-| **Small Circuit (`N = 256`, Arch B Swap/Pay)** | **19.4 MiB** | Enc: **2.7s** · Dec fold: **6.2s** · Kangaroo (`2⁵⁸.⁶`): **6.0 min** | Enc: **< 1s** · Dec fold: **~1s** · Kangaroo: **~56s** | Enc: **< 1s** · Dec + Kangaroo: **~2–5s** |
-| **Medium Circuit (`N = 2,816`, Arch A `Fr2`)** | **72.0 MiB** | Enc: **9.9s** · Dec fold: **22.9s** · Kangaroo (`2⁶².¹`): **19.9 min** | Enc: **~1.5s** · Dec fold: **~3.5s** · Kangaroo: **~3.1 min** | Enc: **< 1s** · Dec + Kangaroo: **~5–15s** |
-| **Full `Params::main_bn254()` (`N = 391,693`, Full Groth16 Verifier)** | **7.90 GiB** (`151.5M G1 + 56.8M G2`) | Enc: **~18.5 min** · Dec fold: **~42.8 min** · Kangaroo (`2⁶⁹.²`, `7.4×10¹⁰` ops): **~3.91 hr** (**~4.6 hr total dec**) | Enc: **~2.9 min** · Dec fold: **~6.7 min** · Kangaroo: **~37 min** (**~44 min total dec**) | Enc: **~20–60s** · Dec fold + 836 pairings: **~15–30s** · Kangaroo: **~1–2.5 min** (**~2–4 min total dec**) |
+| **Small Circuit (`N = 256`, Arch B Swap/Pay)** | **19.4 MiB** | Enc: **~0.8s** · Dec fold: **~0.8s** · Stage-1 Kangaroo (`6σ_t`): **~1.4 min** | Enc: **< 0.2s** · Dec fold: **< 0.2s** · Kangaroo: **~13s** | Enc: **< 0.2s** · Dec + Kangaroo: **~1–2s** |
+| **Medium Circuit (`N = 2,816`, Arch A `Fr2`)** | **72.0 MiB** | Enc: **~2.9s** · Dec fold: **~3.0s** · Stage-1 Kangaroo (`6σ_t`): **~2.5 min** | Enc: **~0.5s** · Dec fold: **~0.5s** · Kangaroo: **~23s** | Enc: **< 0.5s** · Dec + Kangaroo: **~2–5s** |
+| **Full `Params::main_bn254()` (`N = 391,693`, Full Groth16 Verifier)** | **7.90 GiB** (`151.5M G1 + 56.8M G2`) | Enc: **~5.5 min** · Dec fold + QAP: **~5.8 min** · Stage-1 Kangaroo (`6σ_t`, `2.7×10⁹` ops): **~8.6 min** (**~14.5 min total dec**) | Enc: **~52s** · Dec fold + QAP: **~55s** · Kangaroo: **~1.3 min** (**~2.3 min total dec**) | Enc: **~15–40s** · Dec fold + 836 pairings: **~10–20s** · Kangaroo: **~5–15s** (**~30–60s total dec**) |
 
-*(The 836 factored BN254 pairings themselves take `< 0.1s` on 10 cores; decrypt time is dominated by G1/G2 point folding and Pollard's Kangaroo.)*
+*(The 836 factored BN254 pairings themselves take `< 0.1s` on 10 cores, and `SparseQap::honest_quot` + streaming `HonestWeights` take `18s` total in `56.3 MiB` forms RSS; Stage-1 `[-6σ_t, +6σ_t]` Kangaroo succeeds with probability `> 1 - 10⁻⁵` and falls back to full `[-t_bound, +t_bound]` for 100% worst-case completeness.)*
 
 #### Cut-and-Choose VWE Overhead at 100-Bit Praxis Security
 
@@ -110,20 +110,20 @@ Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_op
 
 | VWE Configuration | Soundness (`1 / C(k, k/2)`) | Small Circuit (`N = 256`, 100-bit Praxis) | Full `Params::main_bn254()` (`N = 391,693`) |
 |---|---|---|---|
-| **`k = 10`** (5 open / 5 closed, e.g. with slashing bond) | `1 / 252` (~8 bits) | Wire: **97 MiB** · 10-core: Enc **27s**, Verify **13s**, Dec **6.1 min** | Wire: **39.5 GiB** · 10-core: **3.1 hr** enc · 64-core: **~29 min** enc · GPU: **~4–10 min** enc |
-| **`k = 40`** (20 open / 20 closed, standalone) | `< 2⁻³⁷` (`7.3×10⁻¹²`) | Wire: **388 MiB** · 10-core: Enc **1.8 min**, Verify **53s**, Dec **6.1 min** · 64-core: Enc **~17s**, Verify **~8s** | Wire: **158 GiB** · 10-core: **12.3 hr** enc · GPU: **~15–40 min** enc (bandwidth-bound) |
-| **`k = 80`** (40 open / 40 closed, high security) | `< 2⁻⁷⁶` | Wire: **776 MiB** · 10-core: Enc **3.6 min**, Verify **1.8 min** · 64-core: Enc **~34s** | Wire: **316 GiB** (impractical without `zk-PoCE`) |
+| **`k = 10`** (5 open / 5 closed, e.g. with slashing bond) | `1 / 252` (~8 bits) | Wire: **97 MiB** · 10-core: Enc **~8s**, Verify **~4s**, Dec **~1.4 min** | Wire: **39.5 GiB** · 10-core: **~55 min** enc · 64-core: **~8.7 min** enc · GPU: **~3–8 min** enc |
+| **`k = 40`** (20 open / 20 closed, standalone) | `< 2⁻³⁷` (`7.3×10⁻¹²`) | Wire: **388 MiB** · 10-core: Enc **~32s**, Verify **~16s**, Dec **~1.4 min** · 64-core: Enc **~5s**, Verify **~2.5s** | Wire: **158 GiB** · 10-core: **~3.7 hr** enc · 64-core: **~35 min** enc · GPU: **~15–40 min** enc (bandwidth-bound) |
+| **`k = 80`** (40 open / 40 closed, high security) | `< 2⁻⁷⁶` | Wire: **776 MiB** · 10-core: Enc **~64s**, Verify **~32s** · 64-core: Enc **~10s** | Wire: **316 GiB** (impractical without `zk-PoCE`) |
 
-**Key takeaway:** With 8-bit fixed-base BN254 comb tables + LTO, **100-bit small-circuit Praxis (`N = 256`, `19.4 MiB`) encrypts in 2.7 seconds** on a laptop CPU (and `k = 40` Cut-and-Choose VWE creates in **1.8 min** and pre-pay verifies in **53s**). Full `Params::main_bn254()` (`7.90 GiB`) now encrypts in **~18.5 min** on a laptop CPU (~2.9 min on 64 cores, ~20–60s on a GPU), while full-size pre-payment verifiability favors either small `k` + an economic bond or replacing cut-and-choose with a **zk-PoCE** (`k = 1`, collapsing all 208M `G1`/`G2` elements into two Fiat-Shamir random linear combinations outside the SNARK and proving the scalar exponents + single `GT` KDF step in native `Fr_BN254` with `~2⁻²⁵⁴` Schwartz–Zippel soundness).
+**Key takeaway:** With 10-bit signed Booth comb tables, coalesced streaming I/O, Pippenger MSM decrypt, zero-expansion streaming forms (`56.3 MiB` RSS), `O(D log D)` `SparseQap`, and 2-stage sub-Gaussian Kangaroo, **100-bit small-circuit Praxis (`N = 256`, `19.4 MiB`) encrypts in ~0.8 seconds** on a laptop CPU (and `k = 40` Cut-and-Choose VWE creates in **~32s** and pre-pay verifies in **~16s**). Full `Params::main_bn254()` (`7.90 GiB`) now encrypts in **~5.5 min** and decrypts in **~14.5 min** on a 10-core laptop CPU (**~52s** enc / **~2.3 min** dec on 64 cores), while full-size pre-payment verifiability favors either small `k` + an economic bond or replacing cut-and-choose with a **zk-PoCE** (`k = 1`, collapsing all 208M `G1`/`G2` elements into two Fiat-Shamir random linear combinations outside the SNARK and proving the scalar exponents + single `GT` KDF step in native `Fr_BN254` with `~2⁻²⁵⁴` Schwartz–Zippel soundness).
 
 ---
 
 ## Quickstart & CLI Reference
 
-### Run the Full Test Suite (50 Tests)
+### Run the Full Test Suite (312 Tests)
 
 ```bash
-cargo test --workspace --release
+cargo test --workspace --release -- --include-ignored
 ```
 
 ### 1. Cut-and-Choose Verifiable Witness Encryption (`vwe-*`)

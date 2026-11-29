@@ -428,10 +428,11 @@ fn compact_form(terms: Vec<(usize, Fr)>) -> Vec<(usize, Fr)> {
 // 3 x 90-bit allocated Fq variable and zero-cost symbolic linear expression
 // ---------------------------------------------------------------------------
 
-/// Allocated BN254 `Fq` witness represented as 3 Boolean limbs (`90 + 90 + 74 = 254` bits).
-#[derive(Clone, Debug)]
+/// Allocated BN254 `Fq` witness represented as 3 Boolean limbs (`90 + 90 + 74 = 254` bits)
+/// laid out contiguously starting at `base_bit`.
+#[derive(Clone, Copy, Debug)]
 pub struct Fq90Var {
-    pub limbs: [Vec<BitVar>; 3],
+    pub base_bit: u32,
     pub value: Fq,
 }
 
@@ -439,27 +440,56 @@ impl Fq90Var {
     pub fn alloc(b: &mut BooleanRelationBuilder, val: Fq) -> Self {
         let ls = fq_to_limbs_90(val);
         let widths = [LIMB_BITS, LIMB_BITS, TOP_LIMB_BITS];
-        let limbs = std::array::from_fn(|i| {
+        let base_bit_usize = b.num_vars() + 1;
+        let base_bit = u32::try_from(base_bit_usize).expect("Fq90Var base_bit overflowed u32");
+        for (i, &width) in widths.iter().enumerate() {
             let lv = ls[i];
-            (0..widths[i])
-                .map(|bit| b.alloc_bit(((lv >> bit) & 1) == 1))
-                .collect()
-        });
-        Self { limbs, value: val }
+            for bit in 0..width {
+                let bv = b.alloc_bit(((lv >> bit) & 1) == 1);
+                debug_assert_eq!(bv.0, base_bit_usize + i * LIMB_BITS + bit);
+            }
+        }
+        Self {
+            base_bit,
+            value: val,
+        }
+    }
+
+    #[inline]
+    const fn limb_span(&self, idx: usize) -> (usize, usize) {
+        match idx {
+            0 => (self.base_bit as usize, LIMB_BITS),
+            1 => (self.base_bit as usize + LIMB_BITS, LIMB_BITS),
+            2 => (self.base_bit as usize + 2 * LIMB_BITS, TOP_LIMB_BITS),
+            _ => panic!("Fq90Var limb index out of bounds"),
+        }
+    }
+
+    #[inline]
+    fn push_limb_form(&self, idx: usize, scale: Fr, out: &mut Vec<(usize, Fr)>) {
+        let (start, len) = self.limb_span(idx);
+        out.reserve(len);
+        let mut coeff = Fr::one();
+        for offset in 0..len {
+            out.push((start + offset, scale * coeff));
+            coeff.double_in_place();
+        }
     }
 
     fn limb_form(&self, idx: usize) -> Vec<(usize, Fr)> {
-        limb_bits_form(&self.limbs[idx])
+        let (_, len) = self.limb_span(idx);
+        let mut out = Vec::with_capacity(len);
+        self.push_limb_form(idx, Fr::one(), &mut out);
+        out
     }
 
     fn full_form(&self) -> Vec<(usize, Fr)> {
+        let start = self.base_bit as usize;
         let mut out = Vec::with_capacity(254);
         let mut pow = Fr::one();
-        for limb in &self.limbs {
-            for &bit in limb {
-                out.push((bit.0, pow));
-                pow.double_in_place();
-            }
+        for offset in 0..254 {
+            out.push((start + offset, pow));
+            pow.double_in_place();
         }
         out
     }
@@ -517,7 +547,7 @@ impl SymFq {
         } else {
             -Fq::from(k.unsigned_abs())
         };
-        let terms = self.terms.iter().map(|(c, v)| (c * k, v.clone())).collect();
+        let terms = self.terms.iter().map(|&(c, v)| (c * k, v)).collect();
         let k128 = k as i128;
         Self {
             terms,
@@ -536,14 +566,11 @@ impl SymFq {
 
     pub fn add(&self, other: &Self) -> Self {
         let mut terms = self.terms.clone();
-        for (c, v) in &other.terms {
-            if let Some(slot) = terms
-                .iter_mut()
-                .find(|(_, tv)| tv.limbs[0][0] == v.limbs[0][0])
-            {
+        for &(c, v) in &other.terms {
+            if let Some(slot) = terms.iter_mut().find(|(_, tv)| tv.base_bit == v.base_bit) {
                 slot.0 += c;
             } else {
-                terms.push((*c, v.clone()));
+                terms.push((c, v));
             }
         }
         terms.retain(|(c, _)| *c != 0);
@@ -579,11 +606,9 @@ impl SymFq {
         if self.const_limbs[idx] != 0 {
             form.push((0, i128_to_fr(self.const_limbs[idx])));
         }
-        for (c, v) in &self.terms {
-            let c_fr = i128_to_fr(*c as i128);
-            for (w, lc) in v.limb_form(idx) {
-                form.push((w, c_fr * lc));
-            }
+        for &(c, v) in &self.terms {
+            let c_fr = i128_to_fr(c as i128);
+            v.push_limb_form(idx, c_fr, &mut form);
         }
         compact_form(form)
     }
@@ -596,11 +621,9 @@ impl SymFq {
             if self.const_limbs[idx] != 0 {
                 form.push((0, i128_to_fr(self.const_limbs[idx]) * scale));
             }
-            for (c, v) in &self.terms {
-                let c_fr = i128_to_fr(*c as i128) * scale;
-                for (w, lc) in v.limb_form(idx) {
-                    form.push((w, c_fr * lc));
-                }
+            for &(c, v) in &self.terms {
+                let c_fr = i128_to_fr(c as i128) * scale;
+                v.push_limb_form(idx, c_fr, &mut form);
             }
             scale *= two_90;
         }
@@ -818,8 +841,8 @@ fn enforce_fq_bilinear_eq(
                 rhs_lin.push((w, neg_beta * c));
             }
         }
-        if let Some(ref rv) = r_var_opt {
-            rhs_lin.extend(rv.limb_form(t));
+        if let Some(rv) = r_var_opt {
+            rv.push_limb_form(t, Fr::one(), &mut rhs_lin);
         } else if r_limbs[t] != 0 {
             rhs_lin.push((0, Fr::from(r_limbs[t])));
         }
@@ -1755,5 +1778,56 @@ mod tests {
         let mut bad_wit = praxis_wit;
         bad_wit[1] = Fr::one() - bad_wit[1];
         assert!(!rel.is_witness(&bad_wit));
+    }
+
+    #[test]
+    fn fq90_var_copy_layout_matches_contiguous_bits_and_symfq_forms() {
+        let mut b = BooleanRelationBuilder::new();
+        let x_val = Fq::from(123_456_789u64);
+        let y_val = Fq::from(987_654_321u64);
+        let x = Fq90Var::alloc(&mut b, x_val);
+        let y = Fq90Var::alloc(&mut b, y_val);
+
+        assert_eq!(x.base_bit, 1);
+        assert_eq!(y.base_bit, 255);
+        assert_eq!(b.num_vars(), 508);
+
+        // Verify Copy semantics (no .clone() needed) and exact limb/full bit forms
+        let x_copy = x;
+        assert_eq!(x_copy.base_bit, x.base_bit);
+        assert_eq!(x_copy.value, x_val);
+
+        let full = x.full_form();
+        assert_eq!(full.len(), 254);
+        let mut expected_pow = Fr::one();
+        for (i, &(wire, coeff)) in full.iter().enumerate() {
+            assert_eq!(wire, 1 + i);
+            assert_eq!(coeff, expected_pow);
+            expected_pow.double_in_place();
+        }
+
+        assert_eq!(x.limb_form(0).len(), LIMB_BITS);
+        assert_eq!(x.limb_form(1).len(), LIMB_BITS);
+        assert_eq!(x.limb_form(2).len(), TOP_LIMB_BITS);
+        assert_eq!(x.limb_form(0)[0], (1, Fr::one()));
+        assert_eq!(x.limb_form(1)[0], (1 + LIMB_BITS, Fr::one()));
+        assert_eq!(x.limb_form(2)[0], (1 + 2 * LIMB_BITS, Fr::one()));
+
+        // SymFq::add deduplicates by base_bit and SymFq::mod_q_form compacts identically
+        let sx = SymFq::from_var(x);
+        let sy = SymFq::from_var(y);
+        let lin = sx.scale(3).add(&sx.scale(-1)).sub(&sy.scale(2));
+        assert_eq!(lin.terms.len(), 2);
+        assert_eq!(lin.terms[0].0, 2);
+        assert_eq!(lin.terms[0].1.base_bit, x.base_bit);
+        assert_eq!(lin.terms[1].0, -2);
+        assert_eq!(lin.terms[1].1.base_bit, y.base_bit);
+        assert_eq!(lin.fq_val, x_val * Fq::from(2u64) - y_val * Fq::from(2u64));
+        assert_eq!(lin.limb_form(0).len(), 2 * LIMB_BITS);
+        assert_eq!(lin.mod_q_form().len(), 508);
+
+        let zero_lin = sx.sub(&sx);
+        assert!(zero_lin.terms.is_empty());
+        assert!(zero_lin.mod_q_form().is_empty());
     }
 }

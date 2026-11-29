@@ -91,7 +91,7 @@ pub use trustless_circuit::{
     TrustlessIronwoodPayCircuit, TrustlessIronwoodSwapCircuit, finalized_block_header_digest,
     merchant_pallas_addr_digest, poseidon_bn254_hash_2, poseidon_bn254_hash_4,
     poseidon_bn254_merkle_root_32, poseidon_bn254_permute, prove_trustless_ironwood_pay,
-    prove_trustless_ironwood_swap, trustless_note_leaf,
+    prove_trustless_ironwood_swap, trustless_note_leaf, trustless_pay_verifying_key,
 };
 pub use types::{
     IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH, ZcashRpcOrchardAction,

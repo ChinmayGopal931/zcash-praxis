@@ -272,6 +272,14 @@ pub struct Groth16PairingWitness {
 impl Groth16PairingWitness {
     /// Compute the exact pairing witness `(c, c_inv, k)` for an `IronwoodGroth16Package`.
     pub fn compute(pkg: &IronwoodGroth16Package) -> Result<Self> {
+        if pkg.public_inputs.len() + 1 != pkg.vk.gamma_abc_g1.len() {
+            return Err(PraxisError::InvalidWitness(format!(
+                "Groth16 public_inputs length {} + 1 != vk.gamma_abc_g1 length {}",
+                pkg.public_inputs.len(),
+                pkg.vk.gamma_abc_g1.len()
+            )));
+        }
+
         // Compute public linear combination L = IC_0 + ∑ pub_i * IC_i
         let mut l_proj = G1Projective::from(pkg.vk.gamma_abc_g1[0]);
         for (ic, &pub_i) in pkg.vk.gamma_abc_g1[1..]

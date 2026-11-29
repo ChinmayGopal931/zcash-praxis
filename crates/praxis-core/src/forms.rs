@@ -1,6 +1,8 @@
 use ark_bn254::Fr;
-use ark_ff::{PrimeField, Zero};
+use ark_ff::{One, PrimeField, Zero};
+use rayon::prelude::*;
 
+use crate::kummer::KPoly;
 use crate::params::Params;
 
 /// 256-bit seed (`Seed P` in `Praxis/Forms.lean`).
@@ -43,6 +45,42 @@ pub struct FormMatrix {
 /// Random oracle `H_seed : Seed -> FormMatrix`, mirroring `Praxis.FormOracle`.
 pub trait FormOracle {
     fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix;
+
+    /// Evaluate `z_of(expand_form_vecs(params, &self.sample_forms(params, seed)), x)`
+    /// without necessarily materializing `FormMatrix` or `v`.
+    fn eval_z(&self, params: &Params, seed: &Seed, x: &[Fr]) -> KPoly {
+        if params.n == 0 {
+            return Vec::new();
+        }
+        let form_mat = self.sample_forms(params, seed);
+        let v = expand_form_vecs(params, &form_mat);
+        crate::kummer::z_of(&v, x)
+    }
+
+    /// Evaluate `lam(expand_form_vecs(params, &self.sample_forms(params, seed)), s)`
+    /// for every `s` in `s_points` without necessarily materializing `FormMatrix` or `v`.
+    fn eval_lam_batch(&self, params: &Params, seed: &Seed, s_points: &[Fr]) -> Vec<Vec<Fr>> {
+        if s_points.is_empty() {
+            return Vec::new();
+        }
+        if params.n == 0 {
+            return vec![vec![Fr::zero(); params.n_vars + 1]; s_points.len()];
+        }
+        let form_mat = self.sample_forms(params, seed);
+        let v = expand_form_vecs(params, &form_mat);
+        s_points
+            .iter()
+            .map(|&s| crate::kummer::lam(&v, s))
+            .collect()
+    }
+
+    /// Evaluate `lam` at a single point `s`.
+    fn eval_lam(&self, params: &Params, seed: &Seed, s: Fr) -> Vec<Fr> {
+        self.eval_lam_batch(params, seed, &[s])
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
 }
 
 /// Concrete domain-separated BLAKE3 XOF instantiation of `H_seed`.
@@ -50,7 +88,15 @@ pub trait FormOracle {
 pub struct Blake3FormOracle;
 
 impl Blake3FormOracle {
-    fn sample_rq(seed: &Seed, row: usize, col: Option<usize>, d: usize) -> Rq {
+    fn sample_rq_into(
+        seed: &Seed,
+        row: usize,
+        col: Option<usize>,
+        d: usize,
+        poly_out: &mut [Fr],
+        xof_buf: &mut Vec<u8>,
+    ) {
+        debug_assert_eq!(poly_out.len(), d);
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"zcash-praxis/H_seed/v1");
         hasher.update(seed);
@@ -64,30 +110,426 @@ impl Blake3FormOracle {
                 hasher.update(&(c as u64).to_le_bytes());
             }
         }
+        xof_buf.resize(d * 64, 0);
         let mut reader = hasher.finalize_xof();
-        let mut out = Vec::with_capacity(d);
-        let mut buf = [0u8; 64];
-        for _ in 0..d {
-            reader.fill(&mut buf);
-            out.push(Fr::from_le_bytes_mod_order(&buf));
+        reader.fill(xof_buf);
+        for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.chunks_exact(64)) {
+            *dst = Fr::from_le_bytes_mod_order(chunk);
         }
+    }
+
+    fn sample_rq(seed: &Seed, row: usize, col: Option<usize>, d: usize) -> Rq {
+        let mut out = vec![Fr::zero(); d];
+        let mut xof_buf = Vec::with_capacity(d * 64);
+        Self::sample_rq_into(seed, row, col, d, &mut out, &mut xof_buf);
         out
     }
 }
 
+enum ColSlot {
+    Zero,
+    Boolean(Vec<usize>),
+    General(Vec<(usize, Fr)>),
+}
+
+#[inline]
+fn accumulate_slot(out_row: &mut [Fr], poly: &[Fr], slot: &ColSlot, d: usize) {
+    match slot {
+        ColSlot::Zero => {}
+        ColSlot::Boolean(ones) => {
+            for &s in ones {
+                let split = d - s;
+                for (dst, &src) in out_row[s..d].iter_mut().zip(poly[..split].iter()) {
+                    *dst += src;
+                }
+                for (dst, &src) in out_row[..s].iter_mut().zip(poly[split..d].iter()) {
+                    *dst -= src;
+                }
+            }
+        }
+        ColSlot::General(nonzeros) => {
+            for &(s, coeff) in nonzeros {
+                let split = d - s;
+                if coeff.is_one() {
+                    for (dst, &src) in out_row[s..d].iter_mut().zip(poly[..split].iter()) {
+                        *dst += src;
+                    }
+                    for (dst, &src) in out_row[..s].iter_mut().zip(poly[split..d].iter()) {
+                        *dst -= src;
+                    }
+                } else {
+                    for (dst, &src) in out_row[s..d].iter_mut().zip(poly[..split].iter()) {
+                        *dst += src * coeff;
+                    }
+                    for (dst, &src) in out_row[..s].iter_mut().zip(poly[split..d].iter()) {
+                        *dst -= src * coeff;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_lam_cols(
+    seed: &Seed,
+    d: usize,
+    active_rows: usize,
+    s_points: &[Fr],
+    s_d_plus_1: &[Fr],
+    s_pow_offset: &[Vec<Fr>],
+    row_weights: &[Vec<Fr>],
+    col_start: usize,
+    col_count: usize,
+    slices: &mut [&mut [Fr]],
+) {
+    const LEAF_COLS: usize = 16;
+    if col_count == 0 {
+        return;
+    }
+    if col_count <= LEAF_COLS {
+        let num_pts = s_points.len();
+        let mut acc = vec![vec![Fr::zero(); d]; num_pts];
+        let mut poly = vec![Fr::zero(); d];
+        let mut xof_buf = Vec::with_capacity(d * 64);
+
+        for local_j in 0..col_count {
+            let offset_in_slice = local_j * d;
+            if offset_in_slice >= slices[0].len() {
+                break;
+            }
+            let slot_count = (slices[0].len() - offset_in_slice).min(d);
+            let j = col_start + local_j;
+
+            for a in &mut acc {
+                a.fill(Fr::zero());
+            }
+            for (row, rw) in row_weights.iter().enumerate().take(active_rows) {
+                Blake3FormOracle::sample_rq_into(seed, row, Some(j), d, &mut poly, &mut xof_buf);
+                for p_idx in 0..num_pts {
+                    let w = rw[p_idx];
+                    if w.is_zero() {
+                        continue;
+                    }
+                    for (dst, &src) in acc[p_idx].iter_mut().zip(poly.iter()) {
+                        *dst += w * src;
+                    }
+                }
+            }
+
+            for p_idx in 0..num_pts {
+                let mut cur = Fr::zero();
+                for (&sp, &av) in s_pow_offset[p_idx].iter().zip(acc[p_idx].iter()) {
+                    cur += sp * av;
+                }
+                let col_out = &mut slices[p_idx][offset_in_slice..offset_in_slice + slot_count];
+                col_out[0] = cur;
+                let s = s_points[p_idx];
+                let sd1 = s_d_plus_1[p_idx];
+                for s_slot in 0..(slot_count - 1) {
+                    cur = s * cur - sd1 * acc[p_idx][d - 1 - s_slot];
+                    col_out[s_slot + 1] = cur;
+                }
+            }
+        }
+        return;
+    }
+
+    let mid = col_count / 2;
+    let split_elem = mid * d;
+    let mut left_slices = Vec::with_capacity(slices.len());
+    let mut right_slices = Vec::with_capacity(slices.len());
+    for slice in slices.iter_mut() {
+        let s_full = std::mem::take(slice);
+        let (l, r) = s_full.split_at_mut(split_elem);
+        left_slices.push(l);
+        right_slices.push(r);
+    }
+
+    rayon::join(
+        || {
+            eval_lam_cols(
+                seed,
+                d,
+                active_rows,
+                s_points,
+                s_d_plus_1,
+                s_pow_offset,
+                row_weights,
+                col_start,
+                mid,
+                &mut left_slices,
+            )
+        },
+        || {
+            eval_lam_cols(
+                seed,
+                d,
+                active_rows,
+                s_points,
+                s_d_plus_1,
+                s_pow_offset,
+                row_weights,
+                col_start + mid,
+                col_count - mid,
+                &mut right_slices,
+            )
+        },
+    );
+}
+
 impl FormOracle for Blake3FormOracle {
     fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix {
-        let mut const_col = Vec::with_capacity(params.rows);
-        let mut mat = Vec::with_capacity(params.rows);
-        for row in 0..params.rows {
-            const_col.push(Self::sample_rq(seed, row, None, params.ring_d));
-            let mut cols = Vec::with_capacity(params.cols);
-            for col in 0..params.cols {
-                cols.push(Self::sample_rq(seed, row, Some(col), params.ring_d));
-            }
-            mat.push(cols);
-        }
+        let d = params.ring_d;
+        let (const_col, mat): (Vec<Rq>, Vec<Vec<Rq>>) = (0..params.rows)
+            .into_par_iter()
+            .map(|row| {
+                let c_rq = Self::sample_rq(seed, row, None, d);
+                let row_cols: Vec<Rq> = (0..params.cols)
+                    .into_par_iter()
+                    .map_init(
+                        || Vec::with_capacity(d * 64),
+                        |xof_buf, col| {
+                            let mut out = vec![Fr::zero(); d];
+                            Self::sample_rq_into(seed, row, Some(col), d, &mut out, xof_buf);
+                            out
+                        },
+                    )
+                    .collect();
+                (c_rq, row_cols)
+            })
+            .unzip();
         FormMatrix { const_col, mat }
+    }
+
+    fn eval_z(&self, params: &Params, seed: &Seed, x: &[Fr]) -> KPoly {
+        if params.n == 0 {
+            return Vec::new();
+        }
+        let mut z = vec![Fr::zero(); params.n];
+        if x.is_empty() {
+            return z;
+        }
+        let x0 = x[0];
+        z[0] = x0;
+
+        let d = params.ring_d;
+        if d == 0 || params.rows == 0 {
+            return z;
+        }
+        let active_rows = params.rows.min((params.n / d).saturating_sub(1));
+        if active_rows == 0 {
+            return z;
+        }
+
+        let eff_len = x.len().min(params.n_vars + 1);
+        let mut col_slots = Vec::with_capacity(params.cols);
+        let mut active_cols_indices = Vec::new();
+        for j in 0..params.cols {
+            let start = 1 + d * j;
+            if start >= eff_len {
+                col_slots.push(ColSlot::Zero);
+                continue;
+            }
+            let end = (start + d).min(eff_len);
+            let mut nonzeros = Vec::new();
+            let mut all_one = true;
+            for (s, &val) in x[start..end].iter().enumerate() {
+                if !val.is_zero() {
+                    if !val.is_one() {
+                        all_one = false;
+                    }
+                    nonzeros.push((s, val));
+                }
+            }
+            if nonzeros.is_empty() {
+                col_slots.push(ColSlot::Zero);
+            } else {
+                active_cols_indices.push(j);
+                if all_one {
+                    let ones = nonzeros.into_iter().map(|(s, _)| s).collect();
+                    col_slots.push(ColSlot::Boolean(ones));
+                } else {
+                    col_slots.push(ColSlot::General(nonzeros));
+                }
+            }
+        }
+
+        if active_rows >= 16 {
+            z[d..(active_rows + 1) * d]
+                .par_chunks_exact_mut(d)
+                .enumerate()
+                .for_each_init(
+                    || (vec![Fr::zero(); d], Vec::with_capacity(d * 64)),
+                    |(poly, xof_buf), (row, out_row)| {
+                        if x0.is_one() {
+                            Self::sample_rq_into(seed, row, None, d, out_row, xof_buf);
+                        } else if !x0.is_zero() {
+                            Self::sample_rq_into(seed, row, None, d, poly, xof_buf);
+                            for (dst, &src) in out_row.iter_mut().zip(poly.iter()) {
+                                *dst = x0 * src;
+                            }
+                        }
+
+                        for &j in &active_cols_indices {
+                            Self::sample_rq_into(seed, row, Some(j), d, poly, xof_buf);
+                            accumulate_slot(out_row, poly, &col_slots[j], d);
+                        }
+                    },
+                );
+        } else {
+            if !active_cols_indices.is_empty() {
+                let acc = active_cols_indices
+                    .par_iter()
+                    .fold(
+                        || {
+                            (
+                                vec![Fr::zero(); active_rows * d],
+                                vec![Fr::zero(); d],
+                                Vec::<u8>::with_capacity(d * 64),
+                            )
+                        },
+                        |(mut local_z, mut poly, mut xof_buf), &j| {
+                            let slot = &col_slots[j];
+                            for row in 0..active_rows {
+                                Self::sample_rq_into(
+                                    seed,
+                                    row,
+                                    Some(j),
+                                    d,
+                                    &mut poly,
+                                    &mut xof_buf,
+                                );
+                                let out_row = &mut local_z[row * d..(row + 1) * d];
+                                accumulate_slot(out_row, &poly, slot, d);
+                            }
+                            (local_z, poly, xof_buf)
+                        },
+                    )
+                    .map(|(local_z, _, _)| local_z)
+                    .reduce(
+                        || vec![Fr::zero(); active_rows * d],
+                        |mut a, b| {
+                            for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                                *dst += src;
+                            }
+                            a
+                        },
+                    );
+                z[d..(active_rows + 1) * d].copy_from_slice(&acc);
+            }
+
+            if !x0.is_zero() {
+                let mut poly = vec![Fr::zero(); d];
+                let mut xof_buf = Vec::with_capacity(d * 64);
+                for row in 0..active_rows {
+                    Self::sample_rq_into(seed, row, None, d, &mut poly, &mut xof_buf);
+                    let out_row = &mut z[(row + 1) * d..(row + 2) * d];
+                    if x0.is_one() {
+                        for (dst, &src) in out_row.iter_mut().zip(poly.iter()) {
+                            *dst += src;
+                        }
+                    } else {
+                        for (dst, &src) in out_row.iter_mut().zip(poly.iter()) {
+                            *dst += x0 * src;
+                        }
+                    }
+                }
+            }
+        }
+
+        z
+    }
+
+    fn eval_lam_batch(&self, params: &Params, seed: &Seed, s_points: &[Fr]) -> Vec<Vec<Fr>> {
+        if s_points.is_empty() {
+            return Vec::new();
+        }
+        let n_cols = params.n_vars + 1;
+        let num_pts = s_points.len();
+        let mut out = vec![vec![Fr::zero(); n_cols]; num_pts];
+        if params.n == 0 {
+            return out;
+        }
+        for row in &mut out {
+            row[0] = Fr::one();
+        }
+        let d = params.ring_d;
+        if d == 0 || params.rows == 0 {
+            return out;
+        }
+        let active_rows = params.rows.min((params.n / d).saturating_sub(1));
+        if active_rows == 0 {
+            return out;
+        }
+
+        let mut s_d_plus_1 = Vec::with_capacity(num_pts);
+        let mut s_pow_offset = Vec::with_capacity(num_pts);
+        let mut row_weights = vec![vec![Fr::zero(); num_pts]; active_rows];
+        for (p_idx, &s) in s_points.iter().enumerate() {
+            let mut offsets = Vec::with_capacity(d);
+            let mut cur_off = Fr::one();
+            for _ in 0..d {
+                offsets.push(cur_off);
+                cur_off *= s;
+            }
+            // At loop exit, `cur_off == s^d`.
+            let s_pow_d = cur_off;
+            s_d_plus_1.push(s_pow_d + Fr::one());
+            s_pow_offset.push(offsets);
+
+            let mut cur_rw = s_pow_d;
+            for rw_row in &mut row_weights {
+                rw_row[p_idx] = cur_rw;
+                cur_rw *= s_pow_d;
+            }
+        }
+
+        // Constant column c = 0
+        let mut const_acc = vec![vec![Fr::zero(); d]; num_pts];
+        let mut poly = vec![Fr::zero(); d];
+        let mut xof_buf = Vec::with_capacity(d * 64);
+        for (row, rw) in row_weights.iter().enumerate().take(active_rows) {
+            Self::sample_rq_into(seed, row, None, d, &mut poly, &mut xof_buf);
+            for p_idx in 0..num_pts {
+                let w = rw[p_idx];
+                if w.is_zero() {
+                    continue;
+                }
+                for (dst, &src) in const_acc[p_idx].iter_mut().zip(poly.iter()) {
+                    *dst += w * src;
+                }
+            }
+        }
+        for p_idx in 0..num_pts {
+            let mut sum = Fr::zero();
+            for (&sp, &cv) in s_pow_offset[p_idx].iter().zip(const_acc[p_idx].iter()) {
+                sum += sp * cv;
+            }
+            out[p_idx][0] += sum;
+        }
+
+        // Variable columns c = 1..=n_vars
+        let active_cols = params.cols.min(params.n_vars.div_ceil(d));
+        if active_cols > 0 && params.n_vars > 0 {
+            let slice_len = (active_cols * d).min(params.n_vars);
+            let mut slices: Vec<&mut [Fr]> =
+                out.iter_mut().map(|v| &mut v[1..1 + slice_len]).collect();
+            eval_lam_cols(
+                seed,
+                d,
+                active_rows,
+                s_points,
+                &s_d_plus_1,
+                &s_pow_offset,
+                &row_weights,
+                0,
+                active_cols,
+                &mut slices,
+            );
+        }
+
+        out
     }
 }
 
@@ -171,6 +613,25 @@ pub fn expand_form_vecs(params: &Params, a: &FormMatrix) -> Vec<Vec<Fr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kummer::{HonestWeights, lam, z_of};
+    use ark_ff::Field;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    fn current_rss_kib() -> Option<u64> {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
 
     #[test]
     fn expand_form_vecs_matches_phi_exactly() {
@@ -187,6 +648,288 @@ mod tests {
             let via_phi = phi(&params, &a, e, &x);
             let via_dot: Fr = ve.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
             assert_eq!(via_phi, via_dot, "mismatch at form index e={e}");
+        }
+    }
+
+    #[test]
+    fn sample_forms_parallel_matches_phi_and_is_deterministic() {
+        let params = Params::for_bn254_circuit(5, 4, 4, 16, 4, 4, 2, 2, 2, 5).unwrap();
+        let oracle = Blake3FormOracle;
+        let seed = [0x37u8; 32];
+        let a1 = oracle.sample_forms(&params, &seed);
+        let a2 = oracle.sample_forms(&params, &seed);
+        assert_eq!(a1.const_col, a2.const_col);
+        assert_eq!(a1.mat, a2.mat);
+
+        let v = expand_form_vecs(&params, &a1);
+        let x: Vec<Fr> = (0..=params.n_vars)
+            .map(|i| Fr::from((i * 3 + 1) as u64))
+            .collect();
+        for (e, ve) in v.iter().enumerate().take(params.n) {
+            let via_phi = phi(&params, &a1, e, &x);
+            let via_dot: Fr = ve.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
+            assert_eq!(via_phi, via_dot, "mismatch at e={e}");
+        }
+    }
+
+    #[test]
+    fn streaming_eval_z_matches_expand_form_vecs_toy_bn254() {
+        let oracle = Blake3FormOracle;
+        let seed = [0x11u8; 32];
+
+        // 1. active_rows = 3 (< 16) on Params::toy_bn254()
+        let toy = Params::toy_bn254();
+        let v_toy = expand_form_vecs(&toy, &oracle.sample_forms(&toy, &seed));
+        let toy_cases: Vec<Vec<Fr>> = vec![
+            // Boolean with an entire zero column (col 0: x[1..=2] = [0, 0])
+            vec![
+                Fr::one(),
+                Fr::zero(),
+                Fr::zero(),
+                Fr::one(),
+                Fr::zero(),
+            ],
+            // Dense Boolean witness
+            vec![Fr::one(); toy.n_vars + 1],
+            // All-zero x
+            vec![Fr::zero(); toy.n_vars + 1],
+            // Non-Boolean with x[0] != 1
+            (0..=toy.n_vars).map(|i| Fr::from((i + 7) as u64)).collect(),
+            // x[0] == 0 with non-zero body
+            vec![
+                Fr::zero(),
+                Fr::from(2u64),
+                Fr::zero(),
+                Fr::from(3u64),
+                Fr::from(5u64),
+            ],
+            // Shorter x
+            vec![Fr::from(3u64), Fr::from(4u64)],
+            // Longer x
+            (0..(toy.n_vars + 4))
+                .map(|i| Fr::from((i + 1) as u64))
+                .collect(),
+            // Empty x
+            vec![],
+        ];
+        for (idx, x) in toy_cases.iter().enumerate() {
+            assert_eq!(
+                oracle.eval_z(&toy, &seed, x),
+                z_of(&v_toy, x),
+                "toy eval_z mismatch on case {idx}"
+            );
+        }
+
+        // 2. active_rows = 31 (>= 16) + unaligned N = 5 (ring_d = 2, cols = 3)
+        let deep = Params::for_bn254_circuit(5, 4, 4, 64, 2, 4, 8, 2, 2, 5).unwrap();
+        assert!(deep.rows >= 16);
+        let v_deep = expand_form_vecs(&deep, &oracle.sample_forms(&deep, &seed));
+        let deep_cases: Vec<Vec<Fr>> = vec![
+            vec![
+                Fr::one(),
+                Fr::zero(),
+                Fr::zero(),
+                Fr::one(),
+                Fr::one(),
+                Fr::zero(),
+            ],
+            vec![Fr::zero(); deep.n_vars + 1],
+            (0..=deep.n_vars).map(|i| Fr::from((i + 9) as u64)).collect(),
+            vec![Fr::zero(), Fr::from(4u64), Fr::one(), Fr::from(6u64)],
+            (0..(deep.n_vars + 5))
+                .map(|i| Fr::from((i + 2) as u64))
+                .collect(),
+        ];
+        for (idx, x) in deep_cases.iter().enumerate() {
+            assert_eq!(
+                oracle.eval_z(&deep, &seed, x),
+                z_of(&v_deep, x),
+                "deep rows eval_z mismatch on case {idx}"
+            );
+        }
+
+        // 3. Degenerate guards do not panic
+        let mut deg = toy.clone();
+        deg.n = 0;
+        assert!(oracle.eval_z(&deg, &seed, &[Fr::one()]).is_empty());
+        let mut deg_d0 = toy.clone();
+        deg_d0.ring_d = 0;
+        assert_eq!(
+            oracle.eval_z(&deg_d0, &seed, &[Fr::from(5u64)]).len(),
+            deg_d0.n
+        );
+    }
+
+    #[test]
+    fn streaming_eval_lam_matches_expand_form_vecs_toy_bn254() {
+        let oracle = Blake3FormOracle;
+        let seed = [0x29u8; 32];
+
+        // 1. toy_bn254 (d = 2, cols = 2)
+        let toy = Params::toy_bn254();
+        let beta = toy.beta_fr().unwrap();
+        let v_toy = expand_form_vecs(&toy, &oracle.sample_forms(&toy, &seed));
+        let u = Fr::from(123_456_789u64);
+        let i_root = (-Fr::one()).sqrt().expect("-1 has sqrt in BN254 Fr");
+        assert_eq!(i_root.pow([toy.ring_d as u64]), -Fr::one());
+        let s_points = vec![
+            Fr::zero(),
+            Fr::one(),
+            -Fr::one(),
+            -u,
+            (-beta) * u,
+            beta.pow([(toy.m - 1) as u64]) * u,
+            i_root,
+        ];
+        let batch = oracle.eval_lam_batch(&toy, &seed, &s_points);
+        assert_eq!(batch.len(), s_points.len());
+        for (&s, got) in s_points.iter().zip(batch.iter()) {
+            let expected = lam(&v_toy, s);
+            assert_eq!(got, &expected, "eval_lam_batch mismatch at s={s:?}");
+            assert_eq!(oracle.eval_lam(&toy, &seed, s), expected);
+        }
+        assert!(oracle.eval_lam_batch(&toy, &seed, &[]).is_empty());
+
+        // 2. Multi-leaf column-parallel path (cols = 40 > 16, unaligned N = 79, d = 2)
+        let wide = Params::for_bn254_circuit(79, 4, 4, 8, 2, 2, 2, 2, 2, 5).unwrap();
+        assert_eq!(wide.cols, 40);
+        let v_wide = expand_form_vecs(&wide, &oracle.sample_forms(&wide, &seed));
+        let wide_pts = vec![
+            Fr::zero(),
+            -u,
+            (-wide.beta_fr().unwrap()) * u,
+            wide.beta_fr().unwrap().pow([(wide.m - 1) as u64]) * u,
+            i_root,
+        ];
+        let wide_batch = oracle.eval_lam_batch(&wide, &seed, &wide_pts);
+        for (&s, got) in wide_pts.iter().zip(wide_batch.iter()) {
+            assert_eq!(got, &lam(&v_wide, s), "wide eval_lam_batch mismatch");
+        }
+    }
+
+    #[test]
+    fn streaming_unaligned_n_matches_expand_form_vecs() {
+        let params = Params::for_bn254_circuit(5, 4, 4, 16, 4, 4, 2, 2, 2, 5).unwrap();
+        assert_eq!(params.cols * params.ring_d, 8);
+        assert!(params.cols * params.ring_d > params.n_vars);
+
+        let oracle = Blake3FormOracle;
+        let seed = [0x7Au8; 32];
+        let beta = params.beta_fr().unwrap();
+        let v = expand_form_vecs(&params, &oracle.sample_forms(&params, &seed));
+
+        let x = vec![
+            Fr::one(),
+            Fr::one(),
+            Fr::zero(),
+            Fr::one(),
+            Fr::zero(),
+            Fr::one(),
+        ];
+        assert_eq!(oracle.eval_z(&params, &seed, &x), z_of(&v, &x));
+
+        let w_ref = HonestWeights::compute(&params, beta, &v, &x);
+        let w_stream = HonestWeights::compute_streaming(&params, beta, &oracle, &seed, &x);
+        assert_eq!(w_stream.z, w_ref.z);
+        assert_eq!(w_stream.u_poly, w_ref.u_poly);
+        assert_eq!(w_stream.v_poly, w_ref.v_poly);
+
+        let u = Fr::from(987_654_321u64);
+        let s_points = [
+            Fr::zero(),
+            -u,
+            (-beta) * u,
+            beta.pow([(params.m - 1) as u64]) * u,
+        ];
+        let lams = oracle.eval_lam_batch(&params, &seed, &s_points);
+        for (&s, got) in s_points.iter().zip(lams.iter()) {
+            assert_eq!(got, &lam(&v, s));
+        }
+    }
+
+    #[test]
+    fn custom_form_oracle_default_fallback_works() {
+        // Deliberately non-Send, non-Sync custom FormOracle implementing ONLY sample_forms.
+        struct NonSendOracle {
+            _not_send: Rc<()>,
+            inner: Blake3FormOracle,
+        }
+        impl FormOracle for NonSendOracle {
+            fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix {
+                self.inner.sample_forms(params, seed)
+            }
+        }
+
+        let params = Params::toy_bn254();
+        let beta = params.beta_fr().unwrap();
+        let seed = [0x5Cu8; 32];
+        let custom = NonSendOracle {
+            _not_send: Rc::new(()),
+            inner: Blake3FormOracle,
+        };
+        let v = expand_form_vecs(&params, &custom.sample_forms(&params, &seed));
+
+        let x = vec![Fr::one(), Fr::one(), Fr::zero(), Fr::one(), Fr::zero()];
+        assert_eq!(custom.eval_z(&params, &seed, &x), z_of(&v, &x));
+
+        let w_ref = HonestWeights::compute(&params, beta, &v, &x);
+        let w_custom = HonestWeights::compute_streaming(&params, beta, &custom, &seed, &x);
+        assert_eq!(w_custom.z, w_ref.z);
+        assert_eq!(w_custom.u_poly, w_ref.u_poly);
+        assert_eq!(w_custom.v_poly, w_ref.v_poly);
+
+        let s_pts = [Fr::zero(), Fr::from(17u64), -Fr::from(99u64)];
+        let lams = custom.eval_lam_batch(&params, &seed, &s_pts);
+        for (&s, got) in s_pts.iter().zip(lams.iter()) {
+            assert_eq!(got, &lam(&v, s));
+            assert_eq!(custom.eval_lam(&params, &seed, s), lam(&v, s));
+        }
+    }
+
+    #[test]
+    fn main_bn254_streaming_z_and_lam_low_memory() {
+        let params = Params::main_bn254();
+        assert_eq!(params.n, 4608);
+        assert_eq!(params.n_vars, 391_693);
+
+        let oracle = Blake3FormOracle;
+        let seed = [0xA5u8; 32];
+        let beta = params.beta_fr().unwrap();
+
+        let mut x = vec![Fr::zero(); params.n_vars + 1];
+        x[0] = Fr::one();
+        for (i, slot) in x.iter_mut().enumerate().skip(1) {
+            if i % 5 == 0 || i % 11 == 0 {
+                *slot = Fr::one();
+            }
+        }
+
+        let t0 = Instant::now();
+        let z = oracle.eval_z(&params, &seed, &x);
+        let z_elapsed = t0.elapsed();
+        assert_eq!(z.len(), 4608);
+        assert!(z.iter().any(|v| !v.is_zero()));
+
+        let u = Fr::from(0xDEAD_BEEF_u64);
+        let s_points = [-u, (-beta) * u, beta.pow([(params.m - 1) as u64]) * u];
+        let t1 = Instant::now();
+        let lams = oracle.eval_lam_batch(&params, &seed, &s_points);
+        let lam_elapsed = t1.elapsed();
+        assert_eq!(lams.len(), 3);
+        for lam_vec in &lams {
+            assert_eq!(lam_vec.len(), 391_694);
+            assert!(lam_vec.iter().any(|v| !v.is_zero()));
+        }
+
+        if let Some(rss_kib) = current_rss_kib() {
+            let rss_mib = (rss_kib as f64) / 1024.0;
+            println!(
+                "main_bn254 streaming: eval_z={z_elapsed:?}, eval_lam_batch(3)={lam_elapsed:?}, RSS={rss_mib:.1} MiB"
+            );
+            assert!(
+                rss_kib < 512 * 1024,
+                "RSS too high ({rss_mib:.1} MiB >= 512 MiB)"
+            );
         }
     }
 }

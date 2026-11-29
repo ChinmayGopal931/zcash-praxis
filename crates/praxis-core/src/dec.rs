@@ -4,7 +4,7 @@ use std::hash::Hash;
 
 use crate::enc::{Ciphertext, PublicParams};
 use crate::error::{PraxisError, Result};
-use crate::forms::{FormOracle, expand_form_vecs};
+use crate::forms::FormOracle;
 use crate::grid::{Cell, cell_list, leg_list};
 use crate::groups::BilinearGroups;
 use crate::keys::{Kdf, Msg};
@@ -12,7 +12,7 @@ use crate::kummer::HonestWeights;
 use crate::params::{Params, i128_to_fr};
 use crate::published::{CrossIdx, Sector};
 use crate::qap::{HonestQuotient, poly_coeff};
-use crate::search::{c_x, find_t_auto};
+use crate::search::{c_x, find_t_auto_windowed};
 use crate::stack::honest_tie_scalars;
 
 /// Compute the 5 scalar cross polynomials `cross_scalars[cross_idx][e]` (`e in 0..(2*n - 1)`)
@@ -371,9 +371,7 @@ where
         ));
     }
 
-    let form_mat = form_oracle.sample_forms(p, &ct.header.seed);
-    let v = expand_form_vecs(p, &form_mat);
-    let weights = HonestWeights::compute(p, pp.beta, &v, x);
+    let weights = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &ct.header.seed, x);
     let wk = weights.w_key();
     if wk.is_zero() {
         return Ok(None);
@@ -410,6 +408,17 @@ where
     let psi0 = eval_psi_with_proj::<B>(pp, ct, Sector::Plain, &weights, &proj);
     let psi1 = eval_psi_with_proj::<B>(pp, ct, Sector::Alpha, &weights, &proj);
 
+    if B::gt_is_invalid(&ct.gt)
+        || B::gt_is_invalid(&lam0)
+        || B::gt_is_invalid(&lam1)
+        || B::gt_is_invalid(&psi0)
+        || B::gt_is_invalid(&psi1)
+    {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+
     let cx = c_x(p, x);
     let cx_fr = i128_to_fr(cx);
 
@@ -418,7 +427,7 @@ where
     let cx_psi1 = B::gt_scalar_mul(&psi1, cx_fr);
     let h_prime = B::gt_sub(&B::gt_sub(&lam1, &wk_gt), &cx_psi1);
 
-    let t_opt = find_t_auto::<B>(&h_prime, &psi1, p.t_bound);
+    let t_opt = find_t_auto_windowed::<B>(&h_prime, &psi1, p.n_vars, p.g, p.t_bound);
     let Some(t) = t_opt else {
         return Ok(None);
     };
@@ -543,6 +552,7 @@ pub fn eval_lambda_comb_literal<B: BilinearGroups>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forms::expand_form_vecs;
     use crate::{Blake3FormOracle, Blake3Kdf, ExpGroups, QapData, Relation, RowPoints, encrypt};
     use rand::{SeedableRng, rngs::StdRng};
 
@@ -566,6 +576,16 @@ mod tests {
         let fm = Blake3FormOracle.sample_forms(&params, &ct.header.seed);
         let v = expand_form_vecs(&params, &fm);
         let weights = HonestWeights::compute(&params, pp.beta, &v, &x);
+        let streaming_weights = HonestWeights::compute_streaming(
+            &params,
+            pp.beta,
+            &Blake3FormOracle,
+            &ct.header.seed,
+            &x,
+        );
+        assert_eq!(streaming_weights.z, weights.z);
+        assert_eq!(streaming_weights.u_poly, weights.u_poly);
+        assert_eq!(streaming_weights.v_poly, weights.v_poly);
         let quot = pp.qap.honest_quot(&params, &pp.relation, &x).unwrap();
         let (_, tq) = honest_tie_scalars(&params, pp.beta, &weights);
         let cs = honest_cross_scalars(&params, pp.beta, &weights);

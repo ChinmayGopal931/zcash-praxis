@@ -24,8 +24,9 @@
 //!   - Runs **BEFORE** the buyer spends a single zatoshi on Zcash!
 //!   - Checks `R_i + D_i == Y` for every `i`, recomputes Fiat-Shamir `OPEN`/`CLOSED`,
 //!   - Replays deterministic BN254 encryption on every `i ∈ OPEN` (`r_i · G == R_i` and
-//!     `BLAKE3(PraxisEnc(pp, r_i, round_seed_i)) == ct_hash_i`) in parallel via `rayon`
-//!     (zero knowledge: `d_i` is never revealed for opened rounds!),
+//!     `BLAKE3(PraxisEnc(pp, r_i, round_seed_i)) == ct_hash_i`) sequentially per round while
+//!     streaming directly into `blake3::Hasher` (with internal `rayon` parallelism inside BN254
+//!     encryption, 0-byte replay buffer RAM, and zero knowledge of `d_i`!),
 //!   - Checks `d_j · G == D_j` and `BLAKE3(CT_j) == ct_hash_j` for every `j ∈ CLOSED`.
 //!   - **Cheating probability:** Seller can cheat only if *all* `k_total - k_open` closed
 //!     ciphertexts are corrupted while *all* `k_open` opened ciphertexts are honest:
@@ -43,10 +44,9 @@ use group::{Group, GroupEncoding};
 use pasta_curves::pallas;
 use praxis_core::{
     Blake3FormOracle, Blake3Kdf, Coins, Msg, Params, RowPoints, Seed, SparsePublicParams,
-    SparseQap, decrypt_streaming_bn254, encrypt_streaming_bn254_with_coins,
+    SparseQap, decrypt_streaming_bn254, encrypt_streaming_bn254_with_coins, wire_byte_len,
 };
 use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::arch_a_we::{
@@ -175,6 +175,35 @@ pub struct VweVerificationReport {
     pub total_closed_bytes: usize,
 }
 
+/// Deterministically sample `(form_seed, Coins)` from a 32-byte `round_seed` and stream-encrypt
+/// `msg` into `w`.
+fn deterministic_encrypt_round_into<W: Write>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    msg: &Msg,
+    round_seed: [u8; 32],
+) -> Result<(), String> {
+    let mut r = StdRng::from_seed(round_seed);
+    let mut form_seed: Seed = [0u8; 32];
+    r.fill_bytes(&mut form_seed);
+    let coins = Coins::sample_valid_sparse(pp, &mut r);
+    encrypt_streaming_bn254_with_coins(w, pp, &Blake3FormOracle, &Blake3Kdf, msg, form_seed, &coins)
+        .map_err(|e| format!("deterministic Praxis encrypt failed: {e}"))?;
+    Ok(())
+}
+
+/// Deterministically sample `(form_seed, Coins)` from a 32-byte `round_seed` and stream-encrypt
+/// `msg` directly into `blake3::Hasher` without allocating a ciphertext buffer.
+fn deterministic_encrypt_round_hash(
+    pp: &SparsePublicParams,
+    msg: &Msg,
+    round_seed: [u8; 32],
+) -> Result<[u8; 32], String> {
+    let mut hasher = blake3::Hasher::new();
+    deterministic_encrypt_round_into(&mut hasher, pp, msg, round_seed)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// Deterministically sample `(form_seed, Coins)` from a 32-byte `round_seed` and encrypt `msg`
 /// into raw BN254 `ZCPX` bytes.
 fn deterministic_encrypt_round(
@@ -182,21 +211,8 @@ fn deterministic_encrypt_round(
     msg: &Msg,
     round_seed: [u8; 32],
 ) -> Result<Vec<u8>, String> {
-    let mut r = StdRng::from_seed(round_seed);
-    let mut form_seed: Seed = [0u8; 32];
-    r.fill_bytes(&mut form_seed);
-    let coins = Coins::sample_valid_sparse(pp, &mut r);
-    let mut ct = Vec::new();
-    encrypt_streaming_bn254_with_coins(
-        &mut ct,
-        pp,
-        &Blake3FormOracle,
-        &Blake3Kdf,
-        msg,
-        form_seed,
-        &coins,
-    )
-    .map_err(|e| format!("deterministic Praxis encrypt failed: {e}"))?;
+    let mut ct = Vec::with_capacity(wire_byte_len(&pp.params));
+    deterministic_encrypt_round_into(&mut ct, pp, msg, round_seed)?;
     Ok(ct)
 }
 
@@ -279,7 +295,7 @@ pub fn create_vwe_adaptor_bundle<R: RngCore + CryptoRng>(
 
     let pp = build_pp_from_manifest(manifest)?;
 
-    // Sample all per-round randomness up front so encryption can run in parallel across cores!
+    // Sample all per-round randomness up front before Pass 1 commitment hashing.
     let mut round_inputs: Vec<(pallas::Scalar, pallas::Scalar, [u8; 32])> =
         Vec::with_capacity(k_total);
     for _ in 0..k_total {
@@ -300,30 +316,19 @@ pub fn create_vwe_adaptor_bundle<R: RngCore + CryptoRng>(
         round_inputs.push((r_scalar, d_scalar, round_seed));
     }
 
-    // Parallel BN254 Praxis encryption across all k_total rounds
-    let round_outputs: Vec<Result<(VweRoundCommitment, Vec<u8>), String>> = round_inputs
-        .par_iter()
-        .map(|&(r_s, d_s, round_seed)| {
-            let r_pt = g * r_s;
-            let d_pt = g * d_s;
-            let msg: Msg = r_s.to_repr();
-            let ct = deterministic_encrypt_round(&pp, &msg, round_seed)?;
-            let ct_hash = *blake3::hash(&ct).as_bytes();
-            let comm = VweRoundCommitment {
-                r_point_hex: pallas_point_to_hex(&r_pt),
-                d_point_hex: pallas_point_to_hex(&d_pt),
-                ct_blake3_hex: encode_hex(&ct_hash),
-            };
-            Ok((comm, ct))
-        })
-        .collect();
-
+    // Pass 1 (sequential over rounds; internal Rayon inside BN254 encrypt):
+    // stream each round directly into blake3::Hasher with 0-byte ciphertext RAM.
     let mut commitments = Vec::with_capacity(k_total);
-    let mut all_cts = Vec::with_capacity(k_total);
-    for item in round_outputs {
-        let (c, ct) = item?;
-        commitments.push(c);
-        all_cts.push(ct);
+    for &(r_s, d_s, round_seed) in &round_inputs {
+        let r_pt = g * r_s;
+        let d_pt = g * d_s;
+        let msg: Msg = r_s.to_repr();
+        let ct_hash = deterministic_encrypt_round_hash(&pp, &msg, round_seed)?;
+        commitments.push(VweRoundCommitment {
+            r_point_hex: pallas_point_to_hex(&r_pt),
+            d_point_hex: pallas_point_to_hex(&d_pt),
+            ct_blake3_hex: encode_hex(&ct_hash),
+        });
     }
 
     // Non-interactive Fiat-Shamir challenge selecting OPEN subset
@@ -334,8 +339,9 @@ pub fn create_vwe_adaptor_bundle<R: RngCore + CryptoRng>(
     let mut closed_meta = Vec::with_capacity(k_total - k_open);
     let mut closed_ciphertexts = Vec::with_capacity(k_total - k_open);
 
-    for (idx, ct) in all_cts.into_iter().enumerate() {
-        let (r_s, d_s, round_seed) = round_inputs[idx];
+    // Pass 2 (sequential over rounds; internal Rayon inside BN254 encrypt):
+    // materialize full ZCPX ciphertexts ONLY for closed rounds.
+    for (idx, &(r_s, d_s, round_seed)) in round_inputs.iter().enumerate() {
         if open_set.contains(&idx) {
             opened.push(VweOpenedRound {
                 index: idx,
@@ -343,6 +349,8 @@ pub fn create_vwe_adaptor_bundle<R: RngCore + CryptoRng>(
                 round_seed_hex: encode_hex(&round_seed),
             });
         } else {
+            let msg: Msg = r_s.to_repr();
+            let ct = deterministic_encrypt_round(&pp, &msg, round_seed)?;
             closed_meta.push(VweClosedRoundMeta {
                 index: idx,
                 d_scalar_hex: pallas_scalar_to_hex(&d_s),
@@ -439,7 +447,8 @@ pub fn read_vwe_bundle<R: Read>(r: &mut R) -> Result<VweAdaptorBundle, String> {
 /// 2. Every commitment `(R_i, D_i)` is non-identity and satisfies **`R_i + D_i == Y`**,
 /// 3. Opened & closed index sets match the exact Fiat-Shamir challenge (`OPEN` / `CLOSED`),
 /// 4. Every opened round replays deterministic BN254 Praxis encryption (`r_i · G == R_i` and
-///    `BLAKE3(PraxisEnc(pp, r_i, seed_i)) == ct_hash_i`) in parallel across CPU cores,
+///    `BLAKE3(PraxisEnc(pp, r_i, seed_i)) == ct_hash_i`) sequentially per round by streaming
+///    directly into `blake3::Hasher` (with internal `rayon` parallelism inside BN254 encryption),
 /// 5. Every closed round satisfies `d_j · G == D_j` and `BLAKE3(CT_j) == ct_hash_j`.
 pub fn verify_vwe_bundle_before_paying(
     bundle: &VweAdaptorBundle,
@@ -559,27 +568,19 @@ pub fn verify_vwe_bundle_before_paying(
     // 4. Build public Praxis parameters from manifest (encryptor-only, zero witness!)
     let pp = build_pp_from_manifest(&h.manifest)?;
 
-    // 5. Parallel deterministic BN254 PraxisEnc replay of EVERY opened round!
-    let open_checks: Vec<Result<(), String>> = h
-        .opened
-        .par_iter()
-        .map(|o| {
-            let r_s = pallas_scalar_from_hex(&o.r_scalar_hex)?;
-            let round_seed = decode_hex_32(&o.round_seed_hex)?;
-            let msg: Msg = r_s.to_repr();
-            let replayed_ct = deterministic_encrypt_round(&pp, &msg, round_seed)?;
-            let hash = *blake3::hash(&replayed_ct).as_bytes();
-            if hash != parsed_hashes[o.index] {
-                return Err(format!(
-                    "opened round {} failed deterministic PraxisEnc replay hash check",
-                    o.index
-                ));
-            }
-            Ok(())
-        })
-        .collect();
-    for res in open_checks {
-        res?;
+    // 5. Sequential deterministic BN254 PraxisEnc replay of EVERY opened round, streaming
+    //    directly into blake3::Hasher (0-byte replay buffer RAM; internal Rayon inside encrypt).
+    for o in &h.opened {
+        let r_s = pallas_scalar_from_hex(&o.r_scalar_hex)?;
+        let round_seed = decode_hex_32(&o.round_seed_hex)?;
+        let msg: Msg = r_s.to_repr();
+        let hash = deterministic_encrypt_round_hash(&pp, &msg, round_seed)?;
+        if hash != parsed_hashes[o.index] {
+            return Err(format!(
+                "opened round {} failed deterministic PraxisEnc replay hash check",
+                o.index
+            ));
+        }
     }
 
     let comb = binomial_f64(h.k_total, h.k_open);
@@ -735,5 +736,23 @@ mod tests {
         let mut bad_wit = pairing_wit;
         bad_wit.ax += ark_bn254::Fr::from(1u64);
         assert!(decrypt_vwe_adaptor_secret(&parsed, &bad_wit).is_err());
+    }
+
+    #[test]
+    fn deterministic_encrypt_round_hash_matches_buffered_blake3_hash() {
+        let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+        let action_pub = iw.derive_public(true, true).unwrap();
+        let (manifest, _) = sample_vwe_arch_a_statement(&action_pub, "streaming hash parity");
+        let pp = build_pp_from_manifest(&manifest).expect("build pp from manifest");
+
+        let msg: Msg = pallas::Scalar::from(0x1234_5678_9ABC_DEF0u64).to_repr();
+        let round_seed = [0xA5u8; 32];
+
+        let streamed_hash = deterministic_encrypt_round_hash(&pp, &msg, round_seed)
+            .expect("streaming hash encrypt");
+        let buffered_ct =
+            deterministic_encrypt_round(&pp, &msg, round_seed).expect("buffered encrypt");
+        assert_eq!(buffered_ct.len(), wire_byte_len(&pp.params));
+        assert_eq!(streamed_hash, *blake3::hash(&buffered_ct).as_bytes());
     }
 }

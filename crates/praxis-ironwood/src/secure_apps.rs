@@ -260,6 +260,24 @@ impl SerializedGroth16Proof {
         }
         Ok(inputs)
     }
+
+    pub fn verify_with_vk(&self, expected_vk: &VerifyingKey<Bn254>) -> Result<Vec<Fr>, String> {
+        let proof: Proof<Bn254> = deserialize_ark_hex(&self.proof_hex)?;
+        let vk: VerifyingKey<Bn254> = deserialize_ark_hex(&self.vk_hex)?;
+        if vk != *expected_vk {
+            return Err("Groth16 verifying key does not match canonical circuit VK".into());
+        }
+        let mut inputs = Vec::with_capacity(self.public_inputs_hex.len());
+        for s in &self.public_inputs_hex {
+            inputs.push(fr_from_hex(s)?);
+        }
+        let ok = Groth16::<Bn254>::verify(expected_vk, &inputs, &proof)
+            .map_err(|e| format!("Groth16 verification error: {e}"))?;
+        if !ok {
+            return Err("BN254 Groth16 proof failed cryptographic verification".into());
+        }
+        Ok(inputs)
+    }
 }
 
 // ===========================================================================
@@ -883,13 +901,23 @@ pub fn verify_payment_and_issue_unlock(
         return Err("network mismatch (cross-network replay rejected)".into());
     }
 
-    // 2. Finality confirmation depth check
-    let min_final = buyer_proof
+    // 2. Finality confirmation depth check (anchored to trusted_finalized_block)
+    if buyer_proof.tx_block_height != trusted_finalized_block.tx_block_height {
+        return Err(format!(
+            "tx_block_height mismatch: proof {} != trusted {}",
+            buyer_proof.tx_block_height, trusted_finalized_block.tx_block_height
+        ));
+    }
+    if buyer_proof.finalized_block_height != trusted_finalized_block.block_height {
+        return Err(format!(
+            "finalized_block_height mismatch: proof {} != trusted {}",
+            buyer_proof.finalized_block_height, trusted_finalized_block.block_height
+        ));
+    }
+    let min_final = trusted_finalized_block
         .tx_block_height
         .saturating_add(merchant_secret.min_confirmations);
-    if trusted_finalized_block.block_height < min_final
-        || buyer_proof.finalized_block_height < min_final
-    {
+    if trusted_finalized_block.block_height < min_final {
         return Err(format!(
             "insufficient confirmations: finalized height {} < required {}",
             trusted_finalized_block.block_height, min_final
@@ -900,10 +928,12 @@ pub fn verify_payment_and_issue_unlock(
     let _rpc_action =
         IronwoodActionPublic::from_zcash_rpc_bundle(&buyer_proof.rpc_orchard_bundle, 0)?;
 
-    // 4. Cryptographically verify BN254 Groth16 proof & pin every public input!
+    // 4. Cryptographically verify BN254 Groth16 proof against pinned canonical VK & pin every public input!
     //    Public inputs of TrustlessIronwoodPayCircuit:
     //    [0] merchant_addr_digest, [1] min_price, [2] finalized_block_digest, [3] listing_domain
-    let pub_inputs = buyer_proof.groth16.verify()?;
+    let expected_vk = crate::trustless_circuit::trustless_pay_verifying_key()
+        .map_err(|e| format!("failed to load canonical TrustlessIronwoodPay VK: {e}"))?;
+    let pub_inputs = buyer_proof.groth16.verify_with_vk(&expected_vk)?;
     if pub_inputs.len() != 4 {
         return Err(format!(
             "expected 4 Groth16 public inputs for TrustlessIronwoodPayCircuit, got {}",

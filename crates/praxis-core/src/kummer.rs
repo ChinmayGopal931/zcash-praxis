@@ -1,6 +1,7 @@
 use ark_bn254::Fr;
 use ark_ff::{Field, One, Zero};
 
+use crate::forms::{FormOracle, Seed};
 use crate::params::Params;
 
 /// Element of the Kummer extension `F_q[X] / (X^n - c0)`, mirroring `Praxis.KPoly`.
@@ -108,13 +109,28 @@ pub struct HonestWeights {
 }
 
 impl HonestWeights {
-    pub fn compute(params: &Params, beta: Fr, v: &[Vec<Fr>], x: &[Fr]) -> Self {
-        let z = z_of(v, x);
+    pub fn compute_from_z(params: &Params, beta: Fr, z: KPoly) -> Self {
         let zm1 = sigma(beta, params.m - 1, &z);
         let zm = sigma(beta, params.m, &z);
         let u_poly = kmul(params, &z, &zm1);
         let v_poly = kmul(params, &z, &zm);
         Self { z, u_poly, v_poly }
+    }
+
+    pub fn compute_streaming<H: FormOracle + ?Sized>(
+        params: &Params,
+        beta: Fr,
+        form_oracle: &H,
+        seed: &Seed,
+        x: &[Fr],
+    ) -> Self {
+        let z = form_oracle.eval_z(params, seed, x);
+        Self::compute_from_z(params, beta, z)
+    }
+
+    pub fn compute(params: &Params, beta: Fr, v: &[Vec<Fr>], x: &[Fr]) -> Self {
+        let z = z_of(v, x);
+        Self::compute_from_z(params, beta, z)
     }
 
     pub fn uw(&self, k: usize) -> Fr {

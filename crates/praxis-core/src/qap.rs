@@ -1,7 +1,11 @@
 use ark_bn254::Fr;
-use ark_ff::{Field, One, Zero, batch_inversion};
-use ark_poly::{DenseUVPolynomial, Polynomial, univariate::DensePolynomial};
+use ark_ff::{FftField, Field, One, Zero, batch_inversion};
+use ark_poly::{
+    DenseUVPolynomial, EvaluationDomain, GeneralEvaluationDomain, Polynomial,
+    Radix2EvaluationDomain, univariate::DensePolynomial,
+};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::error::{PraxisError, Result};
@@ -119,6 +123,11 @@ impl RowPoints {
     /// - `delta[t]^U` pairwise distinct
     /// - all `D` domain points pairwise distinct.
     pub fn check_admissible(&self, params: &Params) -> Result<()> {
+        if self.u != params.u || self.u == 0 {
+            return Err(PraxisError::InvalidDomain(
+                "RowPoints u does not match Params".into(),
+            ));
+        }
         if self.col_pt.len() != params.n_vars + 1 || self.delta.len() != params.gates_max {
             return Err(PraxisError::InvalidDomain(
                 "RowPoints dimensions do not match Params".into(),
@@ -134,22 +143,23 @@ impl RowPoints {
                 )));
             }
         }
-        let mut cosets = HashSet::with_capacity(self.delta.len());
-        for &d in &self.delta {
-            if !cosets.insert(d.pow([params.u as u64])) {
-                return Err(PraxisError::InvalidDomain(
-                    "cosets_distinct failed: duplicate delta_t^U".into(),
-                ));
-            }
+        let mut cosets: Vec<Fr> = self
+            .delta
+            .par_iter()
+            .map(|d| d.pow([params.u as u64]))
+            .collect();
+        cosets.par_sort_unstable();
+        if cosets.par_windows(2).any(|w| w[0] == w[1]) {
+            return Err(PraxisError::InvalidDomain(
+                "cosets_distinct failed: duplicate delta_t^U".into(),
+            ));
         }
-        let all = self.all_points();
-        let mut seen = HashSet::with_capacity(all.len());
-        for &p in &all {
-            if !seen.insert(p) {
-                return Err(PraxisError::InvalidDomain(
-                    "distinct failed: duplicate domain point".into(),
-                ));
-            }
+        let mut all = self.all_points();
+        all.par_sort_unstable();
+        if all.par_windows(2).any(|w| w[0] == w[1]) {
+            return Err(PraxisError::InvalidDomain(
+                "distinct failed: duplicate domain point".into(),
+            ));
         }
         Ok(())
     }
@@ -434,38 +444,135 @@ impl SparseQap {
     pub fn new(params: &Params, points: RowPoints) -> Result<Self> {
         points.check_admissible(params)?;
         let all_pts = points.all_points();
+        let n_cols = params.n_vars + 1;
+        let u = params.u;
+        let gates_max = params.gates_max;
+        let d_deg = all_pts.len();
 
         // Z0(X) = (X - rho) * prod_j (X - col_pt[j])
-        let mut z0_roots = Vec::with_capacity(points.col_pt.len() + 1);
-        z0_roots.push(points.rho);
-        z0_roots.extend_from_slice(&points.col_pt);
-        let z0 = poly_from_roots(&z0_roots);
+        let z_col = poly_from_roots(&points.col_pt);
+        let z0 = mul_by_linear(&z_col, -points.rho);
 
-        // Z(X) = prod_{p != rho} (X - p)
-        let mut z_roots = Vec::with_capacity(all_pts.len() - 1);
-        z_roots.extend_from_slice(&points.col_pt);
-        for t in 0..params.gates_max {
-            for j in 0..params.u {
-                z_roots.push(points.gate_point(t, j));
-            }
-        }
-        let z = poly_from_roots(&z_roots);
+        // Z_gates(X) = P_delta(X^U), where P_delta(Y) = prod_t (Y - delta_t^U).
+        let delta_u: Vec<Fr> = points.delta.par_iter().map(|d| d.pow([u as u64])).collect();
+        let p_delta = poly_from_roots(&delta_u);
+        let z_gates = expand_in_x_pow_u(&p_delta, u);
 
-        let x_minus_rho = DensePolynomial::from_coefficients_vec(vec![-points.rho, Fr::one()]);
-        let w_all = &z * &x_minus_rho;
-        let w_deriv = poly_derivative(&w_all);
+        // Z(X) = Z_col(X) * Z_gates(X), W_all(X) = Z(X) * (X - rho).
+        let z = poly_mul_fast(&z_col, &z_gates);
+        drop(z_col);
+        drop(z_gates);
+        let w_all = mul_by_linear(&z, -points.rho);
 
-        let mut bary_weights: Vec<Fr> = all_pts.par_iter().map(|pt| w_deriv.evaluate(pt)).collect();
-        batch_inversion(&mut bary_weights);
-
-        let z0_gate: Vec<Vec<Fr>> = (0..params.gates_max)
+        // Precompute z0_gate[t][j] = Z0(delta_t * mu^j) by reducing Z0(X) mod (X^U - delta_t^U)
+        // and applying a serial size-U coset FFT parameterized directly by `points.mu`.
+        let gate_plan = GateTransformPlan::new(u, points.mu)?;
+        let z0_gate: Vec<Vec<Fr>> = (0..gates_max)
             .into_par_iter()
             .map(|t| {
-                (0..params.u)
-                    .map(|j| z0.evaluate(&points.gate_point(t, j)))
-                    .collect()
+                let ct = delta_u[t];
+                let mut acc = vec![Fr::zero(); u];
+                for (chunk_idx, chunk) in z0.coeffs.chunks(u).rev().enumerate() {
+                    if chunk_idx > 0 {
+                        for a in &mut acc {
+                            *a *= ct;
+                        }
+                    }
+                    for (r, &c) in chunk.iter().enumerate() {
+                        acc[r] += c;
+                    }
+                }
+                let dt = points.delta[t];
+                let mut dp = Fr::one();
+                for a in &mut acc {
+                    *a *= dp;
+                    dp *= dt;
+                }
+                gate_plan.forward_in_place(&mut acc);
+                acc
             })
             .collect();
+
+        // Compute barycentric weights: bary_weights[k] = 1 / W_all'(all_pts[k]).
+        // On S_0 (0..=n_cols): W_all'(c) = Z0'(c) * P_delta(c^U).
+        let is_canonical_s0 = points.rho == Fr::from((n_cols + 1) as u64)
+            && points
+                .col_pt
+                .iter()
+                .enumerate()
+                .all(|(i, &p)| p == Fr::from((i + 1) as u64));
+
+        let z0_deriv_vals: Vec<Fr> = if is_canonical_s0 {
+            let mut fact = Vec::with_capacity(n_cols + 1);
+            fact.push(Fr::one());
+            for i in 1..=n_cols {
+                fact.push(fact[i - 1] * Fr::from(i as u64));
+            }
+            (0..=n_cols)
+                .into_par_iter()
+                .map(|k| {
+                    let mag = fact[k] * fact[n_cols - k];
+                    if (n_cols - k) % 2 == 1 { -mag } else { mag }
+                })
+                .collect()
+        } else {
+            let z0_deriv = poly_derivative(&z0);
+            multipoint_eval(&z0_deriv, &all_pts[..=n_cols])
+        };
+
+        let col_and_rho_u: Vec<Fr> = all_pts[..=n_cols]
+            .par_iter()
+            .map(|p| p.pow([u as u64]))
+            .collect();
+        let z_gates_vals: Vec<Fr> = if gates_max <= 64 {
+            col_and_rho_u
+                .par_iter()
+                .map(|&y| horner_eval_serial(&p_delta.coeffs, y))
+                .collect()
+        } else {
+            multipoint_eval(&p_delta, &col_and_rho_u)
+        };
+
+        let mut bary_weights = vec![Fr::zero(); d_deg];
+        bary_weights[..=n_cols]
+            .par_iter_mut()
+            .zip(z0_deriv_vals.par_iter().zip(&z_gates_vals))
+            .for_each(|(dst, (&d0, &zg))| *dst = d0 * zg);
+        drop(z0_deriv_vals);
+        drop(col_and_rho_u);
+        drop(z_gates_vals);
+
+        // On S_1 (gate points): W_all'(x_{t,j}) = z0_gate[t][j] * U * (delta_t^{U-1} * mu^{-j}) * P_delta'(delta_t^U).
+        let p_delta_deriv = poly_derivative(&p_delta);
+        let p_delta_deriv_vals: Vec<Fr> = if gates_max <= 512 {
+            delta_u
+                .par_iter()
+                .map(|&y| horner_eval_serial(&p_delta_deriv.coeffs, y))
+                .collect()
+        } else {
+            multipoint_eval(&p_delta_deriv, &delta_u)
+        };
+        let mu_inv = points
+            .mu
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidDomain("mu is not invertible".into()))?;
+        let u_fr = Fr::from(u as u64);
+
+        bary_weights[n_cols + 1..]
+            .par_chunks_mut(u)
+            .enumerate()
+            .for_each(|(t, out_row)| {
+                let scale_t =
+                    u_fr * p_delta_deriv_vals[t] * points.delta[t].pow([(u - 1) as u64]);
+                let z0_row = &z0_gate[t];
+                let mut mu_inv_pow = Fr::one();
+                for j in 0..u {
+                    out_row[j] = z0_row[j] * scale_t * mu_inv_pow;
+                    mu_inv_pow *= mu_inv;
+                }
+            });
+
+        batch_inversion(&mut bary_weights);
 
         Ok(Self {
             points,
@@ -486,16 +593,21 @@ impl SparseQap {
         let n_cols = params.n_vars + 1;
         let rho_idx = n_cols;
 
-        let mut diffs: Vec<Fr> = self.all_pts.iter().map(|&pt| tau - pt).collect();
-        if diffs.iter().any(|d| d.is_zero()) {
+        let mut diffs: Vec<Fr> = if d_deg > 4096 {
+            self.all_pts.par_iter().map(|&pt| tau - pt).collect()
+        } else {
+            self.all_pts.iter().map(|&pt| tau - pt).collect()
+        };
+        if diffs.par_iter().any(|d| d.is_zero()) {
             return Err(PraxisError::EncryptionError(
                 "tau coincides with a QAP domain point".into(),
             ));
         }
-        let mut w_tau = Fr::one();
-        for &d in &diffs {
-            w_tau *= d;
-        }
+        let w_tau = if d_deg > 4096 {
+            diffs.par_iter().copied().reduce(Fr::one, |a, b| a * b)
+        } else {
+            diffs.iter().copied().fold(Fr::one(), |a, b| a * b)
+        };
         let mut z0_tau = diffs[rho_idx];
         for &d in &diffs[0..n_cols] {
             z0_tau *= d;
@@ -504,9 +616,16 @@ impl SparseQap {
 
         // Batch-invert all (tau - x_k) in one inversion!
         batch_inversion(&mut diffs);
-        let l_vals: Vec<Fr> = (0..d_deg)
-            .map(|k| w_tau * self.bary_weights[k] * diffs[k])
-            .collect();
+        let l_vals: Vec<Fr> = if d_deg > 4096 {
+            (0..d_deg)
+                .into_par_iter()
+                .map(|k| w_tau * self.bary_weights[k] * diffs[k])
+                .collect()
+        } else {
+            (0..d_deg)
+                .map(|k| w_tau * self.bary_weights[k] * diffs[k])
+                .collect()
+        };
         let z_tau = w_tau * diffs[rho_idx];
         let l_rho_tau = l_vals[rho_idx];
 
@@ -565,7 +684,8 @@ impl SparseQap {
     }
 
     /// Compute `(hk, ho, R)` for an honest witness `x` directly from `SparseQap`
-    /// (interpolating only `Ax`, `Bx`, `L_rho`, and `R` instead of all `2*(N+1)` polynomials).
+    /// using the exact two-piece CRT `P(X) = P_delta(X^U) * P_0(X) + Z_0(X) * P_1(X)`
+    /// and `O(D log D)` coset FFT division.
     pub fn honest_quot(
         &self,
         params: &Params,
@@ -580,75 +700,333 @@ impl SparseQap {
         let d_deg = self.all_pts.len();
         let n_cols = params.n_vars + 1;
         let rho_idx = n_cols;
+        let u = params.u;
+        let gates_max = params.gates_max;
+        let n_gate_pts = gates_max * u;
 
-        // 1. Evaluate Ax, Bx on all D points, and R on the gate points
-        let mut ax_vals = vec![Fr::zero(); d_deg];
-        let mut bx_vals = vec![Fr::zero(); d_deg];
+        // Step 1: Populate S_0 evaluations (Ax, Bx) and S_1 evaluations (R, P_{1,A}, P_{1,B}).
+        let mut ax_s0 = Vec::with_capacity(n_cols + 1);
+        let mut bx_s0 = Vec::with_capacity(n_cols + 1);
         for j in 0..n_cols {
-            ax_vals[j] = if j == 0 { Fr::zero() } else { x[j] - x[0] };
-            bx_vals[j] = x[j];
+            ax_s0.push(if j == 0 { Fr::zero() } else { x[j] - x[0] });
+            bx_s0.push(x[j]);
         }
-        ax_vals[rho_idx] = x[0];
-        bx_vals[rho_idx] = x[0];
+        ax_s0.push(x[0]);
+        bx_s0.push(x[0]);
 
-        let n_gate_pts = params.gates_max * params.u;
-        let mut gate_pts = Vec::with_capacity(n_gate_pts);
-        let mut r_vals = Vec::with_capacity(n_gate_pts);
-        for t in 0..params.gates_max {
-            let gate = &rel.gates[t];
-            for j in 0..params.u {
-                let k = rho_idx + 1 + t * params.u + j;
-                let z0d = self.z0_gate[t][j];
-                gate_pts.push(self.all_pts[k]);
-                if j == 0 {
+        let mut r_vals = vec![Fr::zero(); n_gate_pts];
+        let mut p1a_vals = vec![Fr::zero(); n_gate_pts];
+        let mut p1b_vals = vec![Fr::zero(); n_gate_pts];
+
+        r_vals
+            .par_chunks_mut(u)
+            .zip(p1a_vals.par_chunks_mut(u).zip(p1b_vals.par_chunks_mut(u)))
+            .enumerate()
+            .for_each_init(
+                || Vec::with_capacity(u),
+                |inv_buf, (t, (r_row, (p1a_row, p1b_row)))| {
+                    let gate = &rel.gates[t];
+                    let z0_row = &self.z0_gate[t];
+                    let active_len = (1 + gate.products()).min(u);
+
                     let lin = dot_sparse(&gate.linear, x);
-                    ax_vals[k] = z0d * x[0];
-                    bx_vals[k] = -lin;
-                    r_vals.push(-(x[0] * lin));
-                } else {
-                    let f = j - 1;
-                    if f < gate.products() {
+                    r_row[0] = -(x[0] * lin);
+                    p1a_row[0] = x[0];
+                    p1b_row[0] = -lin;
+
+                    for j in 1..active_len {
+                        let f = j - 1;
                         let lv = dot_sparse(&gate.left[f], x);
                         let rv = dot_sparse(&gate.right[f], x);
-                        ax_vals[k] = z0d * lv;
-                        bx_vals[k] = rv;
-                        r_vals.push(lv * rv);
-                    } else {
-                        r_vals.push(Fr::zero());
+                        r_row[j] = lv * rv;
+                        p1a_row[j] = lv;
+                        p1b_row[j] = rv;
                     }
-                }
-            }
-        }
 
-        // 2. Interpolate R on gate_pts, and Ax, Bx on all_pts using precomputed w_all & bary_weights
-        let r = lagrange_interpolate(&gate_pts, &r_vals);
+                    inv_buf.clear();
+                    inv_buf.extend_from_slice(&z0_row[..active_len]);
+                    batch_inversion(inv_buf);
+                    for j in 0..active_len {
+                        p1b_row[j] *= inv_buf[j];
+                    }
+                },
+            );
+
+        // Step 2: Build G-leaf CosetSubproductTree on {delta_t^U} and interpolate R, P_{1,A}, P_{1,B}.
+        let delta_u: Vec<Fr> = self.points.delta.par_iter().map(|d| d.pow([u as u64])).collect();
+        let mut delta_inv = self.points.delta.clone();
+        batch_inversion(&mut delta_inv);
+
+        let coset_tree = SubproductTree::new(&delta_u, gates_max <= 32_768);
+        let p_delta = coset_tree.root_poly();
+        let p_delta_deriv = poly_derivative(&p_delta);
+        let mut coset_weights: Vec<Fr> = if gates_max <= 512 {
+            delta_u
+                .par_iter()
+                .map(|&y| horner_eval_serial(&p_delta_deriv.coeffs, y))
+                .collect()
+        } else {
+            coset_tree.multipoint_eval(&p_delta_deriv)
+        };
+        batch_inversion(&mut coset_weights);
+
+        let coset_plan = GateTransformPlan::new(u, self.points.mu)?;
+
+        let r = interpolate_on_gate_cosets(
+            r_vals,
+            gates_max,
+            u,
+            &coset_plan,
+            &delta_inv,
+            &coset_tree,
+            &coset_weights,
+        );
+        if r.coeffs.len() > n_gate_pts {
+            return Err(PraxisError::DecryptionError(
+                "AllowedRem violated: deg(R) >= U * gates_max".into(),
+            ));
+        }
         for (k, &c) in r.coeffs.iter().enumerate() {
-            if k % params.u == 0 && !c.is_zero() {
+            if k % u == 0 && !c.is_zero() {
                 return Err(PraxisError::DecryptionError(format!(
                     "AllowedRem violated at k={k}"
                 )));
             }
         }
 
-        let ax = self.interpolate_on_all_pts(&ax_vals);
-        let bx = self.interpolate_on_all_pts(&bx_vals);
+        let p1a = interpolate_on_gate_cosets(
+            p1a_vals,
+            gates_max,
+            u,
+            &coset_plan,
+            &delta_inv,
+            &coset_tree,
+            &coset_weights,
+        );
+        let p1b = interpolate_on_gate_cosets(
+            p1b_vals,
+            gates_max,
+            u,
+            &coset_plan,
+            &delta_inv,
+            &coset_tree,
+            &coset_weights,
+        );
+        drop(coset_plan);
+        drop(delta_inv);
+        drop(coset_weights);
+        drop(delta_u);
+        drop(coset_tree);
 
-        let (q_rho, _) = poly_div_linear(&self.w_all, self.all_pts[rho_idx]);
-        let l_rho = poly_scale(&q_rho, self.bary_weights[rho_idx]);
+        // Step 3: Build (N+2)-leaf S0SubproductTree and interpolate P_{0,A}, P_{0,B}.
+        let s0_tree = SubproductTree::new(&self.all_pts[..=rho_idx], false);
+        let u_a: Vec<Fr> = ax_s0
+            .par_iter()
+            .zip(&self.bary_weights[..=rho_idx])
+            .map(|(&v, &w)| v * w)
+            .collect();
+        drop(ax_s0);
+        let p0a = s0_tree.interpolate_with_weights(&u_a, true);
+        drop(u_a);
 
-        let ax_bx = &ax * &bx;
-        let z0_r = &self.z0 * &r;
-        let num_o = &ax_bx - &z0_r;
-        let (ho, rem_o) = poly_div_rem(&num_o, &self.z);
-        if !rem_o.is_zero() {
-            return Err(PraxisError::DecryptionError(
-                "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
-            ));
-        }
+        let u_b: Vec<Fr> = bx_s0
+            .par_iter()
+            .zip(&self.bary_weights[..=rho_idx])
+            .map(|(&v, &w)| v * w)
+            .collect();
+        drop(bx_s0);
+        let p0b = s0_tree.interpolate_with_weights(&u_b, true);
+        drop(u_b);
+        drop(s0_tree);
 
-        let num_k = &num_o - &l_rho;
-        let (hk, rem_k) = poly_div_rem(&num_k, &self.w_all);
-        if !rem_k.is_zero() {
+        // Step 4: Reconstruct Ax = Z0 * P_{1,A} + P_delta(X^U) * P_{0,A} and Bx = Z0 * P_{1,B} + P_delta(X^U) * P_{0,B}.
+        let (mut ax_coeffs, mut bx_coeffs) =
+            if let Some(domain_d) = GeneralEvaluationDomain::<Fr>::new(d_deg) {
+                let z0_fft = domain_d.fft(&self.z0.coeffs);
+                let mut a_c = if p1a.is_zero() {
+                    vec![Fr::zero(); d_deg]
+                } else {
+                    let mut v = p1a.coeffs;
+                    domain_d.fft_in_place(&mut v);
+                    v.par_iter_mut().zip(&z0_fft).for_each(|(a, &z)| *a *= z);
+                    domain_d.ifft_in_place(&mut v);
+                    v.truncate(d_deg);
+                    v
+                };
+                if a_c.len() < d_deg {
+                    a_c.resize(d_deg, Fr::zero());
+                }
+                let mut b_c = if p1b.is_zero() {
+                    vec![Fr::zero(); d_deg]
+                } else {
+                    let mut v = p1b.coeffs;
+                    domain_d.fft_in_place(&mut v);
+                    v.par_iter_mut().zip(&z0_fft).for_each(|(b, &z)| *b *= z);
+                    domain_d.ifft_in_place(&mut v);
+                    v.truncate(d_deg);
+                    v
+                };
+                if b_c.len() < d_deg {
+                    b_c.resize(d_deg, Fr::zero());
+                }
+                (a_c, b_c)
+            } else {
+                let mut a_c = poly_mul_fast(&self.z0, &p1a).coeffs;
+                a_c.resize(d_deg, Fr::zero());
+                let mut b_c = poly_mul_fast(&self.z0, &p1b).coeffs;
+                b_c.resize(d_deg, Fr::zero());
+                (a_c, b_c)
+            };
+
+        add_pdelta_xpowu_mul_p0(&mut ax_coeffs, &p_delta, &p0a, u);
+        drop(p0a);
+        add_pdelta_xpowu_mul_p0(&mut bx_coeffs, &p_delta, &p0b, u);
+        drop(p0b);
+        drop(p_delta);
+
+        let ax = DensePolynomial::from_coefficients_vec(ax_coeffs);
+        let bx = DensePolynomial::from_coefficients_vec(bx_coeffs);
+
+        // Step 5: Compute ho = (Ax * Bx - Z0 * R) / Z via two disjoint cosets of size M >= D
+        // (degree 2M >= 2D > 2D - 2), cutting peak FFT RAM in half vs a single 2M-size domain.
+        let ho = if let Some(domain_m) = GeneralEvaluationDomain::<Fr>::new(d_deg) {
+            let m_size = domain_m.size();
+            let mut offset1 = Fr::from(0x9e37_79b9_7f4a_7c15_u64);
+            let (coset1, offset1_pow) = loop {
+                if !offset1.is_zero() {
+                    let op = offset1.pow([m_size as u64]);
+                    let collides = (0..d_deg).into_par_iter().any(|k| {
+                        k != rho_idx && self.all_pts[k].pow([m_size as u64]) == op
+                    });
+                    if !collides && let Some(cd) = domain_m.get_coset(offset1) {
+                        break (cd, op);
+                    }
+                }
+                offset1 += Fr::one();
+            };
+
+            let mut num_eval = if !r.is_zero() && !self.z0.is_zero() {
+                let mut z0_eval = self.z0.coeffs.clone();
+                coset1.fft_in_place(&mut z0_eval);
+                let mut r_eval = r.coeffs.clone();
+                coset1.fft_in_place(&mut r_eval);
+                z0_eval
+                    .par_iter_mut()
+                    .zip(&r_eval)
+                    .for_each(|(z0v, &rv)| *z0v = -(*z0v * rv));
+                z0_eval
+            } else {
+                vec![Fr::zero(); m_size]
+            };
+
+            if !ax.is_zero() && !bx.is_zero() {
+                let mut ax_eval = ax.coeffs.clone();
+                coset1.fft_in_place(&mut ax_eval);
+                let mut bx_eval = bx.coeffs.clone();
+                coset1.fft_in_place(&mut bx_eval);
+                num_eval
+                    .par_iter_mut()
+                    .zip(ax_eval.par_iter().zip(&bx_eval))
+                    .for_each(|(num, (&av, &bv))| *num += av * bv);
+            }
+
+            let mut z_eval = self.z.coeffs.clone();
+            coset1.fft_in_place(&mut z_eval);
+            if z_eval.par_iter().any(|v| v.is_zero()) {
+                return Err(PraxisError::DecryptionError(
+                    "SparseQap::honest_quot: coset collided with root of Z".into(),
+                ));
+            }
+            batch_inversion(&mut z_eval);
+            num_eval
+                .par_iter_mut()
+                .zip(&z_eval)
+                .for_each(|(num, &zinv)| *num *= zinv);
+            drop(z_eval);
+
+            coset1.ifft_in_place(&mut num_eval);
+            if !num_eval[d_deg..].par_iter().all(|c| c.is_zero()) {
+                return Err(PraxisError::DecryptionError(
+                    "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+                ));
+            }
+            num_eval.truncate(d_deg);
+            let ho = DensePolynomial::from_coefficients_vec(num_eval);
+
+            // Second disjoint coset (X^M - offset2^M) proves exact divisibility across degree 2M >= 2D.
+            let mut offset2 = offset1 + Fr::one();
+            let coset2 = loop {
+                if !offset2.is_zero()
+                    && offset2.pow([m_size as u64]) != offset1_pow
+                    && let Some(cd) = domain_m.get_coset(offset2)
+                {
+                    break cd;
+                }
+                offset2 += Fr::one();
+            };
+
+            let mut diff_eval = if ax.is_zero() || bx.is_zero() {
+                drop(ax);
+                drop(bx);
+                vec![Fr::zero(); m_size]
+            } else {
+                let mut ax_eval = ax.coeffs;
+                coset2.fft_in_place(&mut ax_eval);
+                let mut bx_eval = bx.coeffs;
+                coset2.fft_in_place(&mut bx_eval);
+                ax_eval
+                    .par_iter_mut()
+                    .zip(&bx_eval)
+                    .for_each(|(a, &b)| *a *= b);
+                ax_eval
+            };
+
+            if !r.is_zero() && !self.z0.is_zero() {
+                let mut z0_eval = self.z0.coeffs.clone();
+                coset2.fft_in_place(&mut z0_eval);
+                let mut r_eval = r.coeffs.clone();
+                coset2.fft_in_place(&mut r_eval);
+                diff_eval
+                    .par_iter_mut()
+                    .zip(z0_eval.par_iter().zip(&r_eval))
+                    .for_each(|(d, (&z0v, &rv))| *d -= z0v * rv);
+            }
+
+            if !ho.is_zero() {
+                let mut ho_eval = ho.coeffs.clone();
+                coset2.fft_in_place(&mut ho_eval);
+                let mut z_eval = self.z.coeffs.clone();
+                coset2.fft_in_place(&mut z_eval);
+                diff_eval
+                    .par_iter_mut()
+                    .zip(ho_eval.par_iter().zip(&z_eval))
+                    .for_each(|(d, (&hv, &zv))| *d -= hv * zv);
+            }
+
+            if diff_eval.par_iter().any(|v| !v.is_zero()) {
+                return Err(PraxisError::DecryptionError(
+                    "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+                ));
+            }
+            ho
+        } else {
+            let ax_bx = poly_mul_fast(&ax, &bx);
+            drop(ax);
+            drop(bx);
+            let z0_r = poly_mul_fast(&self.z0, &r);
+            let num_o = &ax_bx - &z0_r;
+            let (ho, rem_o) = poly_div_rem(&num_o, &self.z);
+            if !rem_o.is_zero() {
+                return Err(PraxisError::DecryptionError(
+                    "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+                ));
+            }
+            ho
+        };
+
+        // Step 6: Compute hk(X) = (ho(X) - Z(rho)^{-1}) / (X - rho) in a single O(D) pass.
+        let (hk, ho_at_rho) = poly_div_linear(&ho, self.points.rho);
+        if ho_at_rho != self.bary_weights[rho_idx] {
             return Err(PraxisError::DecryptionError(
                 "SparseQap::honest_quot: Z*(X-rho) does not divide Ax*Bx - L_rho - Z0*R".into(),
             ));
@@ -656,33 +1034,1085 @@ impl SparseQap {
 
         Ok(HonestQuotient { hk, ho, r })
     }
+}
 
-    fn interpolate_on_all_pts(&self, vals: &[Fr]) -> DensePolynomial<Fr> {
-        let d_deg = self.all_pts.len();
-        let acc: Vec<Fr> = (0..d_deg)
-            .into_par_iter()
-            .filter(|&k| !vals[k].is_zero())
-            .fold(
-                || vec![Fr::zero(); d_deg],
-                |mut local, k| {
-                    let (q_k, _) = poly_div_linear(&self.w_all, self.all_pts[k]);
-                    let scale = vals[k] * self.bary_weights[k];
-                    for (i, &c) in q_k.coeffs.iter().enumerate() {
-                        local[i] += scale * c;
+const TREE_BASE: usize = 64;
+const TREE_BASE_CACHED: usize = 16;
+
+fn horner_eval_serial(coeffs: &[Fr], x: Fr) -> Fr {
+    let mut acc = Fr::zero();
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+fn poly_mul_schoolbook(a: &[Fr], b: &[Fr]) -> DensePolynomial<Fr> {
+    if a.is_empty() || b.is_empty() {
+        return DensePolynomial::zero();
+    }
+    let mut out = vec![Fr::zero(); a.len() + b.len() - 1];
+    for (i, &ai) in a.iter().enumerate() {
+        if ai.is_zero() {
+            continue;
+        }
+        for (j, &bj) in b.iter().enumerate() {
+            out[i + j] += ai * bj;
+        }
+    }
+    DensePolynomial::from_coefficients_vec(out)
+}
+
+fn poly_mul_fast(a: &DensePolynomial<Fr>, b: &DensePolynomial<Fr>) -> DensePolynomial<Fr> {
+    if a.is_zero() || b.is_zero() {
+        return DensePolynomial::zero();
+    }
+    if a.coeffs.len().min(b.coeffs.len()) <= TREE_BASE {
+        poly_mul_schoolbook(&a.coeffs, &b.coeffs)
+    } else {
+        a * b
+    }
+}
+
+fn mul_by_linear(p: &DensePolynomial<Fr>, c: Fr) -> DensePolynomial<Fr> {
+    if p.is_zero() {
+        return DensePolynomial::zero();
+    }
+    let n = p.coeffs.len();
+    let mut out = Vec::with_capacity(n + 1);
+    out.push(p.coeffs[0] * c);
+    for i in 1..n {
+        out.push(p.coeffs[i - 1] + p.coeffs[i] * c);
+    }
+    out.push(p.coeffs[n - 1]);
+    DensePolynomial::from_coefficients_vec(out)
+}
+
+fn expand_in_x_pow_u(p: &DensePolynomial<Fr>, u: usize) -> DensePolynomial<Fr> {
+    if p.is_zero() {
+        return DensePolynomial::zero();
+    }
+    let mut coeffs = vec![Fr::zero(); (p.coeffs.len() - 1) * u + 1];
+    for (i, &c) in p.coeffs.iter().enumerate() {
+        coeffs[i * u] = c;
+    }
+    DensePolynomial::from_coefficients_vec(coeffs)
+}
+
+/// Serial in-place radix-2 Cooley-Tukey FFT/IFFT parameterized by an arbitrary primitive `n`-th root `omega`.
+#[derive(Clone)]
+struct Radix2Plan {
+    n: usize,
+    log_n: usize,
+    n_inv: Fr,
+    fwd_roots: Vec<Fr>,
+    inv_roots: Vec<Fr>,
+}
+
+impl Radix2Plan {
+    fn new(n: usize, omega: Fr) -> Result<Self> {
+        if !n.is_power_of_two() || n == 0 {
+            return Err(PraxisError::InvalidDomain(
+                "Radix2Plan requires power-of-two size".into(),
+            ));
+        }
+        let log_n = n.trailing_zeros() as usize;
+        let omega_inv = omega
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidDomain("omega is zero".into()))?;
+        let n_inv = Fr::from(n as u64)
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidDomain("n not invertible".into()))?;
+        let half = n / 2;
+        let mut fwd_roots = Vec::with_capacity(half);
+        let mut inv_roots = Vec::with_capacity(half);
+        let mut cur_f = Fr::one();
+        let mut cur_i = Fr::one();
+        for _ in 0..half {
+            fwd_roots.push(cur_f);
+            inv_roots.push(cur_i);
+            cur_f *= omega;
+            cur_i *= omega_inv;
+        }
+        Ok(Self {
+            n,
+            log_n,
+            n_inv,
+            fwd_roots,
+            inv_roots,
+        })
+    }
+
+    fn transform_in_place(&self, a: &mut [Fr], roots: &[Fr]) {
+        debug_assert_eq!(a.len(), self.n);
+        if self.n <= 1 {
+            return;
+        }
+        let shift = usize::BITS - self.log_n as u32;
+        for i in 0..self.n {
+            let j = i.reverse_bits() >> shift;
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+        for s in 1..=self.log_n {
+            let m = 1usize << s;
+            let half = m >> 1;
+            let step = self.n >> s;
+            for start in (0..self.n).step_by(m) {
+                for k in 0..half {
+                    let w = roots[k * step];
+                    let u = a[start + k];
+                    let v = a[start + k + half] * w;
+                    a[start + k] = u + v;
+                    a[start + k + half] = u - v;
+                }
+            }
+        }
+    }
+
+    fn forward_in_place(&self, a: &mut [Fr]) {
+        self.transform_in_place(a, &self.fwd_roots);
+    }
+
+    fn inverse_in_place(&self, a: &mut [Fr]) {
+        self.transform_in_place(a, &self.inv_roots);
+        if self.n > 1 {
+            for v in a.iter_mut() {
+                *v *= self.n_inv;
+            }
+        }
+    }
+}
+
+/// Bluestein odd-size DFT plan (for odd `n >= 3`) using a serial `Radix2Plan` convolution.
+struct BluesteinOddPlan {
+    n: usize,
+    conv_size: usize,
+    chirp_pos: Vec<Fr>,
+    b_fft: Vec<Fr>,
+    conv_plan: Radix2Plan,
+}
+
+impl BluesteinOddPlan {
+    fn new(n: usize, w: Fr) -> Result<Self> {
+        debug_assert!(n >= 3 && n % 2 == 1);
+        let exp = (n as u64).div_ceil(2);
+        let eta = w.pow([exp]);
+        let eta_inv = eta
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidDomain("eta not invertible".into()))?;
+
+        let mut chirp_pos = Vec::with_capacity(n);
+        for j in 0..n {
+            let jj = ((j as u128 * j as u128) % (n as u128)) as u64;
+            chirp_pos.push(eta.pow([jj]));
+        }
+
+        let conv_size = (3 * n - 2).next_power_of_two();
+        let dom = Radix2EvaluationDomain::<Fr>::new(conv_size).ok_or_else(|| {
+            PraxisError::InvalidDomain("Bluestein convolution domain exceeds 2-adicity".into())
+        })?;
+        let conv_plan = Radix2Plan::new(conv_size, dom.group_gen)?;
+
+        let mut b_fft = vec![Fr::zero(); conv_size];
+        for (idx, slot) in b_fft.iter_mut().enumerate().take(2 * n - 1) {
+            let d_abs = (idx as isize - (n as isize - 1)).unsigned_abs();
+            let dd = ((d_abs as u128 * d_abs as u128) % (n as u128)) as u64;
+            *slot = eta_inv.pow([dd]);
+        }
+        conv_plan.forward_in_place(&mut b_fft);
+
+        Ok(Self {
+            n,
+            conv_size,
+            chirp_pos,
+            b_fft,
+            conv_plan,
+        })
+    }
+
+    fn apply(&self, input: &[Fr], out: &mut [Fr]) {
+        let mut a = vec![Fr::zero(); self.conv_size];
+        for s in 0..self.n {
+            a[s] = input[s] * self.chirp_pos[s];
+        }
+        self.conv_plan.forward_in_place(&mut a);
+        for (ai, &bi) in a.iter_mut().zip(&self.b_fft) {
+            *ai *= bi;
+        }
+        self.conv_plan.inverse_in_place(&mut a);
+        for j in 0..self.n {
+            out[j] = self.chirp_pos[j] * a[self.n - 1 + j];
+        }
+    }
+}
+
+/// Serial size-`U` DFT / IDFT plan parameterized directly by `points.mu`.
+struct MixedBluesteinPlan {
+    u: usize,
+    r1: usize,
+    r2: usize,
+    mu: Fr,
+    mu_inv: Fr,
+    u_inv: Fr,
+    r1_fwd: Radix2Plan,
+    r1_inv: Radix2Plan,
+    r2_fwd: BluesteinOddPlan,
+    r2_inv: BluesteinOddPlan,
+}
+
+enum GateTransformPlan {
+    Identity,
+    Radix2(Radix2Plan),
+    Direct {
+        u: usize,
+        fwd_mat: Vec<Fr>,
+        inv_mat: Vec<Fr>,
+    },
+    MixedBluestein(Box<MixedBluesteinPlan>),
+}
+
+impl GateTransformPlan {
+    fn new(u: usize, mu: Fr) -> Result<Self> {
+        if u <= 1 {
+            return Ok(Self::Identity);
+        }
+        if u.is_power_of_two() && u.trailing_zeros() <= Fr::TWO_ADICITY {
+            return Ok(Self::Radix2(Radix2Plan::new(u, mu)?));
+        }
+        let mu_inv = mu
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidDomain("mu not invertible".into()))?;
+        let u_inv = Fr::from(u as u64)
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidDomain("U not invertible".into()))?;
+
+        if u <= 256 {
+            let mut mu_pows = Vec::with_capacity(u);
+            let mut mu_inv_pows = Vec::with_capacity(u);
+            let mut cf = Fr::one();
+            let mut ci = Fr::one();
+            for _ in 0..u {
+                mu_pows.push(cf);
+                mu_inv_pows.push(ci);
+                cf *= mu;
+                ci *= mu_inv;
+            }
+            let mut fwd_mat = Vec::with_capacity(u * u);
+            let mut inv_mat = Vec::with_capacity(u * u);
+            for j in 0..u {
+                for s in 0..u {
+                    let idx = (j * s) % u;
+                    fwd_mat.push(mu_pows[idx]);
+                    inv_mat.push(u_inv * mu_inv_pows[idx]);
+                }
+            }
+            return Ok(Self::Direct {
+                u,
+                fwd_mat,
+                inv_mat,
+            });
+        }
+
+        let k = u.trailing_zeros();
+        if k > Fr::TWO_ADICITY {
+            return Err(PraxisError::InvalidDomain(
+                "U 2-adic factor exceeds BN254 Fr::TWO_ADICITY".into(),
+            ));
+        }
+        let r1 = 1usize << k;
+        let r2 = u >> k;
+        let r1_fwd = Radix2Plan::new(r1, mu.pow([r2 as u64]))?;
+        let r1_inv = Radix2Plan::new(r1, mu_inv.pow([r2 as u64]))?;
+        let r2_fwd = BluesteinOddPlan::new(r2, mu.pow([r1 as u64]))?;
+        let r2_inv = BluesteinOddPlan::new(r2, mu_inv.pow([r1 as u64]))?;
+
+        Ok(Self::MixedBluestein(Box::new(MixedBluesteinPlan {
+            u,
+            r1,
+            r2,
+            mu,
+            mu_inv,
+            u_inv,
+            r1_fwd,
+            r1_inv,
+            r2_fwd,
+            r2_inv,
+        })))
+    }
+
+    fn forward_in_place(&self, a: &mut [Fr]) {
+        match self {
+            Self::Identity => {}
+            Self::Radix2(plan) => plan.forward_in_place(a),
+            Self::Direct { u, fwd_mat, .. } => {
+                let mut tmp = [Fr::zero(); 256];
+                for j in 0..*u {
+                    let row = &fwd_mat[j * *u..(j + 1) * *u];
+                    let mut acc = Fr::zero();
+                    for s in 0..*u {
+                        acc += row[s] * a[s];
                     }
-                    local
-                },
+                    tmp[j] = acc;
+                }
+                a.copy_from_slice(&tmp[..*u]);
+            }
+            Self::MixedBluestein(m) => {
+                Self::mixed_transform(m.u, m.r1, m.r2, m.mu, &m.r1_fwd, &m.r2_fwd, a);
+            }
+        }
+    }
+
+    fn inverse_in_place(&self, a: &mut [Fr]) {
+        match self {
+            Self::Identity => {}
+            Self::Radix2(plan) => plan.inverse_in_place(a),
+            Self::Direct { u, inv_mat, .. } => {
+                let mut tmp = [Fr::zero(); 256];
+                for s in 0..*u {
+                    let row = &inv_mat[s * *u..(s + 1) * *u];
+                    let mut acc = Fr::zero();
+                    for j in 0..*u {
+                        acc += row[j] * a[j];
+                    }
+                    tmp[s] = acc;
+                }
+                a.copy_from_slice(&tmp[..*u]);
+            }
+            Self::MixedBluestein(m) => {
+                Self::mixed_transform(m.u, m.r1, m.r2, m.mu_inv, &m.r1_inv, &m.r2_inv, a);
+                for v in a.iter_mut() {
+                    *v *= m.u_inv;
+                }
+            }
+        }
+    }
+
+    fn mixed_transform(
+        u: usize,
+        r1: usize,
+        r2: usize,
+        w: Fr,
+        r1_plan: &Radix2Plan,
+        r2_plan: &BluesteinOddPlan,
+        a: &mut [Fr],
+    ) {
+        if r1 == 1 {
+            let mut out = vec![Fr::zero(); u];
+            r2_plan.apply(a, &mut out);
+            a.copy_from_slice(&out);
+            return;
+        }
+        let mut grid = vec![Fr::zero(); u];
+        let mut col_in = vec![Fr::zero(); r2];
+        let mut col_out = vec![Fr::zero(); r2];
+        let mut w_s1 = Fr::one();
+        for s1 in 0..r1 {
+            for s2 in 0..r2 {
+                col_in[s2] = a[s2 * r1 + s1];
+            }
+            r2_plan.apply(&col_in, &mut col_out);
+            let mut tw = Fr::one();
+            for j2 in 0..r2 {
+                grid[j2 * r1 + s1] = col_out[j2] * tw;
+                tw *= w_s1;
+            }
+            w_s1 *= w;
+        }
+        for j2 in 0..r2 {
+            let row = &mut grid[j2 * r1..(j2 + 1) * r1];
+            r1_plan.forward_in_place(row);
+            for j1 in 0..r1 {
+                a[j1 * r2 + j2] = row[j1];
+            }
+        }
+    }
+}
+
+struct CachedNodeFft {
+    fft_size: usize,
+    plan: Radix2Plan,
+    left_fft: Vec<Fr>,
+    right_fft: Vec<Fr>,
+}
+
+enum SubproductNode {
+    Leaf {
+        start: usize,
+        end: usize,
+        poly: Option<DensePolynomial<Fr>>,
+    },
+    Internal {
+        start: usize,
+        end: usize,
+        poly: DensePolynomial<Fr>,
+        left: Box<SubproductNode>,
+        right: Box<SubproductNode>,
+        cached_fft: Option<CachedNodeFft>,
+    },
+}
+
+impl SubproductNode {
+    fn len(&self) -> usize {
+        match self {
+            Self::Leaf { start, end, .. } | Self::Internal { start, end, .. } => end - start,
+        }
+    }
+
+    fn poly_opt(&self) -> Option<&DensePolynomial<Fr>> {
+        match self {
+            Self::Leaf { poly, .. } => poly.as_ref(),
+            Self::Internal { poly, .. } => Some(poly),
+        }
+    }
+
+    fn poly_or_compute<'a>(&'a self, xs: &[Fr]) -> Cow<'a, DensePolynomial<Fr>> {
+        match self {
+            Self::Leaf { start, end, poly } => match poly {
+                Some(p) => Cow::Borrowed(p),
+                None => Cow::Owned(poly_from_roots(&xs[*start..*end])),
+            },
+            Self::Internal { poly, .. } => Cow::Borrowed(poly),
+        }
+    }
+}
+
+struct SubproductTree {
+    xs: Vec<Fr>,
+    root: SubproductNode,
+}
+
+#[derive(Default)]
+struct InterpLayerScratch {
+    left: Vec<Fr>,
+    right: Vec<Fr>,
+    fft_a: Vec<Fr>,
+    fft_b: Vec<Fr>,
+}
+
+#[derive(Default)]
+struct InterpScratch {
+    layers: Vec<InterpLayerScratch>,
+}
+
+impl SubproductTree {
+    fn new(xs: &[Fr], cache_ffts: bool) -> Self {
+        let xs_vec = xs.to_vec();
+        let leaf_base = if cache_ffts {
+            TREE_BASE_CACHED
+        } else {
+            TREE_BASE
+        };
+        let root = if xs_vec.is_empty() {
+            SubproductNode::Leaf {
+                start: 0,
+                end: 0,
+                poly: Some(DensePolynomial::from_coefficients_vec(vec![Fr::one()])),
+            }
+        } else {
+            Self::build_node(&xs_vec, 0, xs_vec.len(), cache_ffts, leaf_base)
+        };
+        Self { xs: xs_vec, root }
+    }
+
+    fn build_node(
+        xs: &[Fr],
+        start: usize,
+        end: usize,
+        cache_ffts: bool,
+        leaf_base: usize,
+    ) -> SubproductNode {
+        let len = end - start;
+        if len <= leaf_base {
+            let poly = if cache_ffts {
+                Some(poly_from_roots(&xs[start..end]))
+            } else {
+                None
+            };
+            return SubproductNode::Leaf { start, end, poly };
+        }
+        let mid = start + len / 2;
+        let (left, right) = if len >= 512 {
+            rayon::join(
+                || Box::new(Self::build_node(xs, start, mid, cache_ffts, leaf_base)),
+                || Box::new(Self::build_node(xs, mid, end, cache_ffts, leaf_base)),
             )
-            .reduce(
-                || vec![Fr::zero(); d_deg],
-                |mut a, b| {
-                    for (dst, src) in a.iter_mut().zip(b) {
-                        *dst += src;
+        } else {
+            (
+                Box::new(Self::build_node(xs, start, mid, cache_ffts, leaf_base)),
+                Box::new(Self::build_node(xs, mid, end, cache_ffts, leaf_base)),
+            )
+        };
+
+        let left_poly = left.poly_or_compute(xs);
+        let right_poly = right.poly_or_compute(xs);
+        let poly = poly_mul_fast(&left_poly, &right_poly);
+
+        let cached_fft = if cache_ffts && (mid - start) > leaf_base && (end - mid) > leaf_base {
+            let fft_size = len.next_power_of_two();
+            Radix2EvaluationDomain::<Fr>::new(fft_size).and_then(|dom| {
+                Radix2Plan::new(fft_size, dom.group_gen).ok().map(|plan| {
+                    let mut left_fft = left_poly.coeffs.clone();
+                    left_fft.resize(fft_size, Fr::zero());
+                    plan.forward_in_place(&mut left_fft);
+
+                    let mut right_fft = right_poly.coeffs.clone();
+                    right_fft.resize(fft_size, Fr::zero());
+                    plan.forward_in_place(&mut right_fft);
+
+                    CachedNodeFft {
+                        fft_size,
+                        plan,
+                        left_fft,
+                        right_fft,
                     }
-                    a
-                },
-            );
-        DensePolynomial::from_coefficients_vec(acc)
+                })
+            })
+        } else {
+            None
+        };
+
+        SubproductNode::Internal {
+            start,
+            end,
+            poly,
+            left,
+            right,
+            cached_fft,
+        }
+    }
+
+    fn root_poly(&self) -> DensePolynomial<Fr> {
+        self.root.poly_or_compute(&self.xs).into_owned()
+    }
+
+    fn multipoint_eval(&self, poly: &DensePolynomial<Fr>) -> Vec<Fr> {
+        let n = self.xs.len();
+        let mut out = vec![Fr::zero(); n];
+        if n == 0 || poly.is_zero() {
+            return out;
+        }
+        let reduced = match self.root.poly_opt() {
+            Some(rp) if poly.degree() >= rp.degree() => Cow::Owned(poly_div_rem(poly, rp).1),
+            _ => Cow::Borrowed(poly),
+        };
+        Self::eval_node(&self.root, &self.xs, &reduced, &mut out);
+        out
+    }
+
+    fn eval_node(
+        node: &SubproductNode,
+        xs: &[Fr],
+        poly: &DensePolynomial<Fr>,
+        out: &mut [Fr],
+    ) {
+        if poly.is_zero() {
+            return;
+        }
+        match node {
+            SubproductNode::Leaf { start, end, .. } => {
+                for (dst, &x) in out.iter_mut().zip(&xs[*start..*end]) {
+                    *dst = horner_eval_serial(&poly.coeffs, x);
+                }
+            }
+            SubproductNode::Internal {
+                start,
+                end,
+                left,
+                right,
+                ..
+            } => {
+                let len = end - start;
+                let mid_rel = left.len();
+                let (out_l, out_r) = out.split_at_mut(mid_rel);
+                let mut eval_left = || {
+                    let rem_l = match left.poly_opt() {
+                        Some(lp) if poly.degree() >= lp.degree() => {
+                            Cow::Owned(poly_div_rem(poly, lp).1)
+                        }
+                        _ => Cow::Borrowed(poly),
+                    };
+                    Self::eval_node(left, xs, &rem_l, out_l);
+                };
+                let mut eval_right = || {
+                    let rem_r = match right.poly_opt() {
+                        Some(rp) if poly.degree() >= rp.degree() => {
+                            Cow::Owned(poly_div_rem(poly, rp).1)
+                        }
+                        _ => Cow::Borrowed(poly),
+                    };
+                    Self::eval_node(right, xs, &rem_r, out_r);
+                };
+                if len >= 512 {
+                    rayon::join(eval_left, eval_right);
+                } else {
+                    eval_left();
+                    eval_right();
+                }
+            }
+        }
+    }
+
+    fn interpolate_with_weights(&self, u_weights: &[Fr], parallel: bool) -> DensePolynomial<Fr> {
+        debug_assert_eq!(u_weights.len(), self.xs.len());
+        if self.xs.is_empty() {
+            return DensePolynomial::zero();
+        }
+        Self::interp_node(&self.root, &self.xs, u_weights, parallel)
+    }
+
+    fn interpolate_with_weights_scratch(
+        &self,
+        u_weights: &[Fr],
+        scratch: &mut InterpScratch,
+        out: &mut Vec<Fr>,
+    ) {
+        debug_assert_eq!(u_weights.len(), self.xs.len());
+        out.clear();
+        if self.xs.is_empty() {
+            return;
+        }
+        Self::interp_node_into(&self.root, &self.xs, u_weights, 0, out, scratch);
+    }
+
+    fn interp_node_into(
+        node: &SubproductNode,
+        xs: &[Fr],
+        u_weights: &[Fr],
+        depth: usize,
+        out: &mut Vec<Fr>,
+        scratch: &mut InterpScratch,
+    ) {
+        match node {
+            SubproductNode::Leaf { start, end, poly } => {
+                out.clear();
+                let m = end - start;
+                if m == 0 || u_weights[*start..*end].iter().all(|w| w.is_zero()) {
+                    return;
+                }
+                let t_poly = match poly {
+                    Some(p) => Cow::Borrowed(p),
+                    None => Cow::Owned(poly_from_roots(&xs[*start..*end])),
+                };
+                let t_coeffs = &t_poly.coeffs;
+                let n = t_coeffs.len();
+                out.resize(m, Fr::zero());
+                for i in 0..m {
+                    let w = u_weights[*start + i];
+                    if w.is_zero() {
+                        continue;
+                    }
+                    let a = xs[*start + i];
+                    let mut carry = t_coeffs[n - 1];
+                    out[n - 2] += w * carry;
+                    for k in (1..n - 1).rev() {
+                        carry = t_coeffs[k] + carry * a;
+                        out[k - 1] += w * carry;
+                    }
+                }
+                while out.last().is_some_and(|c| c.is_zero()) {
+                    out.pop();
+                }
+            }
+            SubproductNode::Internal {
+                start,
+                end,
+                left,
+                right,
+                cached_fft,
+                ..
+            } => {
+                if scratch.layers.len() <= depth {
+                    scratch.layers.resize_with(depth + 1, InterpLayerScratch::default);
+                }
+                let mut layer = std::mem::take(&mut scratch.layers[depth]);
+                Self::interp_node_into(left, xs, u_weights, depth + 1, &mut layer.left, scratch);
+                Self::interp_node_into(right, xs, u_weights, depth + 1, &mut layer.right, scratch);
+
+                out.clear();
+                if layer.left.is_empty() && layer.right.is_empty() {
+                    scratch.layers[depth] = layer;
+                    return;
+                }
+
+                if let Some(cf) = cached_fft {
+                    out.resize(cf.fft_size, Fr::zero());
+                    if !layer.left.is_empty() {
+                        layer.fft_a.clear();
+                        layer.fft_a.extend_from_slice(&layer.left);
+                        layer.fft_a.resize(cf.fft_size, Fr::zero());
+                        cf.plan.forward_in_place(&mut layer.fft_a);
+                        for (o, (&nl, &tr)) in
+                            out.iter_mut().zip(layer.fft_a.iter().zip(&cf.right_fft))
+                        {
+                            *o += nl * tr;
+                        }
+                    }
+                    if !layer.right.is_empty() {
+                        layer.fft_b.clear();
+                        layer.fft_b.extend_from_slice(&layer.right);
+                        layer.fft_b.resize(cf.fft_size, Fr::zero());
+                        cf.plan.forward_in_place(&mut layer.fft_b);
+                        for (o, (&nr, &tl)) in
+                            out.iter_mut().zip(layer.fft_b.iter().zip(&cf.left_fft))
+                        {
+                            *o += nr * tl;
+                        }
+                    }
+                    cf.plan.inverse_in_place(out);
+                } else {
+                    let len = end - start;
+                    out.resize(len, Fr::zero());
+                    if !layer.left.is_empty() {
+                        let t_r = right.poly_or_compute(xs);
+                        for (i, &ai) in layer.left.iter().enumerate() {
+                            if ai.is_zero() {
+                                continue;
+                            }
+                            for (j, &bj) in t_r.coeffs.iter().enumerate() {
+                                out[i + j] += ai * bj;
+                            }
+                        }
+                    }
+                    if !layer.right.is_empty() {
+                        let t_l = left.poly_or_compute(xs);
+                        for (i, &ai) in layer.right.iter().enumerate() {
+                            if ai.is_zero() {
+                                continue;
+                            }
+                            for (j, &bj) in t_l.coeffs.iter().enumerate() {
+                                out[i + j] += ai * bj;
+                            }
+                        }
+                    }
+                }
+                while out.last().is_some_and(|c| c.is_zero()) {
+                    out.pop();
+                }
+                scratch.layers[depth] = layer;
+            }
+        }
+    }
+
+    fn interp_node(
+        node: &SubproductNode,
+        xs: &[Fr],
+        u_weights: &[Fr],
+        parallel: bool,
+    ) -> DensePolynomial<Fr> {
+        match node {
+            SubproductNode::Leaf { start, end, poly } => {
+                let m = end - start;
+                if m == 0 || u_weights[*start..*end].iter().all(|w| w.is_zero()) {
+                    return DensePolynomial::zero();
+                }
+                let t_poly = match poly {
+                    Some(p) => Cow::Borrowed(p),
+                    None => Cow::Owned(poly_from_roots(&xs[*start..*end])),
+                };
+                let t_coeffs = &t_poly.coeffs;
+                let n = t_coeffs.len();
+                let mut acc = vec![Fr::zero(); m];
+                for i in 0..m {
+                    let w = u_weights[*start + i];
+                    if w.is_zero() {
+                        continue;
+                    }
+                    let a = xs[*start + i];
+                    let mut carry = t_coeffs[n - 1];
+                    acc[n - 2] += w * carry;
+                    for k in (1..n - 1).rev() {
+                        carry = t_coeffs[k] + carry * a;
+                        acc[k - 1] += w * carry;
+                    }
+                }
+                DensePolynomial::from_coefficients_vec(acc)
+            }
+            SubproductNode::Internal {
+                start,
+                end,
+                left,
+                right,
+                cached_fft,
+                ..
+            } => {
+                let len = end - start;
+                let (n_l, n_r) = if parallel && len >= 512 {
+                    rayon::join(
+                        || Self::interp_node(left, xs, u_weights, parallel),
+                        || Self::interp_node(right, xs, u_weights, parallel),
+                    )
+                } else {
+                    (
+                        Self::interp_node(left, xs, u_weights, parallel),
+                        Self::interp_node(right, xs, u_weights, parallel),
+                    )
+                };
+                if n_l.is_zero() && n_r.is_zero() {
+                    return DensePolynomial::zero();
+                }
+                if let Some(cf) = cached_fft {
+                    let mut buf = vec![Fr::zero(); cf.fft_size];
+                    if !n_l.is_zero() {
+                        let mut nl_fft = n_l.coeffs;
+                        nl_fft.resize(cf.fft_size, Fr::zero());
+                        cf.plan.forward_in_place(&mut nl_fft);
+                        for (b, (&nl, &tr)) in
+                            buf.iter_mut().zip(nl_fft.iter().zip(&cf.right_fft))
+                        {
+                            *b += nl * tr;
+                        }
+                    }
+                    if !n_r.is_zero() {
+                        let mut nr_fft = n_r.coeffs;
+                        nr_fft.resize(cf.fft_size, Fr::zero());
+                        cf.plan.forward_in_place(&mut nr_fft);
+                        for (b, (&nr, &tl)) in
+                            buf.iter_mut().zip(nr_fft.iter().zip(&cf.left_fft))
+                        {
+                            *b += nr * tl;
+                        }
+                    }
+                    cf.plan.inverse_in_place(&mut buf);
+                    return DensePolynomial::from_coefficients_vec(buf);
+                }
+                if !n_l.is_zero() && !n_r.is_zero() {
+                    let t_r = right.poly_or_compute(xs);
+                    let t_l = left.poly_or_compute(xs);
+                    if n_l.coeffs.len().min(t_r.coeffs.len()) > TREE_BASE
+                        && n_r.coeffs.len().min(t_l.coeffs.len()) > TREE_BASE
+                        && let Some(domain) = GeneralEvaluationDomain::<Fr>::new(len)
+                    {
+                        let mut a = n_l.coeffs;
+                        domain.fft_in_place(&mut a);
+                        let mut b = t_r.coeffs.clone();
+                        domain.fft_in_place(&mut b);
+                        a.par_iter_mut().zip(&b).for_each(|(x, &y)| *x *= y);
+                        drop(b);
+
+                        let mut c = n_r.coeffs;
+                        domain.fft_in_place(&mut c);
+                        let mut d = t_l.coeffs.clone();
+                        domain.fft_in_place(&mut d);
+                        a.par_iter_mut()
+                            .zip(c.par_iter().zip(&d))
+                            .for_each(|(dst, (&cv, &dv))| *dst += cv * dv);
+                        drop(c);
+                        drop(d);
+
+                        domain.ifft_in_place(&mut a);
+                        return DensePolynomial::from_coefficients_vec(a);
+                    }
+                    let p1 = poly_mul_fast(&n_l, &t_r);
+                    let p2 = poly_mul_fast(&n_r, &t_l);
+                    return &p1 + &p2;
+                }
+                if !n_l.is_zero() {
+                    let t_r = right.poly_or_compute(xs);
+                    poly_mul_fast(&n_l, &t_r)
+                } else {
+                    let t_l = left.poly_or_compute(xs);
+                    poly_mul_fast(&n_r, &t_l)
+                }
+            }
+        }
+    }
+}
+
+fn multipoint_eval(poly: &DensePolynomial<Fr>, xs: &[Fr]) -> Vec<Fr> {
+    if xs.is_empty() || poly.is_zero() {
+        return vec![Fr::zero(); xs.len()];
+    }
+    if poly.coeffs.len() <= TREE_BASE || xs.len() <= TREE_BASE {
+        return if xs.len() >= 128 {
+            xs.par_iter()
+                .map(|&x| horner_eval_serial(&poly.coeffs, x))
+                .collect()
+        } else {
+            xs.iter()
+                .map(|&x| horner_eval_serial(&poly.coeffs, x))
+                .collect()
+        };
+    }
+    if xs.len() > poly.coeffs.len().saturating_mul(2) {
+        let chunk_size = poly.coeffs.len().max(TREE_BASE);
+        let mut out = vec![Fr::zero(); xs.len()];
+        out.par_chunks_mut(chunk_size)
+            .zip(xs.par_chunks(chunk_size))
+            .for_each(|(out_chunk, xs_chunk)| {
+                let tree = SubproductTree::new(xs_chunk, false);
+                let vals = tree.multipoint_eval(poly);
+                out_chunk.copy_from_slice(&vals);
+            });
+        return out;
+    }
+    let tree = SubproductTree::new(xs, false);
+    tree.multipoint_eval(poly)
+}
+
+fn interpolate_on_gate_cosets(
+    mut vals: Vec<Fr>,
+    gates_max: usize,
+    u: usize,
+    coset_plan: &GateTransformPlan,
+    delta_inv: &[Fr],
+    coset_tree: &SubproductTree,
+    coset_weights: &[Fr],
+) -> DensePolynomial<Fr> {
+    vals.par_chunks_mut(u).enumerate().for_each(|(t, chunk)| {
+        coset_plan.inverse_in_place(chunk);
+        let d_inv = delta_inv[t];
+        let mut dp = Fr::one();
+        for c in chunk.iter_mut() {
+            *c *= dp;
+            dp *= d_inv;
+        }
+    });
+
+    let slice_polys: Vec<Vec<Fr>> = (0..u)
+        .into_par_iter()
+        .map_init(
+            || (vec![Fr::zero(); gates_max], InterpScratch::default()),
+            |(u_slice, scratch), s| {
+                let mut all_zero = true;
+                for t in 0..gates_max {
+                    let v = vals[t * u + s];
+                    if !v.is_zero() {
+                        all_zero = false;
+                        u_slice[t] = v * coset_weights[t];
+                    } else {
+                        u_slice[t] = Fr::zero();
+                    }
+                }
+                if all_zero {
+                    Vec::new()
+                } else {
+                    let mut poly_out = Vec::new();
+                    coset_tree.interpolate_with_weights_scratch(u_slice, scratch, &mut poly_out);
+                    poly_out
+                }
+            },
+        )
+        .collect();
+    drop(vals);
+
+    let mut out = vec![Fr::zero(); gates_max * u];
+    for (s, sp) in slice_polys.into_iter().enumerate() {
+        for (q, &c) in sp.iter().enumerate() {
+            out[q * u + s] = c;
+        }
+    }
+    DensePolynomial::from_coefficients_vec(out)
+}
+
+fn add_pdelta_xpowu_mul_p0(
+    out: &mut [Fr],
+    p_delta: &DensePolynomial<Fr>,
+    p0: &DensePolynomial<Fr>,
+    u: usize,
+) {
+    if p_delta.is_zero() || p0.is_zero() {
+        return;
+    }
+    let d_deg = out.len();
+    let max_slice_len = p0.coeffs.len().div_ceil(u);
+    let prod_len = p_delta.coeffs.len() + max_slice_len - 1;
+    let fft_size = prod_len.next_power_of_two();
+
+    let use_slice_fft = prod_len > TREE_BASE
+        && max_slice_len > TREE_BASE
+        && p_delta.coeffs.len() > TREE_BASE
+        && fft_size < d_deg / 4;
+
+    if use_slice_fft
+        && let Some(dom) = Radix2EvaluationDomain::<Fr>::new(fft_size)
+        && let Ok(plan) = Radix2Plan::new(fft_size, dom.group_gen)
+    {
+        let mut p_delta_fft = p_delta.coeffs.clone();
+                p_delta_fft.resize(fft_size, Fr::zero());
+                plan.forward_in_place(&mut p_delta_fft);
+
+                let batch_size = 128usize;
+                for batch_start in (0..u).step_by(batch_size) {
+                    let batch_end = (batch_start + batch_size).min(u);
+                    let prods: Vec<Vec<Fr>> = (batch_start..batch_end)
+                        .into_par_iter()
+                        .map(|s| {
+                            let mut buf = vec![Fr::zero(); fft_size];
+                            let mut any_nz = false;
+                            let mut q = 0usize;
+                            let mut idx = s;
+                            while idx < p0.coeffs.len() {
+                                let c = p0.coeffs[idx];
+                                if !c.is_zero() {
+                                    buf[q] = c;
+                                    any_nz = true;
+                                }
+                                q += 1;
+                                idx += u;
+                            }
+                            if !any_nz {
+                                return Vec::new();
+                            }
+                            plan.forward_in_place(&mut buf);
+                            for (b, &pd) in buf.iter_mut().zip(&p_delta_fft) {
+                                *b *= pd;
+                            }
+                            plan.inverse_in_place(&mut buf);
+                            buf.truncate(prod_len);
+                            buf
+                        })
+                        .collect();
+                    for (offset, prod) in prods.into_iter().enumerate() {
+                        let s = batch_start + offset;
+                        for (q, &c) in prod.iter().enumerate() {
+                            let idx = q * u + s;
+                            if idx < d_deg {
+                                out[idx] += c;
+                            }
+                        }
+                    }
+                }
+                return;
+    }
+
+    if p_delta.coeffs.len() <= TREE_BASE || max_slice_len <= TREE_BASE {
+        let batch_size = 128usize;
+        for batch_start in (0..u).step_by(batch_size) {
+            let batch_end = (batch_start + batch_size).min(u);
+            let prods: Vec<Vec<Fr>> = (batch_start..batch_end)
+                .into_par_iter()
+                .map(|s| {
+                    let mut slice = Vec::with_capacity(max_slice_len);
+                    let mut idx = s;
+                    while idx < p0.coeffs.len() {
+                        slice.push(p0.coeffs[idx]);
+                        idx += u;
+                    }
+                    if slice.iter().all(|c| c.is_zero()) {
+                        return Vec::new();
+                    }
+                    poly_mul_schoolbook(&p_delta.coeffs, &slice).coeffs
+                })
+                .collect();
+            for (offset, prod) in prods.into_iter().enumerate() {
+                let s = batch_start + offset;
+                for (q, &c) in prod.iter().enumerate() {
+                    let idx = q * u + s;
+                    if idx < d_deg {
+                        out[idx] += c;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let z_gates = expand_in_x_pow_u(p_delta, u);
+    let prod = poly_mul_fast(&z_gates, p0);
+    for (dst, &src) in out.iter_mut().zip(&prod.coeffs) {
+        *dst += src;
     }
 }
 
@@ -696,13 +2126,33 @@ pub fn poly_from_roots(roots: &[Fr]) -> DensePolynomial<Fr> {
     if roots.is_empty() {
         return DensePolynomial::from_coefficients_vec(vec![Fr::one()]);
     }
-    if roots.len() == 1 {
-        return DensePolynomial::from_coefficients_vec(vec![-roots[0], Fr::one()]);
+    if roots.len() <= TREE_BASE {
+        let mut coeffs = Vec::with_capacity(roots.len() + 1);
+        coeffs.push(-roots[0]);
+        coeffs.push(Fr::one());
+        for &r in &roots[1..] {
+            let len = coeffs.len();
+            coeffs.push(coeffs[len - 1]);
+            for i in (1..len).rev() {
+                coeffs[i] = coeffs[i - 1] - r * coeffs[i];
+            }
+            coeffs[0] *= -r;
+        }
+        return DensePolynomial::from_coefficients_vec(coeffs);
     }
     let mid = roots.len() / 2;
-    let left = poly_from_roots(&roots[..mid]);
-    let right = poly_from_roots(&roots[mid..]);
-    &left * &right
+    let (left, right) = if roots.len() >= 512 {
+        rayon::join(
+            || poly_from_roots(&roots[..mid]),
+            || poly_from_roots(&roots[mid..]),
+        )
+    } else {
+        (
+            poly_from_roots(&roots[..mid]),
+            poly_from_roots(&roots[mid..]),
+        )
+    };
+    poly_mul_fast(&left, &right)
 }
 
 /// Formal derivative `p'(X)`.
@@ -792,34 +2242,155 @@ pub fn poly_div_rem(
     if a.is_zero() || a.degree() < b.degree() {
         return (DensePolynomial::zero(), a.clone());
     }
+    let a_deg = a.degree();
     let b_deg = b.degree();
-    let b_lead_inv = b.coeffs[b_deg].inverse().expect("non-zero leading coeff");
-    let mut rem = a.coeffs.clone();
-    let q_len = a.degree() - b_deg + 1;
-    let mut q = vec![Fr::zero(); q_len];
+    let k = a_deg - b_deg + 1;
 
-    for i in (b_deg..rem.len()).rev() {
-        let c = rem[i];
-        if c.is_zero() {
-            continue;
+    if b_deg < 256 || k < 256 {
+        let b_lead_inv = b.coeffs[b_deg].inverse().expect("non-zero leading coeff");
+        let mut rem = a.coeffs.clone();
+        let mut q = vec![Fr::zero(); k];
+
+        for i in (b_deg..rem.len()).rev() {
+            let c = rem[i];
+            if c.is_zero() {
+                continue;
+            }
+            let factor = c * b_lead_inv;
+            let shift = i - b_deg;
+            q[shift] = factor;
+            for (j, &bj) in b.coeffs.iter().enumerate().take(b_deg + 1) {
+                rem[shift + j] -= factor * bj;
+            }
         }
-        let factor = c * b_lead_inv;
-        let shift = i - b_deg;
-        q[shift] = factor;
-        for (j, &bj) in b.coeffs.iter().enumerate().take(b_deg + 1) {
-            rem[shift + j] -= factor * bj;
-        }
+
+        return (
+            DensePolynomial::from_coefficients_vec(q),
+            DensePolynomial::from_coefficients_vec(rem),
+        );
     }
 
-    (
-        DensePolynomial::from_coefficients_vec(q),
-        DensePolynomial::from_coefficients_vec(rem),
-    )
+    // Newton-Raphson power-series inversion: rev_k(b)^{-1} mod X^k.
+    let mut b_rev = vec![Fr::zero(); k];
+    for (i, slot) in b_rev.iter_mut().enumerate().take(k.min(b_deg + 1)) {
+        *slot = b.coeffs[b_deg - i];
+    }
+
+    let two = Fr::from(2u64);
+    let mut g = vec![b_rev[0].inverse().expect("non-zero leading coeff")];
+    let mut m = 1usize;
+    while m < k {
+        let next_m = (2 * m).min(k);
+        let b_trunc = DensePolynomial::from_coefficients_vec(b_rev[..next_m].to_vec());
+        let g_poly = DensePolynomial::from_coefficients_vec(g);
+        let bg = poly_mul_fast(&b_trunc, &g_poly);
+
+        let mut two_minus_bg = vec![Fr::zero(); next_m];
+        for (dst, &src) in two_minus_bg.iter_mut().zip(&bg.coeffs) {
+            *dst = -src;
+        }
+        two_minus_bg[0] += two;
+
+        let t_poly = DensePolynomial::from_coefficients_vec(two_minus_bg);
+        let mut g_next = poly_mul_fast(&g_poly, &t_poly).coeffs;
+        g_next.truncate(next_m);
+        g = g_next;
+        m = next_m;
+    }
+
+    let mut a_rev = Vec::with_capacity(k);
+    for i in 0..k {
+        a_rev.push(a.coeffs[a_deg - i]);
+    }
+    let a_rev_poly = DensePolynomial::from_coefficients_vec(a_rev);
+    let inv_poly = DensePolynomial::from_coefficients_vec(g);
+    let mut q_rev = poly_mul_fast(&a_rev_poly, &inv_poly).coeffs;
+    q_rev.resize(k, Fr::zero());
+    q_rev.reverse();
+
+    let q = DensePolynomial::from_coefficients_vec(q_rev);
+    let qb = poly_mul_fast(&q, b);
+    let r = a - &qb;
+    (q, r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn current_rss_kib() -> Option<u64> {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    fn assert_sparse_matches_dense(params: &Params, pts: RowPoints, rel: &Relation<Fr>, x: &[Fr]) {
+        let dense = QapData::from_relation(params, pts.clone(), rel).unwrap();
+        let sparse = SparseQap::new(params, pts).unwrap();
+
+        assert_eq!(sparse.z0, dense.z0);
+        assert_eq!(sparse.z, dense.z);
+
+        let tau = Fr::from(999_999u64);
+        let ev = sparse.eval_at_tau(params, rel, tau).unwrap();
+        for i in 0..=params.n_vars {
+            assert_eq!(ev.a_tau[i], dense.a_polys[i].evaluate(&tau), "A_{i}(tau)");
+            assert_eq!(ev.b_tau[i], dense.b_polys[i].evaluate(&tau), "B_{i}(tau)");
+        }
+        assert_eq!(ev.z0_tau, dense.z0.evaluate(&tau));
+        assert_eq!(ev.z_tau, dense.z.evaluate(&tau));
+        assert_eq!(ev.l_rho_tau, dense.l_rho.evaluate(&tau));
+
+        let q_dense = dense.honest_quot(params, rel, x).unwrap();
+        let q_sparse = sparse.honest_quot(params, rel, x).unwrap();
+        assert_eq!(q_dense.hk, q_sparse.hk);
+        assert_eq!(q_dense.ho, q_sparse.ho);
+        assert_eq!(q_dense.r, q_sparse.r);
+    }
+
+    fn build_satisfied_relation(params: &Params, bits: &[bool]) -> (Relation<Fr>, Vec<Fr>) {
+        let x = Relation::<Fr>::witness_from_bits(bits);
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+        let n = params.n_vars;
+        for t in 0..params.gates_max {
+            let max_prods = if t % 7 == 0 {
+                params.products_max.min(8)
+            } else if t % 3 == 0 {
+                params.products_max.min(3)
+            } else {
+                params.products_max.min(1)
+            };
+            let mut sum_prods = Fr::zero();
+            for f in 0..max_prods {
+                let i1 = ((t * 17 + f * 5) % n) + 1;
+                let i2 = ((t * 31 + f * 7 + 1) % n) + 1;
+                let i3 = ((t * 13 + f * 3 + 2) % n) + 1;
+                let c1 = Fr::from(((f % 5) + 1) as u64);
+                let c2 = -Fr::from(((t % 3) + 1) as u64);
+                let left = vec![(i1, c1), (0, Fr::from(2u64))];
+                let right = vec![(i2, Fr::one()), (i3, c2)];
+                let lv = dot_sparse(&left, &x);
+                let rv = dot_sparse(&right, &x);
+                sum_prods += lv * rv;
+                rel.gates[t].add_product(left, right);
+            }
+            let lin_var = (t % n) + 1;
+            let rem_const = sum_prods - x[lin_var];
+            rel.gates[t].linear = vec![(lin_var, Fr::one()), (0, rem_const)];
+        }
+        assert!(rel.is_witness(&x), "constructed relation must be satisfied");
+        (rel, x)
+    }
 
     #[test]
     fn sparse_qap_matches_dense_qap_exactly() {
@@ -854,5 +2425,221 @@ mod tests {
         assert_eq!(q_dense.hk, q_sparse.hk);
         assert_eq!(q_dense.ho, q_sparse.ho);
         assert_eq!(q_dense.r, q_sparse.r);
+    }
+
+    #[test]
+    fn sparse_qap_non_pow2_u6_matches_dense_qap() {
+        let params = Params::for_bn254_circuit(8, 4, 6, 8, 2, 2, 2, 2, 2, 5).unwrap();
+        let bits = [true, false, true, true, false, false, true, false];
+        let (rel, x) = build_satisfied_relation(&params, &bits);
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        assert_sparse_matches_dense(&params, pts, &rel, &x);
+    }
+
+    #[test]
+    fn sparse_qap_non_canonical_row_points_matches_dense_qap() {
+        // Test both U = 4 (pow2) and U = 6 (non-pow2) with shuffled/offset col_pt, non-canonical rho, and inverted mu.
+        for u in [4usize, 6usize] {
+            let params = Params::for_bn254_circuit(8, 4, u, 8, 2, 2, 2, 2, 2, 5).unwrap();
+            let bits = [false, true, true, false, true, false, false, true];
+            let (rel, x) = build_satisfied_relation(&params, &bits);
+            let mut pts = RowPoints::construct_bn254(&params).unwrap();
+            pts.col_pt.reverse();
+            for c in &mut pts.col_pt {
+                *c += Fr::from(1_000u64);
+            }
+            pts.rho = Fr::from(5_000u64);
+            pts.mu = pts.mu.inverse().unwrap();
+            pts.check_admissible(&params).unwrap();
+            assert_sparse_matches_dense(&params, pts, &rel, &x);
+        }
+    }
+
+    #[test]
+    fn sparse_qap_medium_tree_matches_dense_qap() {
+        // N = 200, G = 150, U = 4 => D = 802, exercising S_0 and G subproduct trees above TREE_BASE = 64.
+        let params = Params::for_bn254_circuit(200, 150, 4, 8, 2, 2, 2, 2, 2, 5).unwrap();
+        let bits: Vec<bool> = (0..params.n_vars).map(|i| i % 3 == 0).collect();
+        let (rel, x) = build_satisfied_relation(&params, &bits);
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        assert_sparse_matches_dense(&params, pts, &rel, &x);
+    }
+
+    #[test]
+    fn gate_transform_u288_mixed_bluestein_matches_direct_dft() {
+        // U = 288 = 2^5 * 3^2 divides BN254 (q - 1), exercising MixedBluestein (u > 256).
+        let u = 288usize;
+        let mu = compute_bn254_primitive_root(5, u).unwrap();
+        let plan = GateTransformPlan::new(u, mu).unwrap();
+        let input: Vec<Fr> = (0..u).map(|i| Fr::from((i * 17 + 3) as u64)).collect();
+
+        let mut fwd = input.clone();
+        plan.forward_in_place(&mut fwd);
+        for (j, &got) in fwd.iter().enumerate().take(u) {
+            let x = mu.pow([j as u64]);
+            assert_eq!(
+                got,
+                horner_eval_serial(&input, x),
+                "Bluestein forward mismatch at j={j}"
+            );
+        }
+
+        let mut inv = fwd;
+        plan.inverse_in_place(&mut inv);
+        assert_eq!(inv, input, "Bluestein inverse round-trip failed");
+    }
+
+    #[test]
+    fn poly_div_rem_newton_matches_schoolbook() {
+        let a = DensePolynomial::from_coefficients_vec(
+            (0..900).map(|i| Fr::from((i * 13 + 7) as u64)).collect(),
+        );
+        let b = DensePolynomial::from_coefficients_vec(
+            (0..320).map(|i| Fr::from((i * 5 + 1) as u64)).collect(),
+        );
+        let (q, r) = poly_div_rem(&a, &b);
+        assert!(r.is_zero() || r.degree() < b.degree());
+        assert_eq!(&(&q * &b) + &r, a);
+    }
+
+    #[test]
+    fn row_points_and_honest_quot_negative_checks() {
+        let params = Params::toy_bn254();
+        let mut pts = RowPoints::construct_bn254(&params).unwrap();
+
+        // Wrong u must be rejected by check_admissible.
+        let mut bad_u_pts = pts.clone();
+        bad_u_pts.u = 6;
+        assert!(matches!(
+            bad_u_pts.check_admissible(&params),
+            Err(PraxisError::InvalidDomain(_))
+        ));
+
+        // Duplicate domain point must be rejected by check_admissible.
+        pts.col_pt[1] = pts.col_pt[0];
+        assert!(matches!(
+            pts.check_admissible(&params),
+            Err(PraxisError::InvalidDomain(_))
+        ));
+
+        let valid_pts = RowPoints::construct_bn254(&params).unwrap();
+        let (rel, mut bad_x) = build_satisfied_relation(&params, &[true, false, true, false]);
+        let mut sparse = SparseQap::new(&params, valid_pts).unwrap();
+
+        // eval_at_tau on a domain point must fail cleanly.
+        let hit = sparse.all_pts[0];
+        assert!(matches!(
+            sparse.eval_at_tau(&params, &rel, hit),
+            Err(PraxisError::EncryptionError(_))
+        ));
+
+        // Wrong witness must fail with InvalidWitness.
+        bad_x[1] += Fr::one();
+        assert!(matches!(
+            sparse.honest_quot(&params, &rel, &bad_x),
+            Err(PraxisError::InvalidWitness(_))
+        ));
+
+        // Corrupted bary_weights[rho_idx] must fail hk divisibility check.
+        let (_, good_x) = build_satisfied_relation(&params, &[true, false, true, false]);
+        let rho_idx = params.n_vars + 1;
+        sparse.bary_weights[rho_idx] += Fr::one();
+        assert!(matches!(
+            sparse.honest_quot(&params, &rel, &good_x),
+            Err(PraxisError::DecryptionError(_))
+        ));
+    }
+
+    fn verify_large_qap_identities(params: &Params, label: &str) {
+        let bits: Vec<bool> = (0..params.n_vars).map(|i| i % 3 == 0).collect();
+        let (rel, x) = build_satisfied_relation(params, &bits);
+
+        let t_pts = Instant::now();
+        let pts = RowPoints::construct_bn254(params).unwrap();
+        let d_pts = t_pts.elapsed();
+
+        let t_new = Instant::now();
+        let sparse = SparseQap::new(params, pts).unwrap();
+        let d_new = t_new.elapsed();
+
+        let t_quot = Instant::now();
+        let q = sparse.honest_quot(params, &rel, &x).unwrap();
+        let d_quot = t_quot.elapsed();
+
+        // AllowedRem check
+        let n_gate_pts = params.gates_max * params.u;
+        assert!(q.r.coeffs.len() <= n_gate_pts);
+        for (k, &c) in q.r.coeffs.iter().enumerate() {
+            if k % params.u == 0 {
+                assert!(c.is_zero(), "AllowedRem violated at k={k}");
+            }
+        }
+
+        // Check algebraic identities at 3 out-of-domain tau points.
+        let taus = [
+            Fr::from(0x1234_5678_9abc_def0_u64),
+            Fr::from(0x0fed_cba9_8765_4321_u64),
+            -Fr::from(777_777_777u64),
+        ];
+        for tau in taus {
+            let ev = sparse.eval_at_tau(params, &rel, tau).unwrap();
+            let ax_tau: Fr = x.iter().zip(&ev.a_tau).map(|(&xi, &ai)| xi * ai).sum();
+            let bx_tau: Fr = x.iter().zip(&ev.b_tau).map(|(&xi, &bi)| xi * bi).sum();
+            let r_tau = horner_eval_serial(&q.r.coeffs, tau);
+            let ho_tau = horner_eval_serial(&q.ho.coeffs, tau);
+            let hk_tau = horner_eval_serial(&q.hk.coeffs, tau);
+
+            assert_eq!(
+                ax_tau * bx_tau,
+                ho_tau * ev.z_tau + ev.z0_tau * r_tau,
+                "{label}: Ax*Bx != ho*Z + Z0*R at tau"
+            );
+            assert_eq!(
+                ax_tau * bx_tau - ev.l_rho_tau,
+                hk_tau * ev.z_tau * ev.tau_minus_rho + ev.z0_tau * r_tau,
+                "{label}: Ax*Bx - L_rho != hk*Z*(X-rho) + Z0*R at tau"
+            );
+        }
+
+        if let Some(rss_kib) = current_rss_kib() {
+            let rss_mib = rss_kib as f64 / 1024.0;
+            println!(
+                "{label} (D={}): pts={d_pts:?}, new={d_new:?}, honest_quot={d_quot:?}, RSS={rss_mib:.1} MiB",
+                params.d_deg
+            );
+            assert!(
+                rss_kib < 3 * 1024 * 1024,
+                "{label}: RSS too high ({rss_mib:.1} MiB >= 3072 MiB)"
+            );
+        }
+    }
+
+    #[test]
+    fn large_d_sparse_qap_and_honest_quot() {
+        // D = 100_000 + 2 + 128 * 512 = 165_538 (>= 163_842)
+        let params = Params::for_bn254_circuit(100_000, 128, 512, 8, 2, 2, 2, 2, 2, 5).unwrap();
+        assert!(params.d_deg >= 163_842);
+        verify_large_qap_identities(&params, "large_d");
+    }
+
+    #[test]
+    fn main_bn254_sparse_qap_honest_quot_low_memory() {
+        if std::env::var_os("PRAXIS_QAP_MAIN_IN_PROCESS").is_none() {
+            let exe = std::env::current_exe().expect("current test binary");
+            let status = std::process::Command::new(exe)
+                .env("PRAXIS_QAP_MAIN_IN_PROCESS", "1")
+                .args([
+                    "--exact",
+                    "qap::tests::main_bn254_sparse_qap_honest_quot_low_memory",
+                    "--nocapture",
+                ])
+                .status()
+                .expect("spawn isolated main_bn254 test process");
+            assert!(status.success(), "isolated main_bn254 test failed");
+            return;
+        }
+        let params = Params::main_bn254();
+        assert_eq!(params.d_deg, 3_861_007);
+        verify_large_qap_identities(&params, "main_bn254");
     }
 }

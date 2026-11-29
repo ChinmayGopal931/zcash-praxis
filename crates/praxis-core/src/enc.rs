@@ -2,16 +2,16 @@ use ark_bn254::Fr;
 use ark_ff::{Field, One, UniformRand, Zero};
 use ark_poly::Polynomial;
 use rand::Rng;
+use rayon::prelude::*;
 
 use crate::error::{PraxisError, Result};
-use crate::forms::{FormOracle, Seed, expand_form_vecs};
+use crate::forms::{FormOracle, Seed};
 use crate::grid::{Cell, Leg, LegKind, TieIdx, cell_list, leg_list};
 use crate::groups::BilinearGroups;
 use crate::keys::{Header, Kdf, Msg};
-use crate::kummer::lam;
 use crate::params::Params;
 use crate::published::{CrossIdx, Sector, count_g1, count_g2};
-use crate::qap::{QapData, SparseQap};
+use crate::qap::{QapData, RowPoints, SparseQap};
 use crate::relation::Relation;
 use crate::search::SearchSample;
 
@@ -92,11 +92,55 @@ pub struct Coins {
     pub s: ScalarCoins,
 }
 
+/// `O(1)`-allocation exact membership test `cand in points.all_points()`.
+///
+/// For any admissible `RowPoints`, `mu` has exact order `u` in `Fr*`, so the `u` roots of
+/// `X^u - delta[t]^u = 0` are precisely `{delta[t] * mu^j : 0 <= j < u}`.
+pub(crate) fn row_points_contains(points: &RowPoints, cand: Fr) -> bool {
+    if cand == points.rho {
+        return true;
+    }
+    if points.u > 0 {
+        let u_exp = [points.u as u64];
+        let cand_u = cand.pow(u_exp);
+        let in_gates = if points.delta.len() >= 1024 {
+            points.delta.par_iter().any(|d| d.pow(u_exp) == cand_u)
+        } else {
+            points.delta.iter().any(|d| d.pow(u_exp) == cand_u)
+        };
+        if in_gates {
+            return true;
+        }
+    }
+    if points.col_pt.len() >= 16_384 {
+        points.col_pt.par_iter().any(|&p| p == cand)
+    } else {
+        points.col_pt.contains(&cand)
+    }
+}
+
+/// Zero-inversion test for `eps == 0 || exists j in 0..k1, eps == -(beta^(2*j))^-1`.
+/// Since `beta != 0`, `eps == -(beta^(2*j))^-1 <=> eps * beta^(2*j) == -1`.
+pub(crate) fn is_forbidden_eps(eps: Fr, beta: Fr, k1: usize) -> bool {
+    if eps.is_zero() {
+        return true;
+    }
+    let beta2 = beta.square();
+    let neg_one = -Fr::one();
+    let mut val = eps;
+    for _ in 0..k1 {
+        if val == neg_one {
+            return true;
+        }
+        val *= beta2;
+    }
+    false
+}
+
 impl Coins {
     /// Sample uniformly random valid coins satisfying `Praxis.ValidCoins` (`Praxis/Enc.lean`).
     pub fn sample_valid<R: Rng>(pp: &PublicParams, rng: &mut R) -> Self {
         let p = &pp.params;
-        let all_pts = pp.qap.points.all_points();
 
         let y: Vec<Fr> = (0..=p.n_vars).map(|_| Fr::rand(rng)).collect();
         let search = SearchSample::random(p, rng);
@@ -112,23 +156,14 @@ impl Coins {
 
         let tau = loop {
             let cand = Fr::rand(rng);
-            if !all_pts.contains(&cand) {
+            if !row_points_contains(&pp.qap.points, cand) {
                 break cand;
             }
         };
 
-        // Precompute forbidden eps values: 0 and -(beta^(2*k1))^-1 for k1 in 0..K1
-        let beta2 = pp.beta.square();
-        let mut forbidden_eps = Vec::with_capacity(p.k1 + 1);
-        forbidden_eps.push(Fr::zero());
-        let mut cur = Fr::one();
-        for _ in 0..p.k1 {
-            forbidden_eps.push(-cur.inverse().expect("beta != 0"));
-            cur *= beta2;
-        }
         let eps = loop {
             let cand = Fr::rand(rng);
-            if !forbidden_eps.contains(&cand) {
+            if !is_forbidden_eps(cand, pp.beta, p.k1) {
                 break cand;
             }
         };
@@ -160,7 +195,6 @@ impl Coins {
     /// Sample uniformly random valid coins satisfying `Praxis.ValidCoins` for `SparsePublicParams`.
     pub fn sample_valid_sparse<R: Rng>(pp: &SparsePublicParams, rng: &mut R) -> Self {
         let p = &pp.params;
-        let all_pts = &pp.qap.all_pts;
         let y: Vec<Fr> = (0..=p.n_vars).map(|_| Fr::rand(rng)).collect();
         let search = SearchSample::random(p, rng);
 
@@ -175,22 +209,14 @@ impl Coins {
 
         let tau = loop {
             let cand = Fr::rand(rng);
-            if !all_pts.contains(&cand) {
+            if !row_points_contains(&pp.qap.points, cand) {
                 break cand;
             }
         };
 
-        let beta2 = pp.beta.square();
-        let mut forbidden_eps = Vec::with_capacity(p.k1 + 1);
-        forbidden_eps.push(Fr::zero());
-        let mut cur = Fr::one();
-        for _ in 0..p.k1 {
-            forbidden_eps.push(-cur.inverse().expect("beta != 0"));
-            cur *= beta2;
-        }
         let eps = loop {
             let cand = Fr::rand(rng);
-            if !forbidden_eps.contains(&cand) {
+            if !is_forbidden_eps(cand, pp.beta, p.k1) {
                 break cand;
             }
         };
@@ -219,18 +245,7 @@ impl Coins {
         }
     }
 
-    /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`).
-    pub fn check_valid_against(&self, p: &Params, beta: Fr, all_pts: &[Fr]) -> Result<()> {
-        if self.y.len() != p.n_vars + 1 || self.search.w.len() != p.n_vars {
-            return Err(PraxisError::EncryptionError(
-                "coin vector lengths do not match Params".into(),
-            ));
-        }
-        if all_pts.contains(&self.s.tau) {
-            return Err(PraxisError::EncryptionError(
-                "ValidCoins failed: tau is in QAP domain".into(),
-            ));
-        }
+    fn check_scalar_coins(&self, p: &Params, beta: Fr) -> Result<()> {
         let must_be_nonzero = [
             self.s.om22,
             self.s.zeta,
@@ -252,22 +267,64 @@ impl Coins {
                 "ValidCoins failed: unit scalar coin is zero".into(),
             ));
         }
-        let beta2 = beta.square();
-        let mut cur = Fr::one();
-        for _ in 0..p.k1 {
-            if self.s.eps == -cur.inverse().expect("beta != 0") {
-                return Err(PraxisError::EncryptionError(
-                    "ValidCoins failed: eps == -(beta^(2*k1))^-1".into(),
-                ));
-            }
-            cur *= beta2;
+        if is_forbidden_eps(self.s.eps, beta, p.k1) {
+            return Err(PraxisError::EncryptionError(
+                "ValidCoins failed: eps == -(beta^(2*k1))^-1".into(),
+            ));
         }
         Ok(())
     }
 
     /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`).
+    pub fn check_valid_against(&self, p: &Params, beta: Fr, all_pts: &[Fr]) -> Result<()> {
+        if self.y.len() != p.n_vars + 1 || self.search.w.len() != p.n_vars {
+            return Err(PraxisError::EncryptionError(
+                "coin vector lengths do not match Params".into(),
+            ));
+        }
+        let tau_in_pts = if all_pts.len() >= 16_384 {
+            all_pts.par_iter().any(|&pt| pt == self.s.tau)
+        } else {
+            all_pts.contains(&self.s.tau)
+        };
+        if tau_in_pts {
+            return Err(PraxisError::EncryptionError(
+                "ValidCoins failed: tau is in QAP domain".into(),
+            ));
+        }
+        self.check_scalar_coins(p, beta)
+    }
+
+    /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`) using `RowPoints` without scanning `all_pts`.
+    pub fn check_valid_sparse(&self, pp: &SparsePublicParams) -> Result<()> {
+        let p = &pp.params;
+        if self.y.len() != p.n_vars + 1 || self.search.w.len() != p.n_vars {
+            return Err(PraxisError::EncryptionError(
+                "coin vector lengths do not match Params".into(),
+            ));
+        }
+        if row_points_contains(&pp.qap.points, self.s.tau) {
+            return Err(PraxisError::EncryptionError(
+                "ValidCoins failed: tau is in QAP domain".into(),
+            ));
+        }
+        self.check_scalar_coins(p, pp.beta)
+    }
+
+    /// Check `Praxis.ValidCoins` (`Praxis/Enc.lean`).
     pub fn check_valid(&self, pp: &PublicParams) -> Result<()> {
-        self.check_valid_against(&pp.params, pp.beta, &pp.qap.points.all_points())
+        let p = &pp.params;
+        if self.y.len() != p.n_vars + 1 || self.search.w.len() != p.n_vars {
+            return Err(PraxisError::EncryptionError(
+                "coin vector lengths do not match Params".into(),
+            ));
+        }
+        if row_points_contains(&pp.qap.points, self.s.tau) {
+            return Err(PraxisError::EncryptionError(
+                "ValidCoins failed: tau is in QAP domain".into(),
+            ));
+        }
+        self.check_scalar_coins(p, pp.beta)
     }
 }
 
@@ -417,11 +474,7 @@ pub fn encrypt_with_coins<B: BilinearGroups, H: FormOracle, K: Kdf>(
     let p = &pp.params;
     let n_cols = p.n_vars + 1;
 
-    // 1. Expand random forms v = formsOf HF seed
-    let form_mat = form_oracle.sample_forms(p, &seed);
-    let v = expand_form_vecs(p, &form_mat);
-
-    // 2. Precompute QAP evaluations at tau
+    // 1. Precompute QAP evaluations at tau
     let tau = coins.s.tau;
     let a_tau: Vec<Fr> = pp
         .qap
@@ -438,13 +491,14 @@ pub fn encrypt_with_coins<B: BilinearGroups, H: FormOracle, K: Kdf>(
     let z0_tau = pp.qap.z0.evaluate(&tau);
     let l_rho_tau = pp.qap.l_rho.evaluate(&tau);
 
-    // 3. Precompute Kummer lambda evaluations for legMask:
+    // 2. Precompute Kummer lambda evaluations for legMask without materializing v:
     //    L(-u), L(-beta * u), L(beta^(m - 1) * u)
     let u = coins.s.u;
     let b_prime = -pp.beta;
-    let lam_neg_u = lam(&v, -u);
-    let lam_bprime_u = lam(&v, b_prime * u);
-    let lam_betam1_u = lam(&v, pp.beta.pow([(p.m - 1) as u64]) * u);
+    let [lam_neg_u, lam_bprime_u, lam_betam1_u]: [Vec<Fr>; 3] = form_oracle
+        .eval_lam_batch(p, &seed, &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u])
+        .try_into()
+        .expect("eval_lam_batch returns 3 vectors");
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
 
     // 4. Precompute rField
@@ -662,4 +716,166 @@ pub fn encrypt<B: BilinearGroups, H: FormOracle, K: Kdf, R: Rng>(
     rng.fill_bytes(&mut seed);
     let coins = Coins::sample_valid(pp, rng);
     encrypt_with_coins(pp, form_oracle, kdf, msg, seed, &coins)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qap::SparseQap;
+    use crate::relation::Relation;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn row_points_contains_matches_all_points_canonical_and_custom() {
+        let params = Params::toy_bn254();
+        let canonical = RowPoints::construct_bn254(&params).unwrap();
+        let all_can = canonical.all_points();
+        for &pt in &all_can {
+            assert!(row_points_contains(&canonical, pt));
+        }
+        let mut rng = StdRng::seed_from_u64(0xE4C0_0001);
+        for _ in 0..64 {
+            let cand = Fr::rand(&mut rng);
+            assert_eq!(row_points_contains(&canonical, cand), all_can.contains(&cand));
+        }
+
+        // Non-canonical admissible RowPoints (shifted col_pt, rho, and delta)
+        let shift = Fr::from(10_000u64);
+        let custom = RowPoints {
+            col_pt: canonical.col_pt.iter().map(|&p| p + shift).collect(),
+            rho: canonical.rho + shift,
+            delta: canonical.delta.iter().map(|&d| d * Fr::from(7u64)).collect(),
+            mu: canonical.mu,
+            u: canonical.u,
+        };
+        custom.check_admissible(&params).unwrap();
+        let all_cust = custom.all_points();
+        for &pt in &all_cust {
+            assert!(row_points_contains(&custom, pt));
+        }
+        for _ in 0..64 {
+            let cand = Fr::rand(&mut rng);
+            assert_eq!(row_points_contains(&custom, cand), all_cust.contains(&cand));
+        }
+    }
+
+    #[test]
+    fn is_forbidden_eps_matches_inverse_definition() {
+        let params = Params::toy_bn254();
+        let beta = params.beta_fr().unwrap();
+        let beta2 = beta.square();
+        let mut forbidden = vec![Fr::zero()];
+        let mut cur = Fr::one();
+        for _ in 0..params.k1 {
+            forbidden.push(-cur.inverse().unwrap());
+            cur *= beta2;
+        }
+        for &eps in &forbidden {
+            assert!(is_forbidden_eps(eps, beta, params.k1));
+        }
+        let mut rng = StdRng::seed_from_u64(0xE4C0_0002);
+        for _ in 0..64 {
+            let cand = Fr::rand(&mut rng);
+            assert_eq!(
+                is_forbidden_eps(cand, beta, params.k1),
+                forbidden.contains(&cand)
+            );
+        }
+    }
+
+    #[test]
+    fn sample_valid_sparse_preserves_exact_rng_stream() {
+        let params = Params::toy_bn254();
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+        rel.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
+        rel.gates[0].linear = vec![(3, Fr::one())];
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        let sparse_qap = SparseQap::new(&params, pts).unwrap();
+        let pp = SparsePublicParams::setup(params.clone(), rel, sparse_qap).unwrap();
+
+        let reference_sample = |pp: &SparsePublicParams, rng: &mut StdRng| -> Coins {
+            let p = &pp.params;
+            let all_pts = &pp.qap.all_pts;
+            let y: Vec<Fr> = (0..=p.n_vars).map(|_| Fr::rand(rng)).collect();
+            let search = SearchSample::random(p, rng);
+            let sample_nonzero = |rng: &mut StdRng| -> Fr {
+                loop {
+                    let v = Fr::rand(rng);
+                    if !v.is_zero() {
+                        return v;
+                    }
+                }
+            };
+            let tau = loop {
+                let cand = Fr::rand(rng);
+                if !all_pts.contains(&cand) {
+                    break cand;
+                }
+            };
+            let beta2 = pp.beta.square();
+            let mut forbidden_eps = Vec::with_capacity(p.k1 + 1);
+            forbidden_eps.push(Fr::zero());
+            let mut cur = Fr::one();
+            for _ in 0..p.k1 {
+                forbidden_eps.push(-cur.inverse().expect("beta != 0"));
+                cur *= beta2;
+            }
+            let eps = loop {
+                let cand = Fr::rand(rng);
+                if !forbidden_eps.contains(&cand) {
+                    break cand;
+                }
+            };
+            Coins {
+                y,
+                search,
+                s: ScalarCoins {
+                    tau,
+                    om12: Fr::rand(rng),
+                    om22: sample_nonzero(rng),
+                    zeta: sample_nonzero(rng),
+                    zeta_p: sample_nonzero(rng),
+                    zeta4: sample_nonzero(rng),
+                    pi: sample_nonzero(rng),
+                    b_e: sample_nonzero(rng),
+                    b_o: sample_nonzero(rng),
+                    b_v: sample_nonzero(rng),
+                    c1: sample_nonzero(rng),
+                    c2: sample_nonzero(rng),
+                    c3: sample_nonzero(rng),
+                    u: sample_nonzero(rng),
+                    alpha: sample_nonzero(rng),
+                    eps,
+                },
+            }
+        };
+
+        let mut rng_fast = StdRng::seed_from_u64(0x5EED_CAFE);
+        let mut rng_ref = StdRng::seed_from_u64(0x5EED_CAFE);
+        let fast = Coins::sample_valid_sparse(&pp, &mut rng_fast);
+        let expected = reference_sample(&pp, &mut rng_ref);
+
+        assert_eq!(fast.y, expected.y);
+        assert_eq!(fast.search.w0, expected.search.w0);
+        assert_eq!(fast.search.w, expected.search.w);
+        assert_eq!(fast.s.tau, expected.s.tau);
+        assert_eq!(fast.s.om12, expected.s.om12);
+        assert_eq!(fast.s.om22, expected.s.om22);
+        assert_eq!(fast.s.zeta, expected.s.zeta);
+        assert_eq!(fast.s.zeta_p, expected.s.zeta_p);
+        assert_eq!(fast.s.zeta4, expected.s.zeta4);
+        assert_eq!(fast.s.pi, expected.s.pi);
+        assert_eq!(fast.s.b_e, expected.s.b_e);
+        assert_eq!(fast.s.b_o, expected.s.b_o);
+        assert_eq!(fast.s.b_v, expected.s.b_v);
+        assert_eq!(fast.s.c1, expected.s.c1);
+        assert_eq!(fast.s.c2, expected.s.c2);
+        assert_eq!(fast.s.c3, expected.s.c3);
+        assert_eq!(fast.s.u, expected.s.u);
+        assert_eq!(fast.s.alpha, expected.s.alpha);
+        assert_eq!(fast.s.eps, expected.s.eps);
+        // Subsequent RNG draw must also match
+        assert_eq!(Fr::rand(&mut rng_fast), Fr::rand(&mut rng_ref));
+        fast.check_valid_sparse(&pp).unwrap();
+    }
 }

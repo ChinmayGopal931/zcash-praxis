@@ -7,9 +7,14 @@
 //! - `Zcash/Circuits/Sinsemilla/Merkle.lean`
 //! - `Zcash/Circuits/Action/Spec.lean`
 
-use ff::PrimeField;
+use std::sync::OnceLock;
+
+use ff::{Field, PrimeField};
 use group::Group;
-use pasta_curves::{arithmetic::CurveAffine, pallas};
+use pasta_curves::{
+    arithmetic::{CurveAffine, CurveExt},
+    pallas,
+};
 
 use crate::ironwood_crypto::{
     commit_ivk_r, extract_p, fp_from_raw, ivk_q, merkle_q, note_commit_r, note_q,
@@ -20,18 +25,32 @@ use crate::types::MERKLE_DEPTH;
 /// Bit width of each Sinsemilla chunk (`K = 10`, `2^K = 1024`).
 pub const SINSEMILLA_K: usize = 10;
 
+fn sinsemilla_s_table() -> &'static [pallas::Affine; 1024] {
+    static TABLE: OnceLock<[pallas::Affine; 1024]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|m| {
+            let [x_limbs, y_limbs] = SINSEMILLA_S_RAW[m];
+            let x = fp_from_raw(x_limbs);
+            let y = fp_from_raw(y_limbs);
+            let aff = pallas::Affine::from_xy(x, y);
+            assert!(
+                bool::from(aff.is_some()),
+                "Sinsemilla generator must lie on Pallas"
+            );
+            aff.unwrap()
+        })
+    })
+}
+
+/// Return a cached affine reference to the `m`-th deployed Sinsemilla generator `S(m)` (`m < 1024`).
+pub fn sinsemilla_s_affine(m: u16) -> &'static pallas::Affine {
+    assert!((m as usize) < 1024, "Sinsemilla chunk must be < 1024");
+    &sinsemilla_s_table()[m as usize]
+}
+
 /// Return the `m`-th deployed Sinsemilla generator `S(m)` for `m < 1024`.
 pub fn sinsemilla_s(m: u16) -> pallas::Point {
-    assert!((m as usize) < 1024, "Sinsemilla chunk must be < 1024");
-    let [x_limbs, y_limbs] = SINSEMILLA_S_RAW[m as usize];
-    let x = fp_from_raw(x_limbs);
-    let y = fp_from_raw(y_limbs);
-    let aff = pallas::Affine::from_xy(x, y);
-    assert!(
-        bool::from(aff.is_some()),
-        "Sinsemilla generator must lie on Pallas"
-    );
-    pallas::Point::from(aff.unwrap())
+    pallas::Point::from(*sinsemilla_s_affine(m))
 }
 
 /// Extract affine coordinates `(x, y)` of a non-identity `pallas::Point`, or `None` for identity.
@@ -50,9 +69,30 @@ pub fn affine_coords(pt: &pallas::Point) -> Option<(pallas::Base, pallas::Base)>
 /// returns `None` (`⊥`) whenever either operand is the group identity or `a.x == b.x`
 /// (equal or opposite points); otherwise returns `Some(a + b)`.
 pub fn incomplete_add(a: &pallas::Point, b: &pallas::Point) -> Option<pallas::Point> {
-    let (ax, _) = affine_coords(a)?;
-    let (bx, _) = affine_coords(b)?;
-    if ax == bx {
+    let (ax, _, az) = a.jacobian_coordinates();
+    let (bx, _, bz) = b.jacobian_coordinates();
+    if bool::from(az.is_zero()) || bool::from(bz.is_zero()) {
+        return None;
+    }
+    let az_sq = az.square();
+    let bz_sq = bz.square();
+    if ax * bz_sq == bx * az_sq {
+        return None;
+    }
+    Some(*a + *b)
+}
+
+fn incomplete_add_affine_rhs(a: &pallas::Point, b: &pallas::Affine) -> Option<pallas::Point> {
+    let (ax, _, az) = a.jacobian_coordinates();
+    if bool::from(az.is_zero()) {
+        return None;
+    }
+    let b_coords = b.coordinates();
+    if !bool::from(b_coords.is_some()) {
+        return None;
+    }
+    let bx = *b_coords.unwrap().x();
+    if ax == bx * az.square() {
         return None;
     }
     Some(*a + *b)
@@ -60,8 +100,8 @@ pub fn incomplete_add(a: &pallas::Point, b: &pallas::Point) -> Option<pallas::Po
 
 /// One Sinsemilla chunk step: `(acc ⸭ S(m)) ⸭ acc` (`Point.doubleAndAdd` in `Sinsemilla.lean`).
 pub fn sinsemilla_step(acc: &pallas::Point, m: u16) -> Option<pallas::Point> {
-    let sm = sinsemilla_s(m);
-    let t = incomplete_add(acc, &sm)?;
+    let sm = sinsemilla_s_affine(m);
+    let t = incomplete_add_affine_rhs(acc, sm)?;
     incomplete_add(&t, acc)
 }
 
@@ -239,6 +279,7 @@ pub fn compute_merkle_root(
 mod tests {
     use super::*;
     use ff::Field;
+    use group::prime::PrimeCurveAffine;
 
     #[test]
     fn all_1024_sinsemilla_generators_decode_on_pallas() {
@@ -258,6 +299,99 @@ mod tests {
         assert!(incomplete_add(&p, &(-p)).is_none());
         let sum = incomplete_add(&p, &q).expect("distinct x must succeed");
         assert_eq!(sum, p + q);
+    }
+
+    #[test]
+    fn jacobian_incomplete_add_and_sinsemilla_step_match_affine_reference() {
+        fn affine_incomplete_add_ref(a: &pallas::Point, b: &pallas::Point) -> Option<pallas::Point> {
+            let (ax, _) = affine_coords(a)?;
+            let (bx, _) = affine_coords(b)?;
+            if ax == bx {
+                return None;
+            }
+            Some(*a + *b)
+        }
+
+        fn affine_sinsemilla_step_ref(acc: &pallas::Point, m: u16) -> Option<pallas::Point> {
+            let sm = sinsemilla_s(m);
+            let t = affine_incomplete_add_ref(acc, &sm)?;
+            affine_incomplete_add_ref(&t, acc)
+        }
+
+        let p = sinsemilla_s(0);
+        let q = sinsemilla_s(1);
+        // Non-Z=1 projective points (Z != 0, Z != 1)
+        let p3 = p * pallas::Scalar::from(3u64);
+        let q5 = q * pallas::Scalar::from(5u64);
+        let (_, _, p3_z) = p3.jacobian_coordinates();
+        let (_, _, q5_z) = q5.jacobian_coordinates();
+        assert_ne!(p3_z, pallas::Base::ZERO);
+        assert_ne!(p3_z, pallas::Base::ONE);
+        assert_ne!(q5_z, pallas::Base::ZERO);
+        assert_ne!(q5_z, pallas::Base::ONE);
+
+        // Identity, doubling (p * 3), negation (-(p * 3)), and non-Z=1 additions
+        let id = pallas::Point::identity();
+        let cases = [
+            (id, p3),
+            (p3, id),
+            (id, id),
+            (p3, p3),
+            (p3, -p3),
+            (p3, q5),
+            (q5, p3),
+            (p3 + q5, p3 - q5),
+        ];
+        for (a, b) in cases {
+            assert_eq!(incomplete_add(&a, &b), affine_incomplete_add_ref(&a, &b));
+        }
+
+        // Mixed Jacobian + Affine LHS/RHS edge cases
+        let sm = sinsemilla_s_affine(7);
+        let sm_pt = sinsemilla_s(7);
+        let neg_sm_aff = -(*sm);
+        // Construct a projective (Z != 1) point with exact same affine x as S(7):
+        // Note: sm_pt + q5 - q5 has non-trivial projective Z coordinates.
+        let sm_proj = (sm_pt + q5) - q5;
+        let (_, _, sm_proj_z) = sm_proj.jacobian_coordinates();
+        assert_ne!(sm_proj_z, pallas::Base::ONE);
+
+        assert_eq!(
+            incomplete_add_affine_rhs(&id, sm),
+            affine_incomplete_add_ref(&id, &sm_pt)
+        );
+        assert_eq!(
+            incomplete_add_affine_rhs(&p3, &pallas::Affine::identity()),
+            None
+        );
+        assert_eq!(
+            incomplete_add_affine_rhs(&sm_proj, sm),
+            affine_incomplete_add_ref(&sm_proj, &sm_pt)
+        );
+        assert_eq!(
+            incomplete_add_affine_rhs(&sm_proj, &neg_sm_aff),
+            affine_incomplete_add_ref(&sm_proj, &(-sm_pt))
+        );
+        assert_eq!(
+            incomplete_add_affine_rhs(&p3, sm),
+            affine_incomplete_add_ref(&p3, &sm_pt)
+        );
+
+        // sinsemilla_step parity on identity, collision, and non-Z=1 accumulators
+        for m in [0u16, 7, 512, 1023] {
+            assert_eq!(sinsemilla_step(&id, m), affine_sinsemilla_step_ref(&id, m));
+            assert_eq!(sinsemilla_step(&p3, m), affine_sinsemilla_step_ref(&p3, m));
+            assert_eq!(sinsemilla_step(&q5, m), affine_sinsemilla_step_ref(&q5, m));
+            let s_m = sinsemilla_s(m);
+            assert_eq!(
+                sinsemilla_step(&s_m, m),
+                affine_sinsemilla_step_ref(&s_m, m)
+            );
+            assert_eq!(
+                sinsemilla_step(&(-s_m), m),
+                affine_sinsemilla_step_ref(&(-s_m), m)
+            );
+        }
     }
 
     #[test]
