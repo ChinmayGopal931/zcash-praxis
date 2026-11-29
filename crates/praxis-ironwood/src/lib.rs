@@ -7,12 +7,14 @@ pub mod bn254_verifier;
 pub mod compiler;
 pub mod envelope;
 pub mod groth16_bridge;
+pub mod groth16_fused;
 pub mod groth16_pairing;
 pub mod ironwood_crypto;
 pub mod mq_commit;
 pub mod poseidon_constants;
 pub mod sinsemilla;
 pub mod sinsemilla_generators;
+pub mod trustless_circuit;
 pub mod types;
 pub mod usecases;
 
@@ -29,6 +31,7 @@ pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,
     prove_full_ironwood_action_groth16, prove_ironwood_action_groth16,
 };
+pub use groth16_fused::{SymFq, compile_fused_groth16_pairing_verifier};
 pub use groth16_pairing::{
     FullGroth16VerifierMetrics, Groth16PairingWitness, NonNativeFq12Var, affine_miller_loop,
     compile_full_groth16_pairing_verifier,
@@ -46,6 +49,12 @@ pub use sinsemilla::{
     SINSEMILLA_K, commit_ivk, commit_ivk_chunks, compute_merkle_root, incomplete_add,
     merkle_chunks, merkle_crh, note_commit, note_commit_chunks, sinsemilla_hash,
     sinsemilla_hash_to_point, sinsemilla_s, sinsemilla_step,
+};
+pub use trustless_circuit::{
+    TrustlessIronwoodPayCircuit, TrustlessIronwoodSwapCircuit, finalized_block_header_digest,
+    merchant_pallas_addr_digest, poseidon_bn254_hash_2, poseidon_bn254_hash_4,
+    poseidon_bn254_merkle_root_32, poseidon_bn254_permute, prove_trustless_ironwood_pay,
+    prove_trustless_ironwood_swap, trustless_note_leaf,
 };
 pub use types::{
     IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH,

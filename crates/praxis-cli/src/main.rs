@@ -23,10 +23,12 @@ use praxis_core::{
 use praxis_ironwood::{
     BooleanRelationBuilder, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
     IronwoodActionPublic, IronwoodActionPublicJson, PayToDecryptReceipt, PayToDecryptReceiptJson,
-    claim_atomic_swap, compile_full_groth16_pairing_verifier, compute_pay_auth_digest,
-    compute_swap_lock_digest, decrypt_pay_to_decrypt, derive_swap_secret, encrypt_atomic_swap,
-    encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex, pallas_point_from_hex,
-    pallas_point_to_hex, prove_full_ironwood_action_groth16, sample_merchant_payment,
+    claim_atomic_swap, compile_full_groth16_pairing_verifier,
+    compile_fused_groth16_pairing_verifier, compute_pay_auth_digest, compute_swap_lock_digest,
+    decrypt_pay_to_decrypt, derive_swap_secret, encrypt_atomic_swap, encrypt_pay_to_decrypt,
+    mq_digest_from_hex, mq_digest_to_hex, pallas_point_from_hex, pallas_point_to_hex,
+    prove_full_ironwood_action_groth16, prove_trustless_ironwood_pay,
+    prove_trustless_ironwood_swap, sample_merchant_payment,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,9 @@ CORE COMMANDS:
     ironwood-verify          Verify a complete Zcash Ironwood (NU6.3) ActionSpec witness
     groth16-compile          Prove an Ironwood Action in BN254 Groth16 and compile the full
                              optimal Ate pairing verifier into a Praxis Boolean Relation
+    groth16-fused            Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
+                             in BN254 Groth16 (depth-32 Poseidon Merkle + block finality),
+                             and benchmark fused vs. unfused Groth16 Praxis compilation
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
@@ -237,6 +242,113 @@ fn cmd_groth16_compile() -> Result<(), String> {
     println!("  Compile + witness time     : {:.2?}", t_compile);
     println!("  Honest witness check       : PASS");
     println!("  1-bit witness tamper check : PASS (rejected)");
+    Ok(())
+}
+
+fn cmd_groth16_fused() -> Result<(), String> {
+    let mut rng = StdRng::seed_from_u64(0xF05E_2026);
+    let g = pallas::Point::generator();
+    let merchant_gd = g * pallas::Scalar::from(123u64);
+    let merchant_pkd = merchant_gd * pallas::Scalar::from(456u64);
+
+    // 1. Trustless Pay-to-Decrypt Groth16 proof (in-circuit depth-32 Merkle + v_new >= min_price + block finality)
+    let t0 = Instant::now();
+    let (pay_pub, pay_wit) =
+        sample_merchant_payment(9001, 100_000_000, 75_000_000, merchant_gd, merchant_pkd)?;
+    let (_pk, pay_pkg, blk_pay) = prove_trustless_ironwood_pay(
+        pay_pub,
+        &pay_wit,
+        &merchant_gd,
+        &merchant_pkd,
+        50_000_000,
+        Fr::from(0xAAAA_BBBBu64),
+        2_950_000,
+        Fr::from(0xCCCC_DDDDu64),
+        Fr::from(42u64),
+        &mut rng,
+    )
+    .map_err(|e| format!("trustless pay Groth16 prove failed: {e}"))?;
+    if !pay_pkg.verify().map_err(|e| format!("verify error: {e}"))? {
+        return Err("trustless pay Groth16 proof failed verification".into());
+    }
+    let dt_pay_prove = t0.elapsed();
+
+    // 2. Trustless Post-Finality Atomic Swap Groth16 proof
+    let t1 = Instant::now();
+    let swap_wit = FullIronwoodActionWitness::sample(777, 100_000_000, 99_990_000, true);
+    let swap_pub = swap_wit
+        .derive_public(true, true)
+        .ok_or_else(|| "failed to derive swap public inputs".to_string())?;
+    let (_pk2, swap_pkg, blk_swap) = prove_trustless_ironwood_swap(
+        swap_pub,
+        &swap_wit,
+        Fr::from(0x1111_2222u64),
+        2_950_100,
+        2_950_000,
+        Fr::from(0x3333_4444u64),
+        Fr::from(999u64),
+        &mut rng,
+    )
+    .map_err(|e| format!("trustless swap Groth16 prove failed: {e}"))?;
+    if !swap_pkg
+        .verify()
+        .map_err(|e| format!("verify error: {e}"))?
+    {
+        return Err("trustless swap Groth16 proof failed verification".into());
+    }
+    let dt_swap_prove = t1.elapsed();
+
+    // 3. Compile the trustless Pay-to-Decrypt Groth16 verifier with FUSED symbolic-limb CRT compiler
+    let t2 = Instant::now();
+    let (fused_rel, fused_wit, fused_m) = compile_fused_groth16_pairing_verifier(&pay_pkg)
+        .map_err(|e| format!("fused Groth16 compile failed: {e}"))?;
+    let dt_fused = t2.elapsed();
+    if !fused_rel.is_witness(&fused_wit) {
+        return Err("fused Groth16 pairing verifier rejected honest witness".into());
+    }
+    let mut bad_wit = fused_wit;
+    bad_wit[1] = Fr::from(1u64) - bad_wit[1];
+    if fused_rel.is_witness(&bad_wit) {
+        return Err("fused verifier accepted tampered witness".into());
+    }
+
+    // 4. Compare against unfused baseline
+    let t3 = Instant::now();
+    let (_base_rel, _base_wit, base_m) = compile_full_groth16_pairing_verifier(&pay_pkg)
+        .map_err(|e| format!("unfused Groth16 compile failed: {e}"))?;
+    let dt_base = t3.elapsed();
+
+    let var_ratio = (base_m.num_vars as f64) / (fused_m.num_vars as f64);
+    let gate_ratio = (base_m.num_gates as f64) / (fused_m.num_gates as f64);
+
+    println!(
+        "=== Trustless Architecture A: In-Circuit Ironwood Groth16 + Fused Pairing Verifier ==="
+    );
+    println!(
+        "  Trustless Pay Groth16    : PASS ({:.2?}, depth-32 Merkle + v_new>=50M + block {})",
+        dt_pay_prove, blk_pay
+    );
+    println!(
+        "  Trustless Swap Groth16   : PASS ({:.2?}, depth-32 nf inclusion + height>=2950000 + block {})",
+        dt_swap_prove, blk_swap
+    );
+    println!();
+    println!("=== BN254 Groth16 Optimal Ate Verifier -> Praxis Relation Comparison ===");
+    println!(
+        "  Unfused baseline         : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
+        base_m.num_vars, base_m.num_gates, base_m.max_products_per_gate, dt_base
+    );
+    println!(
+        "  Fused symbolic-limb CRT  : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
+        fused_m.num_vars, fused_m.num_gates, fused_m.max_products_per_gate, dt_fused
+    );
+    println!(
+        "  Compression achieved     : {:.1}x fewer vars, {:.1}x fewer gates (fits U=2048: {})",
+        var_ratio,
+        gate_ratio,
+        fused_m.max_products_per_gate <= 2047
+    );
+    println!("  Honest + 1-bit tamper    : PASS");
     Ok(())
 }
 
@@ -847,6 +959,7 @@ fn main() -> ExitCode {
         "params-info" => cmd_params_info(),
         "ironwood-verify" => cmd_ironwood_verify(),
         "groth16-compile" => cmd_groth16_compile(),
+        "groth16-fused" => cmd_groth16_fused(),
         "demo-we" => {
             let mut out_path = None;
             while let Some(arg) = args.next() {

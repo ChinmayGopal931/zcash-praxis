@@ -125,7 +125,7 @@ pub struct AffineLine {
     pub mu: Fq2,
 }
 
-fn affine_double_g2(t: G2Affine) -> (G2Affine, AffineLine) {
+pub(crate) fn affine_double_g2(t: G2Affine) -> (G2Affine, AffineLine) {
     let lambda = (t.x.square() * Fq2::from(3u64)) * (t.y.double()).inverse().unwrap();
     let mu = t.y - lambda * t.x;
     let x3 = lambda.square() - t.x.double();
@@ -133,7 +133,7 @@ fn affine_double_g2(t: G2Affine) -> (G2Affine, AffineLine) {
     (G2Affine::new_unchecked(x3, y3), AffineLine { lambda, mu })
 }
 
-fn affine_add_g2(t: G2Affine, q: G2Affine) -> (G2Affine, AffineLine) {
+pub(crate) fn affine_add_g2(t: G2Affine, q: G2Affine) -> (G2Affine, AffineLine) {
     let lambda = (q.y - t.y) * (q.x - t.x).inverse().unwrap();
     let mu = t.y - lambda * t.x;
     let x3 = lambda.square() - t.x - q.x;

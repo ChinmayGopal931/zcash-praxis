@@ -38,5 +38,6 @@ jobs:
           cargo run --release --bin zcash-praxis -- params-info
           cargo run --release --bin zcash-praxis -- ironwood-verify
           cargo run --release --bin zcash-praxis -- groth16-compile
+          cargo run --release --bin zcash-praxis -- groth16-fused
           cargo run --release --bin zcash-praxis -- demo-we
           cargo run --release --bin zcash-praxis -- demo-usecases

@@ -140,7 +140,7 @@ impl NonNativeFqVar {
     }
 
     /// Build the sparse linear form `∑_{i} 2^i * limb[idx][i]` in `Fr`.
-    fn limb_form(&self, idx: usize) -> Vec<(usize, Fr)> {
+    pub(crate) fn limb_form(&self, idx: usize) -> Vec<(usize, Fr)> {
         let mut out = Vec::with_capacity(self.limbs[idx].len());
         let mut pow = Fr::one();
         let two = Fr::from(2u64);
@@ -152,7 +152,7 @@ impl NonNativeFqVar {
     }
 
     /// Build the full sparse linear form `∑_{l=0}^3 2^(64*l) * limb_form(l)` in `Fr`.
-    fn full_form(&self) -> Vec<(usize, Fr)> {
+    pub(crate) fn full_form(&self) -> Vec<(usize, Fr)> {
         let mut out = Vec::with_capacity(254);
         let mut pow = Fr::one();
         let two = Fr::from(2u64);
