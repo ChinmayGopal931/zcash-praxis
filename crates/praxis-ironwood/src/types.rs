@@ -3,6 +3,7 @@ use ark_ff::PrimeField;
 use ff::PrimeField as FfPrimeField;
 use group::GroupEncoding;
 use pasta_curves::pallas;
+use serde::{Deserialize, Serialize};
 
 /// Ironwood / Orchard Merkle tree depth (`Zcash.Circuits.Specs.merkleDepth`).
 pub const MERKLE_DEPTH: usize = 32;
@@ -73,4 +74,134 @@ pub fn pallas_base_to_bn254_digest(x: &pallas::Base) -> Bn254Fr {
     h.update(b"zcash-praxis/ironwood/pallas-fp/v1");
     h.update(x.to_repr().as_ref());
     Bn254Fr::from_le_bytes_mod_order(h.finalize().as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Zcash RPC (`zcashd` / `zebra` `getrawtransaction`) Orchard/Ironwood JSON import
+// ---------------------------------------------------------------------------
+
+/// `orchard.flags` object from `zcashd` / `zebra` `getrawtransaction` verbose JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZcashRpcOrchardFlags {
+    #[serde(rename = "enableSpends")]
+    pub enable_spends: bool,
+    #[serde(rename = "enableOutputs")]
+    pub enable_outputs: bool,
+}
+
+/// Single action entry in `orchard.actions[]` from `zcashd` / `zebra` `getrawtransaction` JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZcashRpcOrchardAction {
+    /// Net value commitment `cv` (32-byte compressed Pallas point, hex).
+    pub cv: String,
+    /// Revealed nullifier `nf` (32-byte little-endian Pallas `Fp`, hex).
+    pub nullifier: String,
+    /// Randomized spend validating key `rk` (32-byte compressed Pallas point, hex).
+    pub rk: String,
+    /// Extracted note commitment `cm_x` (32-byte little-endian Pallas `Fp`, hex).
+    pub cmx: String,
+}
+
+/// `orchard` bundle object from `zcashd` / `zebra` `getrawtransaction` JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZcashRpcOrchardBundle {
+    pub anchor: String,
+    pub flags: ZcashRpcOrchardFlags,
+    pub actions: Vec<ZcashRpcOrchardAction>,
+}
+
+fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
+    let trimmed = s.strip_prefix("0x").unwrap_or(s);
+    if trimmed.len() != 64 {
+        return Err(format!("expected 64 hex chars, got {}", trimmed.len()));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[2 * i..2 * i + 2], 16)
+            .map_err(|e| format!("invalid hex byte at {i}: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+impl IronwoodActionPublic {
+    /// Parse an [`IronwoodActionPublic`] directly from a `zcashd` / `zebra` `orchard` RPC
+    /// bundle JSON object at `action_index`.
+    pub fn from_zcash_rpc_bundle(
+        bundle: &ZcashRpcOrchardBundle,
+        action_index: usize,
+    ) -> Result<Self, String> {
+        let act = bundle
+            .actions
+            .get(action_index)
+            .ok_or_else(|| format!("action_index {action_index} out of bounds"))?;
+        let rt_bytes = hex_decode_32(&bundle.anchor)?;
+        let cv_bytes = hex_decode_32(&act.cv)?;
+        let nf_bytes = hex_decode_32(&act.nullifier)?;
+        let rk_bytes = hex_decode_32(&act.rk)?;
+        let cmx_bytes = hex_decode_32(&act.cmx)?;
+
+        let rt = Option::<pallas::Base>::from(pallas::Base::from_repr(rt_bytes))
+            .ok_or_else(|| "non-canonical anchor Pallas Fp".to_string())?;
+        let cv_net = Option::<pallas::Point>::from(pallas::Point::from_bytes(&cv_bytes))
+            .ok_or_else(|| "invalid compressed Pallas point for cv".to_string())?;
+        let nf_old = Option::<pallas::Base>::from(pallas::Base::from_repr(nf_bytes))
+            .ok_or_else(|| "non-canonical nullifier Pallas Fp".to_string())?;
+        let rk = Option::<pallas::Point>::from(pallas::Point::from_bytes(&rk_bytes))
+            .ok_or_else(|| "invalid compressed Pallas point for rk".to_string())?;
+        let cm_x = Option::<pallas::Base>::from(pallas::Base::from_repr(cmx_bytes))
+            .ok_or_else(|| "non-canonical cmx Pallas Fp".to_string())?;
+
+        Ok(Self {
+            rt,
+            cv_net,
+            nf_old,
+            rk,
+            cm_x,
+            enable_spends: bundle.flags.enable_spends,
+            enable_outputs: bundle.flags.enable_outputs,
+        })
+    }
+
+    /// Export this [`IronwoodActionPublic`] as a single-action `zcashd` / `zebra` RPC bundle JSON.
+    pub fn to_zcash_rpc_bundle(&self) -> ZcashRpcOrchardBundle {
+        ZcashRpcOrchardBundle {
+            anchor: hex_encode_bytes(self.rt.to_repr().as_ref()),
+            flags: ZcashRpcOrchardFlags {
+                enable_spends: self.enable_spends,
+                enable_outputs: self.enable_outputs,
+            },
+            actions: vec![ZcashRpcOrchardAction {
+                cv: hex_encode_bytes(self.cv_net.to_bytes().as_ref()),
+                nullifier: hex_encode_bytes(self.nf_old.to_repr().as_ref()),
+                rk: hex_encode_bytes(self.rk.to_bytes().as_ref()),
+                cmx: hex_encode_bytes(self.cm_x.to_repr().as_ref()),
+            }],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ironwood_crypto::FullIronwoodActionWitness;
+
+    #[test]
+    fn zcash_rpc_orchard_bundle_json_roundtrips_exactly() {
+        let wit = FullIronwoodActionWitness::sample(4242, 120_000_000, 45_000_000, true);
+        let orig = wit.derive_public(true, true).unwrap();
+        let rpc_bundle = orig.to_zcash_rpc_bundle();
+        let json = serde_json::to_string(&rpc_bundle).unwrap();
+        let parsed_bundle: ZcashRpcOrchardBundle = serde_json::from_str(&json).unwrap();
+        let decoded = IronwoodActionPublic::from_zcash_rpc_bundle(&parsed_bundle, 0).unwrap();
+        assert_eq!(decoded, orig);
+    }
 }

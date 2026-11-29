@@ -27,8 +27,9 @@ use praxis_ironwood::{
     claim_atomic_swap, compile_full_groth16_pairing_verifier,
     compile_fused_groth16_pairing_verifier, compile_native_2chain_groth16_in_params_main,
     compute_pay_auth_digest, compute_swap_lock_digest, decrypt_pay_to_decrypt, derive_swap_secret,
-    encrypt_atomic_swap, encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex,
-    pallas_point_from_hex, pallas_point_to_hex, prove_full_ironwood_action_groth16,
+    encrypt_atomic_swap, encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex, note_q,
+    pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
+    prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
     prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, sample_merchant_payment,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
@@ -50,6 +51,9 @@ CORE COMMANDS:
     groth16-fused            Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
                              in BN254 Groth16 (depth-32 Poseidon Merkle + block finality),
                              and benchmark unfused vs. 3x90-bit fused vs. Params.main 2-chain
+    pallas-groth16           Prove authentic Zcash Ironwood Pallas P128Pow5T3 Poseidon &
+                             Sinsemilla doubleAndAdd INSIDE BN254 Groth16 (non-native Fp),
+                             verify Zcash RPC JSON roundtrip, and compile to Praxis Relation
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
                              GT ops/sec, and Params.main Groth16 verifier fit on this CPU
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
@@ -492,6 +496,68 @@ fn cmd_bench() -> Result<(), String> {
     println!(
         "  Params.main Kangaroo   : ~{:.2e} GT ops (~{:.1} CPU-hours on this machine; ~minutes on GPU)",
         expected_main_ops, est_cpu_hours
+    );
+    Ok(())
+}
+
+fn cmd_pallas_groth16() -> Result<(), String> {
+    let mut rng = StdRng::seed_from_u64(0x9A11_A502);
+    let wit = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+    let action_pub = wit
+        .derive_public(true, true)
+        .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
+
+    // Verify zcashd/zebra RPC Orchard JSON roundtrip
+    let rpc_json = serde_json::to_string(&action_pub.to_zcash_rpc_bundle())
+        .map_err(|e| format!("rpc json serialize: {e}"))?;
+    let rpc_parsed = serde_json::from_str(&rpc_json).map_err(|e| format!("rpc json parse: {e}"))?;
+    let decoded = IronwoodActionPublic::from_zcash_rpc_bundle(&rpc_parsed, 0)?;
+    if decoded != action_pub {
+        return Err("Zcash RPC Orchard JSON roundtrip mismatch".into());
+    }
+
+    let t0 = Instant::now();
+    let (_pk, pkg, m) = prove_ironwood_pallas_in_groth16(
+        action_pub,
+        wit.nk,
+        wit.rho_old,
+        wit.psi_old,
+        note_q(),
+        421,
+        &mut rng,
+    )
+    .map_err(|e| format!("non-native Pallas-in-BN254 Groth16 failed: {e}"))?;
+    if !pkg.verify().map_err(|e| format!("verify error: {e}"))? {
+        return Err("non-native Pallas-in-BN254 Groth16 proof did not verify".into());
+    }
+    let dt_g16 = t0.elapsed();
+
+    let t1 = Instant::now();
+    let (rel, praxis_wit, pm) = compile_fused_groth16_pairing_verifier(&pkg)
+        .map_err(|e| format!("fused Praxis compile failed: {e}"))?;
+    if !rel.is_witness(&praxis_wit) {
+        return Err("fused Praxis relation rejected Pallas-in-BN254 Groth16 witness".into());
+    }
+    let dt_praxis = t1.elapsed();
+
+    println!("=== Authentic Zcash Ironwood Pallas Crypto INSIDE BN254 Groth16 ===");
+    println!("  Zcash RPC JSON import  : PASS ({} bytes)", rpc_json.len());
+    println!("  Emulated field         : Pallas Fp (p = 0x4000...0001) inside BN254 Fr R1CS");
+    println!("  In-circuit primitives  : P128Pow5T3 Poseidon2(nk, rho) + psi,");
+    println!("                           Pallas y^2 = x^3 + 5, Sinsemilla (acc ⸭ S(421)) ⸭ acc");
+    println!("  R1CS constraints       : {}", m.num_r1cs_constraints);
+    println!(
+        "  PRF_nf + psi (Pallas)  : {}",
+        pallas_base_to_hex(&m.prf_plus_psi_pallas)
+    );
+    println!(
+        "  Sinsemilla x (Pallas)  : {}",
+        pallas_base_to_hex(&m.sinsemilla_next_x_pallas)
+    );
+    println!("  BN254 Groth16 prove+vfy: PASS ({:.2?})", dt_g16);
+    println!(
+        "  Fused Praxis compile   : PASS ({} vars, {} gates, {:.2?})",
+        pm.num_vars, pm.num_gates, dt_praxis
     );
     Ok(())
 }
@@ -1104,6 +1170,7 @@ fn main() -> ExitCode {
         "ironwood-verify" => cmd_ironwood_verify(),
         "groth16-compile" => cmd_groth16_compile(),
         "groth16-fused" => cmd_groth16_fused(),
+        "pallas-groth16" => cmd_pallas_groth16(),
         "bench" => cmd_bench(),
         "demo-we" => {
             let mut out_path = None;

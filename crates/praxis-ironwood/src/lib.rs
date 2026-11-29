@@ -12,6 +12,7 @@ pub mod groth16_fused;
 pub mod groth16_pairing;
 pub mod ironwood_crypto;
 pub mod mq_commit;
+pub mod pallas_in_groth16;
 pub mod poseidon_constants;
 pub mod sinsemilla;
 pub mod sinsemilla_generators;
@@ -49,6 +50,11 @@ pub use mq_commit::{
     MQ_NUM_EQUATIONS, MQ_PRODUCTS_PER_GATE, bytes16_to_bits, fr_from_hex, fr_to_hex,
     mq_commit_enforce, mq_commit_eval, mq_digest_from_hex, mq_digest_to_hex,
 };
+pub use pallas_in_groth16::{
+    IronwoodPallasInGroth16Circuit, PallasFpArk, PallasFpVar, PallasInGroth16Metrics,
+    PallasPointVar, ironwood_poseidon_hash_2_var, pallas_ark_from_raw, pallas_ark_to_bn254_halves,
+    pallas_ark_to_pasta, pasta_to_pallas_ark, prove_ironwood_pallas_in_groth16,
+};
 pub use sinsemilla::{
     SINSEMILLA_K, commit_ivk, commit_ivk_chunks, compute_merkle_root, incomplete_add,
     merkle_chunks, merkle_crh, note_commit, note_commit_chunks, sinsemilla_hash,
@@ -61,8 +67,8 @@ pub use trustless_circuit::{
     prove_trustless_ironwood_swap, trustless_note_leaf,
 };
 pub use types::{
-    IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH,
-    pallas_base_to_bn254_digest,
+    IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH, ZcashRpcOrchardAction,
+    ZcashRpcOrchardBundle, ZcashRpcOrchardFlags, pallas_base_to_bn254_digest,
 };
 pub use usecases::{
     AtomicSwapManifest, FullIronwoodActionWitnessJson, IronwoodActionPublicJson,
