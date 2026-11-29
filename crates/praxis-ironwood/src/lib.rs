@@ -6,6 +6,7 @@
 pub mod bn254_verifier;
 pub mod compiler;
 pub mod envelope;
+pub mod groth16_2chain;
 pub mod groth16_bridge;
 pub mod groth16_fused;
 pub mod groth16_pairing;
@@ -26,6 +27,9 @@ pub use compiler::{BitVar, BooleanRelationBuilder};
 pub use envelope::{
     EnvelopePrefix, aead_decrypt, aead_encrypt, open_envelope_payload, read_envelope_prefix,
     write_envelope_prefix,
+};
+pub use groth16_2chain::{
+    Fr2, Fr6, TwoChainGroth16Metrics, compile_native_2chain_groth16_in_params_main,
 };
 pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,

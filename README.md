@@ -29,7 +29,7 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 | `praxis-ironwood::types`, `ironwood_crypto` | Deployed Ironwood Pallas bases (`NullifierK`, `ValueCommitV/R`, `SpendAuthG`, `CommitIvkR`, `NoteCommitR`, Sinsemilla `Q`s), exact `P128Pow5T3` Poseidon, `FullIronwoodActionWitness::satisfies_full_action_spec` | `zcash/ironwood/Zcash/Circuits/Action/{Spec,DeriveNullifier,RealBases}.lean`, `Poseidon/Constants.lean` |
 | `praxis-ironwood::sinsemilla`, `sinsemilla_generators` | All 1,024 deployed Pallas Sinsemilla generators `S[0..1024]`, exact incomplete addition `⸭`, `CommitIvk`, `NoteCommit`, depth-32 `MerkleCRH` | `zcash/ironwood/Zcash/Circuits/Specs/{Sinsemilla,SinsemillaGenerators}.lean`, `Sinsemilla/Merkle.lean` |
 | `praxis-ironwood::compiler`, `bn254_verifier` | `BooleanRelationBuilder` + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets | `praxis-lean/Praxis/Relation.lean` |
-| `praxis-ironwood::groth16_pairing`, `groth16_fused` | Complete BN254 Groth16 optimal Ate pairing verifier compiled into Praxis Boolean gates — both baseline Karatsuba and fused symbolic-limb high-fan-in CRT (`U = 2,048`) | Architecture A verifier |
+| `praxis-ironwood::groth16_pairing`, `groth16_fused`, `groth16_2chain` | Complete BN254 Groth16 optimal Ate pairing verifiers compiled into Praxis Boolean gates: baseline Karatsuba, 3×90-bit fused CRT (`U = 2,048`), and native-`Fr` `k = 6` 2-chain compiling strictly inside `Params::main_bn254()` | Architecture A verifier |
 | `praxis-ironwood::groth16_bridge`, `trustless_circuit` | Outer BN254 Groth16 circuits (`IronwoodActionStatementCircuit`, plus trustless `TrustlessIronwoodPayCircuit` & `TrustlessIronwoodSwapCircuit` with in-circuit depth-32 Poseidon Merkle inclusion + block finality binding) | Architecture A bridge |
 | `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope + zero-auxiliary-variable Boolean Multivariate Quadratic (`MQ`) one-way commitment native to Praxis gates | Hybrid WE layer |
 | `praxis-ironwood::usecases` | End-to-end POCs for **Use Case 1 (Shielded Atomic Swap)** and **Use Case 2 (Pay-to-Decrypt Shielded Data Marketplace)** over real BN254 pairings | Application POCs |
@@ -37,7 +37,7 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 
 ## Quickstart
 
-Run the full release test suite (34 unit & integration tests across `praxis-core` and `praxis-ironwood`):
+Run the full release test suite (36 unit & integration tests across `praxis-core` and `praxis-ironwood`):
 
 ```bash
 cargo test --workspace --release
@@ -84,6 +84,7 @@ cargo run --release --bin zcash-praxis -- params-info
 cargo run --release --bin zcash-praxis -- ironwood-verify
 cargo run --release --bin zcash-praxis -- groth16-compile
 cargo run --release --bin zcash-praxis -- groth16-fused
+cargo run --release --bin zcash-praxis -- bench
 cargo run --release --bin zcash-praxis -- demo-we
 ```
 

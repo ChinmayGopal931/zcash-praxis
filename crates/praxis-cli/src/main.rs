@@ -15,8 +15,9 @@ use ark_bn254::Fr;
 use group::Group;
 use pasta_curves::pallas;
 use praxis_core::{
-    Blake3FormOracle, Blake3Kdf, Msg, Params, Relation, RowPoints, SparsePublicParams, SparseQap,
-    decrypt_streaming_bn254, encrypt_streaming_bn254,
+    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, Msg, Params, Relation, RowPoints,
+    SparsePublicParams, SparseQap, decrypt_streaming_bn254, encrypt_streaming_bn254,
+    find_t_kangaroo_parallel,
     published::{count_g1, count_g2},
     wire_byte_len,
 };
@@ -24,11 +25,11 @@ use praxis_ironwood::{
     BooleanRelationBuilder, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
     IronwoodActionPublic, IronwoodActionPublicJson, PayToDecryptReceipt, PayToDecryptReceiptJson,
     claim_atomic_swap, compile_full_groth16_pairing_verifier,
-    compile_fused_groth16_pairing_verifier, compute_pay_auth_digest, compute_swap_lock_digest,
-    decrypt_pay_to_decrypt, derive_swap_secret, encrypt_atomic_swap, encrypt_pay_to_decrypt,
-    mq_digest_from_hex, mq_digest_to_hex, pallas_point_from_hex, pallas_point_to_hex,
-    prove_full_ironwood_action_groth16, prove_trustless_ironwood_pay,
-    prove_trustless_ironwood_swap, sample_merchant_payment,
+    compile_fused_groth16_pairing_verifier, compile_native_2chain_groth16_in_params_main,
+    compute_pay_auth_digest, compute_swap_lock_digest, decrypt_pay_to_decrypt, derive_swap_secret,
+    encrypt_atomic_swap, encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex,
+    pallas_point_from_hex, pallas_point_to_hex, prove_full_ironwood_action_groth16,
+    prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, sample_merchant_payment,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,9 @@ CORE COMMANDS:
                              optimal Ate pairing verifier into a Praxis Boolean Relation
     groth16-fused            Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
                              in BN254 Groth16 (depth-32 Poseidon Merkle + block finality),
-                             and benchmark fused vs. unfused Groth16 Praxis compilation
+                             and benchmark unfused vs. 3x90-bit fused vs. Params.main 2-chain
+    bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
+                             GT ops/sec, and Params.main Groth16 verifier fit on this CPU
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
@@ -318,12 +321,19 @@ fn cmd_groth16_fused() -> Result<(), String> {
         .map_err(|e| format!("unfused Groth16 compile failed: {e}"))?;
     let dt_base = t3.elapsed();
 
+    let t4 = Instant::now();
+    let (chain_rel, chain_wit, chain_m) = compile_native_2chain_groth16_in_params_main()
+        .map_err(|e| format!("2-chain Groth16 compile failed: {e}"))?;
+    let dt_chain = t4.elapsed();
+    if !chain_rel.is_witness(&chain_wit) {
+        return Err("2-chain Groth16 verifier rejected honest witness".into());
+    }
+
+    let p_main = Params::main_bn254();
     let var_ratio = (base_m.num_vars as f64) / (fused_m.num_vars as f64);
     let gate_ratio = (base_m.num_gates as f64) / (fused_m.num_gates as f64);
 
-    println!(
-        "=== Trustless Architecture A: In-Circuit Ironwood Groth16 + Fused Pairing Verifier ==="
-    );
+    println!("=== Trustless Architecture A: In-Circuit Ironwood Groth16 + Pairing Verifiers ===");
     println!(
         "  Trustless Pay Groth16    : PASS ({:.2?}, depth-32 Merkle + v_new>=50M + block {})",
         dt_pay_prove, blk_pay
@@ -335,20 +345,154 @@ fn cmd_groth16_fused() -> Result<(), String> {
     println!();
     println!("=== BN254 Groth16 Optimal Ate Verifier -> Praxis Relation Comparison ===");
     println!(
-        "  Unfused baseline         : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
+        "  Unfused non-native BN254 : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
         base_m.num_vars, base_m.num_gates, base_m.max_products_per_gate, dt_base
     );
     println!(
-        "  Fused symbolic-limb CRT  : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
+        "  Fused 3x90-bit BN254 CRT : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
         fused_m.num_vars, fused_m.num_gates, fused_m.max_products_per_gate, dt_fused
     );
     println!(
-        "  Compression achieved     : {:.1}x fewer vars, {:.1}x fewer gates (fits U=2048: {})",
+        "  Native-Fr 2-chain (k=6)  : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?}) [Params.main fit: {}]",
+        chain_m.num_vars,
+        chain_m.num_gates,
+        chain_m.max_products_per_gate,
+        dt_chain,
+        chain_m.fits_params_main
+    );
+    println!(
+        "  Non-native compression   : {:.1}x fewer vars, {:.1}x fewer gates (fits U=2048: {})",
         var_ratio,
         gate_ratio,
         fused_m.max_products_per_gate <= 2047
     );
+    println!(
+        "  Params.main utilization  : {:.1}% vars ({}/{}), {:.1}% gates ({}/{})",
+        100.0 * (chain_m.num_vars as f64) / (p_main.n_vars as f64),
+        chain_m.num_vars,
+        p_main.n_vars,
+        100.0 * (chain_m.num_gates as f64) / (p_main.gates_max as f64),
+        chain_m.num_gates,
+        p_main.gates_max
+    );
     println!("  Honest + 1-bit tamper    : PASS");
+    Ok(())
+}
+
+fn cmd_bench() -> Result<(), String> {
+    println!("=== zcash-praxis Hardware Benchmark ===");
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    println!("  CPU logical threads    : {threads}");
+
+    let t0 = Instant::now();
+    let (rel, wit, cm) = compile_native_2chain_groth16_in_params_main()
+        .map_err(|e| format!("2-chain compile failed: {e}"))?;
+    let dt_compile = t0.elapsed();
+    let t_chk = Instant::now();
+    let ok = rel.is_witness(&wit);
+    let dt_chk = t_chk.elapsed();
+    if !ok {
+        return Err("2-chain witness check failed".into());
+    }
+    println!(
+        "  Params.main 2-chain    : {} vars, {} gates — compile {:.2?}, is_witness {:.2?}",
+        cm.num_vars, cm.num_gates, dt_compile, dt_chk
+    );
+
+    let mut rng = StdRng::seed_from_u64(0xBE4C_0001);
+    let g = pallas::Point::generator();
+    let mgd = g * pallas::Scalar::from(11u64);
+    let mpkd = mgd * pallas::Scalar::from(22u64);
+    let auth_secret = *b"bench-secret-001";
+    let auth_digest = compute_pay_auth_digest(&mgd, &mpkd, 50_000_000, &auth_secret);
+    let payload = vec![0xA5u8; 4096];
+
+    let te = Instant::now();
+    let mut wire = Vec::new();
+    encrypt_pay_to_decrypt(
+        &mut wire,
+        &mgd,
+        &mpkd,
+        50_000_000,
+        false,
+        &auth_digest,
+        "bench",
+        &payload,
+        &mut rng,
+    )?;
+    let dt_enc = te.elapsed();
+
+    let (pay_pub, pay_wit) = sample_merchant_payment(42, 100_000_000, 60_000_000, mgd, mpkd)?;
+    let receipt = PayToDecryptReceipt {
+        action_public: pay_pub,
+        witness: pay_wit,
+        pay_auth_secret: auth_secret,
+    };
+    let td = Instant::now();
+    let mut cur = Cursor::new(&wire);
+    let res = decrypt_pay_to_decrypt(&mut cur, &receipt, false, &mut rng)?;
+    let dt_dec = td.elapsed();
+    if res.plaintext != payload {
+        return Err("bench payload mismatch".into());
+    }
+    let wire_mb = (wire.len() as f64) / (1024.0 * 1024.0);
+    println!(
+        "  ZCPX streaming (N=256) : {:.2} MiB — encrypt {:.2?} ({:.2} MiB/s), decrypt {:.2?} ({:.2} MiB/s)",
+        wire_mb,
+        dt_enc,
+        wire_mb / dt_enc.as_secs_f64(),
+        dt_dec,
+        wire_mb / dt_dec.as_secs_f64()
+    );
+
+    let base = Bn254Groups::pair(
+        &Bn254Groups::enc1(Fr::from(7u64)),
+        &Bn254Groups::enc2(Fr::from(11u64)),
+    );
+    let step_gt = Bn254Groups::pair(
+        &Bn254Groups::enc1(Fr::from(13u64)),
+        &Bn254Groups::enc2(Fr::from(17u64)),
+    );
+    let iters: usize = 50_000;
+    let tg = Instant::now();
+    let mut acc = base;
+    for _ in 0..iters {
+        acc = Bn254Groups::gt_add(&acc, &step_gt);
+    }
+    let _ = std::hint::black_box(acc);
+    let dt_gt = tg.elapsed();
+    let gt_ops_1c = (iters as f64) / dt_gt.as_secs_f64();
+    let gt_ops_all = gt_ops_1c * (threads as f64);
+
+    let target_t: i128 = -60_000;
+    let target_gt = Bn254Groups::gt_scalar_mul(&base, -Fr::from(60_000u64));
+    let tk = Instant::now();
+    let found = find_t_kangaroo_parallel::<Bn254Groups>(&target_gt, &base, 150_000, threads);
+    let dt_k = tk.elapsed();
+    if found != Some(target_t) {
+        return Err(format!(
+            "parallel Kangaroo returned {found:?}, expected {target_t}"
+        ));
+    }
+
+    let p_main = Params::main_bn254();
+    let expected_main_ops = 2.0 * (2.0 * (p_main.t_bound as f64)).sqrt();
+    let est_cpu_hours = (expected_main_ops / gt_ops_all) / 3600.0;
+
+    println!(
+        "  BN254 GT throughput    : {:.0} ops/s (1 core), ~{:.0} ops/s ({threads} cores)",
+        gt_ops_1c, gt_ops_all
+    );
+    println!(
+        "  Parallel Kangaroo test : found t={target_t} in |t|<=150,000 in {:.2?}",
+        dt_k
+    );
+    println!(
+        "  Params.main Kangaroo   : ~{:.2e} GT ops (~{:.1} CPU-hours on this machine; ~minutes on GPU)",
+        expected_main_ops, est_cpu_hours
+    );
     Ok(())
 }
 
@@ -960,6 +1104,7 @@ fn main() -> ExitCode {
         "ironwood-verify" => cmd_ironwood_verify(),
         "groth16-compile" => cmd_groth16_compile(),
         "groth16-fused" => cmd_groth16_fused(),
+        "bench" => cmd_bench(),
         "demo-we" => {
             let mut out_path = None;
             while let Some(arg) = args.next() {

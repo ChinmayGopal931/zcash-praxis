@@ -1,20 +1,14 @@
 //! Fused, symbolic-limb high-fan-in BN254 Groth16 optimal Ate pairing verifier compiler
 //! targeting Praxis's `U = 2,048` (`products_max = 2,047`) quadratic gate model.
 //!
-//! Compared to the unfused Karatsuba compiler in [`crate::groth16_pairing`]:
-//! 1. **Zero-cost linear algebra (`SymFq`)**: Every `Fq`/`Fq2`/`Fq6`/`Fq12` addition,
-//!    subtraction, negation, constant scaling, and constant-G2 line evaluation (`line_delta(C)`)
-//!    is tracked symbolically with **0 Boolean variables and 0 gates**.
-//! 2. **Fused bilinear CRT reductions**: Entire `Fq2`, `Fq6`, `Fq12` multiplications,
-//!    squarings, sparse `034` line multiplications, and witness-assisted `G2` doubling/addition
-//!    checks reduce modulo `p_BN254` **once per output `Fq` coordinate** using exact 320-bit
-//!    CRT (`mod 2^320` + `mod q_BN254`, modulus `2^320 * q ≈ 2^573.6 >> |E|`).
-//! 3. **Zero-residual checks**: Curve checks, `G2` slope/update checks, `c * c_inv == 1`,
-//!    and the final pairing identity `f_mw * c^(p^2) - c^p * c^(p^3) == 0` omit output
-//!    variable allocations altogether.
-//!
-//! This cuts the compiled BN254 Groth16 optimal Ate pairing verifier by **>15× in Boolean
-//! variables** and **>20× in gates** while maintaining 100% exact CRT soundness over `Z`.
+//! Uses **3 × 90-bit limbs (`90 + 90 + 74 = 254` bits)** with exact 270-bit CRT checking
+//! (`mod 2^270` + `mod q_BN254`, CRT modulus `2^270 * q ≈ 2^523.6 >> |E|`), giving:
+//! 1. **4 gates per fused `Fq` reduction** (down from 6 gates with 4×64-bit limbs),
+//! 2. **Zero-cost linear algebra (`SymFq`)**: additions, subtractions, negations, and
+//!    constant scalings use **0 Boolean variables and 0 gates**,
+//! 3. **Fused `034 × 034` sparse line pairing** (10 output `Fq` coords instead of 12+12),
+//! 4. **Zero-residual checks**: curve equations, `G2` doubling/addition checks, `c * c_inv == 1`,
+//!    and `f_mw * c^(p^2) - c^p * c^(p^3) == 0` allocate **0 output bits**.
 
 use std::sync::OnceLock;
 
@@ -22,7 +16,6 @@ use ark_bn254::{Fq, Fq2, Fq6, Fq12, Fr, G2Affine};
 use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
 use praxis_core::{Gate, Relation, Result};
 
-use crate::bn254_verifier::NonNativeFqVar;
 use crate::compiler::{BitVar, BooleanRelationBuilder};
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::groth16_pairing::{
@@ -30,11 +23,13 @@ use crate::groth16_pairing::{
     bn254_ate_naf, g2_frobenius_p, g2_neg_frobenius_p2,
 };
 
+const LIMB_BITS: usize = 90;
+const TOP_LIMB_BITS: usize = 254 - 2 * LIMB_BITS; // 74 bits
+
 // ---------------------------------------------------------------------------
 // Exact signed arbitrary-precision integer helper for CRT witness computation
 // ---------------------------------------------------------------------------
 
-/// Little-endian unsigned multi-precision integer (`u64` limbs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BigU(Vec<u64>);
 
@@ -204,6 +199,41 @@ impl BigU {
         r.trim();
         (q, r)
     }
+    /// Extract a slice of `width <= 128` bits starting at `offset`.
+    fn extract_bits_u128(&self, offset: usize, width: usize) -> u128 {
+        debug_assert!(width <= 128);
+        let mut out = 0u128;
+        for b in 0..width {
+            if self.get_bit(offset + b) {
+                out |= 1u128 << b;
+            }
+        }
+        out
+    }
+    fn shr_exact_bits(&self, shift: usize) -> Self {
+        if self.is_zero() {
+            return Self::zero();
+        }
+        for b in 0..shift {
+            debug_assert!(
+                !self.get_bit(b),
+                "shr_exact_bits({shift}) failed: bit {b} is non-zero"
+            );
+        }
+        let total = self.bit_len();
+        if total <= shift {
+            return Self::zero();
+        }
+        let out_bits = total - shift;
+        let mut out = Self(vec![0u64; out_bits.div_ceil(64)]);
+        for b in 0..out_bits {
+            if self.get_bit(shift + b) {
+                out.set_bit(b);
+            }
+        }
+        out.trim();
+        out
+    }
     fn to_u128(&self) -> u128 {
         debug_assert!(self.0.len() <= 2);
         let lo = *self.0.first().unwrap_or(&0) as u128;
@@ -212,7 +242,6 @@ impl BigU {
     }
 }
 
-/// Signed arbitrary-precision integer `(neg, mag)` with canonical `zero = (false, [])`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BigI {
     neg: bool,
@@ -241,16 +270,23 @@ impl BigI {
             }
         }
     }
-    fn from_u_limbs(limbs: &[u64]) -> Self {
-        let mag = BigU::from_limbs(limbs);
-        Self { neg: false, mag }
+    fn from_u128_3_limbs_90(limbs: [u128; 3]) -> Self {
+        let mut acc = Self::zero();
+        for (i, &v) in limbs.iter().enumerate() {
+            if v != 0 {
+                let mut mag = BigU::from_u128(v);
+                mag = mag.shl_bits(LIMB_BITS * i);
+                acc = acc.add(&Self { neg: false, mag });
+            }
+        }
+        acc
     }
-    fn from_signed_4_limbs(limbs: [i128; 4]) -> Self {
+    fn from_signed_3_limbs_90(limbs: [i128; 3]) -> Self {
         let mut acc = Self::zero();
         for (i, &v) in limbs.iter().enumerate() {
             if v != 0 {
                 let mut term = Self::from_i128(v);
-                term.mag = term.mag.shl_bits(64 * i);
+                term.mag = term.mag.shl_bits(LIMB_BITS * i);
                 acc = acc.add(&term);
             }
         }
@@ -315,17 +351,11 @@ impl BigI {
             mag: q,
         }
     }
-    fn div_exact_pow2_64(&self) -> Self {
+    fn div_exact_pow2_90(&self) -> Self {
         if self.mag.is_zero() {
             return Self::zero();
         }
-        debug_assert_eq!(
-            self.mag.0[0], 0,
-            "limb sum not divisible by 2^64 (low word = {})",
-            self.mag.0[0]
-        );
-        let mut mag = BigU(self.mag.0[1..].to_vec());
-        mag.trim();
+        let mag = self.mag.shr_exact_bits(LIMB_BITS);
         Self {
             neg: self.neg && !mag.is_zero(),
             mag,
@@ -333,12 +363,23 @@ impl BigI {
     }
 }
 
-fn fq_to_limbs(x: Fq) -> [u64; 4] {
-    x.into_bigint().0
+/// Decompose a canonical BN254 `Fq` element into 3 little-endian 90-bit limbs (`90 + 90 + 74`).
+fn fq_to_limbs_90(x: Fq) -> [u128; 3] {
+    let raw = BigU::from_limbs(&x.into_bigint().0);
+    [
+        raw.extract_bits_u128(0, LIMB_BITS),
+        raw.extract_bits_u128(LIMB_BITS, LIMB_BITS),
+        raw.extract_bits_u128(2 * LIMB_BITS, TOP_LIMB_BITS),
+    ]
 }
 
-fn bn254_p_limbs() -> [u64; 4] {
-    <Fq as PrimeField>::MODULUS.0
+fn bn254_p_limbs_90() -> [u128; 3] {
+    let raw = BigU::from_limbs(&<Fq as PrimeField>::MODULUS.0);
+    [
+        raw.extract_bits_u128(0, LIMB_BITS),
+        raw.extract_bits_u128(LIMB_BITS, LIMB_BITS),
+        raw.extract_bits_u128(2 * LIMB_BITS, TOP_LIMB_BITS),
+    ]
 }
 
 fn bn254_p_mod_q() -> Fr {
@@ -363,7 +404,6 @@ fn limb_bits_form(bits: &[BitVar]) -> Vec<(usize, Fr)> {
     out
 }
 
-/// Merge duplicate wire indices in a sparse linear form and drop zero coefficients.
 fn compact_form(terms: Vec<(usize, Fr)>) -> Vec<(usize, Fr)> {
     if terms.len() <= 1 {
         return terms.into_iter().filter(|(_, c)| !c.is_zero()).collect();
@@ -385,17 +425,51 @@ fn compact_form(terms: Vec<(usize, Fr)>) -> Vec<(usize, Fr)> {
 }
 
 // ---------------------------------------------------------------------------
-// Symbolic Fq / Fq2 / Fq12 linear expressions (0 vars, 0 gates for linear ops!)
+// 3 x 90-bit allocated Fq variable and zero-cost symbolic linear expression
 // ---------------------------------------------------------------------------
 
-/// Symbolic integer linear combination of allocated `NonNativeFqVar`s plus a 4-limb constant.
-///
-/// Additions, subtractions, negations, and small-integer scalings are completely free
-/// (0 Boolean variables, 0 Praxis gates).
+/// Allocated BN254 `Fq` witness represented as 3 Boolean limbs (`90 + 90 + 74 = 254` bits).
+#[derive(Clone, Debug)]
+pub struct Fq90Var {
+    pub limbs: [Vec<BitVar>; 3],
+    pub value: Fq,
+}
+
+impl Fq90Var {
+    pub fn alloc(b: &mut BooleanRelationBuilder, val: Fq) -> Self {
+        let ls = fq_to_limbs_90(val);
+        let widths = [LIMB_BITS, LIMB_BITS, TOP_LIMB_BITS];
+        let limbs = std::array::from_fn(|i| {
+            let lv = ls[i];
+            (0..widths[i])
+                .map(|bit| b.alloc_bit(((lv >> bit) & 1) == 1))
+                .collect()
+        });
+        Self { limbs, value: val }
+    }
+
+    fn limb_form(&self, idx: usize) -> Vec<(usize, Fr)> {
+        limb_bits_form(&self.limbs[idx])
+    }
+
+    fn full_form(&self) -> Vec<(usize, Fr)> {
+        let mut out = Vec::with_capacity(254);
+        let mut pow = Fr::one();
+        for limb in &self.limbs {
+            for &bit in limb {
+                out.push((bit.0, pow));
+                pow.double_in_place();
+            }
+        }
+        out
+    }
+}
+
+/// Symbolic integer linear combination of allocated `Fq90Var`s plus a 3×90-bit constant.
 #[derive(Clone, Debug)]
 pub struct SymFq {
-    pub terms: Vec<(i64, NonNativeFqVar)>,
-    pub const_limbs: [i128; 4],
+    pub terms: Vec<(i64, Fq90Var)>,
+    pub const_limbs: [i128; 3],
     pub fq_val: Fq,
 }
 
@@ -403,31 +477,31 @@ impl SymFq {
     pub fn zero() -> Self {
         Self {
             terms: Vec::new(),
-            const_limbs: [0; 4],
+            const_limbs: [0; 3],
             fq_val: Fq::zero(),
         }
     }
 
     pub fn from_const(c: Fq) -> Self {
-        let l = fq_to_limbs(c);
+        let l = fq_to_limbs_90(c);
         Self {
             terms: Vec::new(),
-            const_limbs: [l[0] as i128, l[1] as i128, l[2] as i128, l[3] as i128],
+            const_limbs: [l[0] as i128, l[1] as i128, l[2] as i128],
             fq_val: c,
         }
     }
 
-    pub fn from_var(v: NonNativeFqVar) -> Self {
+    pub fn from_var(v: Fq90Var) -> Self {
         let val = v.value;
         Self {
             terms: vec![(1, v)],
-            const_limbs: [0; 4],
+            const_limbs: [0; 3],
             fq_val: val,
         }
     }
 
     pub fn is_zero_symbolic(&self) -> bool {
-        self.terms.is_empty() && self.const_limbs == [0; 4]
+        self.terms.is_empty() && self.const_limbs == [0; 3]
     }
 
     pub fn is_const_symbolic(&self) -> bool {
@@ -443,10 +517,7 @@ impl SymFq {
         } else {
             -Fq::from(k.unsigned_abs())
         };
-        let mut terms = Vec::with_capacity(self.terms.len());
-        for (c, v) in &self.terms {
-            terms.push((c * k, v.clone()));
-        }
+        let terms = self.terms.iter().map(|(c, v)| (c * k, v.clone())).collect();
         let k128 = k as i128;
         Self {
             terms,
@@ -454,7 +525,6 @@ impl SymFq {
                 self.const_limbs[0] * k128,
                 self.const_limbs[1] * k128,
                 self.const_limbs[2] * k128,
-                self.const_limbs[3] * k128,
             ],
             fq_val: self.fq_val * fq_k,
         }
@@ -483,7 +553,6 @@ impl SymFq {
                 self.const_limbs[0] + other.const_limbs[0],
                 self.const_limbs[1] + other.const_limbs[1],
                 self.const_limbs[2] + other.const_limbs[2],
-                self.const_limbs[3] + other.const_limbs[3],
             ],
             fq_val: self.fq_val + other.fq_val,
         }
@@ -493,20 +562,18 @@ impl SymFq {
         self.add(&other.neg())
     }
 
-    /// Exact signed integer value of each of the 4 limbs `0..4` for witness generation.
-    fn limb_ints(&self) -> [i128; 4] {
+    fn limb_ints(&self) -> [i128; 3] {
         let mut out = self.const_limbs;
         for (c, v) in &self.terms {
-            let vl = fq_to_limbs(v.value);
+            let vl = fq_to_limbs_90(v.value);
             let c128 = *c as i128;
-            for i in 0..4 {
+            for i in 0..3 {
                 out[i] += c128 * (vl[i] as i128);
             }
         }
         out
     }
 
-    /// Exact linear form in `Fr` for limb `idx ∈ 0..4`.
     fn limb_form(&self, idx: usize) -> Vec<(usize, Fr)> {
         let mut form = Vec::new();
         if self.const_limbs[idx] != 0 {
@@ -521,12 +588,11 @@ impl SymFq {
         compact_form(form)
     }
 
-    /// Exact linear form in `Fr` for `∑_{i=0..3} 2^{64 i} limb_i (mod q)`.
     fn mod_q_form(&self) -> Vec<(usize, Fr)> {
         let mut form = Vec::new();
-        let two_64 = Fr::from(1u128 << 64);
+        let two_90 = Fr::from(1u128 << LIMB_BITS);
         let mut scale = Fr::one();
-        for idx in 0..4 {
+        for idx in 0..3 {
             if self.const_limbs[idx] != 0 {
                 form.push((0, i128_to_fr(self.const_limbs[idx]) * scale));
             }
@@ -536,33 +602,28 @@ impl SymFq {
                     form.push((w, c_fr * lc));
                 }
             }
-            scale *= two_64;
+            scale *= two_90;
         }
         compact_form(form)
     }
 }
 
-/// Fused bilinear CRT check over BN254 `Fq`:
+/// Fused 3×90-bit bilinear CRT check over BN254 `Fq`:
 ///
 /// Enforces:
 /// ```text
 ///   ∑_m alpha_m * A_m * B_m + ∑_l beta_l * C_l ≡ R  (mod p_BN254)
 /// ```
-/// using 6 Praxis gates (`t = 0..5` checking `mod 2^320` + 1 gate checking `mod q_BN254`).
-/// Since `gcd(2^320, q) = 1` and `2^320 * q ≈ 2^573.6`, this proves exact integer equality
-/// over `Z`.
-///
-/// When `alloc_result == true`, allocates and returns `Some(NonNativeFqVar)` for `R`;
-/// when `alloc_result == false`, enforces that the expression equals `const_rhs` (`0` or `1`)
-/// with **0 output variable allocations**.
+/// using **only 4 Praxis gates** (`t = 0, 1, 2` checking `mod 2^270` + 1 gate checking `mod q`).
+/// Since `gcd(2^270, q) = 1` and `2^270 * q ≈ 2^523.6 > |E - k*p|`, this proves exact
+/// integer equality over `Z`.
 fn enforce_fq_bilinear_eq(
     b: &mut BooleanRelationBuilder,
     prods: &[(i64, SymFq, SymFq)],
     lins: &[(i64, SymFq)],
     const_rhs: Fq,
     alloc_result: bool,
-) -> Option<NonNativeFqVar> {
-    // 1. Compute exact witness integer E_Z = ∑ alpha A B + ∑ beta C - R
+) -> Option<Fq90Var> {
     let mut fq_sum = Fq::zero();
     for (alpha, a, bb) in prods {
         let af = if *alpha >= 0 {
@@ -583,85 +644,78 @@ fn enforce_fq_bilinear_eq(
 
     let (r_var_opt, r_limbs) = if alloc_result {
         let r_val = fq_sum;
-        let r_var = NonNativeFqVar::alloc(b, r_val);
-        let rl = fq_to_limbs(r_val);
+        let r_var = Fq90Var::alloc(b, r_val);
+        let rl = fq_to_limbs_90(r_val);
         (Some(r_var), rl)
     } else {
         debug_assert_eq!(
             fq_sum, const_rhs,
             "fused zero/const residual mismatch mod p"
         );
-        (None, fq_to_limbs(const_rhs))
+        (None, fq_to_limbs_90(const_rhs))
     };
 
-    let mut e_z = BigI::zero();
-    let prod_limbs: Vec<(i64, [i128; 4], [i128; 4])> = prods
+    let prod_limbs: Vec<(i64, [i128; 3], [i128; 3])> = prods
         .iter()
         .map(|(alpha, a, bb)| (*alpha, a.limb_ints(), bb.limb_ints()))
         .collect();
-    let lin_limbs: Vec<(i64, [i128; 4])> = lins
+    let lin_limbs: Vec<(i64, [i128; 3])> = lins
         .iter()
         .map(|(beta, c)| (*beta, c.limb_ints()))
         .collect();
 
+    let mut e_z = BigI::zero();
     for &(alpha, al, bl) in &prod_limbs {
-        let ai = BigI::from_signed_4_limbs(al);
-        let bi = BigI::from_signed_4_limbs(bl);
-        let term = BigI::from_i128(alpha as i128).mul(&ai.mul(&bi));
-        e_z = e_z.add(&term);
+        let ai = BigI::from_signed_3_limbs_90(al);
+        let bi = BigI::from_signed_3_limbs_90(bl);
+        e_z = e_z.add(&BigI::from_i128(alpha as i128).mul(&ai.mul(&bi)));
     }
     for &(beta, cl) in &lin_limbs {
-        let ci = BigI::from_signed_4_limbs(cl);
-        let term = BigI::from_i128(beta as i128).mul(&ci);
-        e_z = e_z.add(&term);
+        let ci = BigI::from_signed_3_limbs_90(cl);
+        e_z = e_z.add(&BigI::from_i128(beta as i128).mul(&ci));
     }
-    let r_big = BigI::from_u_limbs(&r_limbs);
-    e_z = e_z.sub(&r_big);
+    e_z = e_z.sub(&BigI::from_u128_3_limbs_90(r_limbs));
 
-    let p_limbs = bn254_p_limbs();
-    let p_bigu = BigU::from_limbs(&p_limbs);
+    let p_limbs = bn254_p_limbs_90();
+    let p_bigu = BigU::from_limbs(&<Fq as PrimeField>::MODULUS.0);
     let k_signed = e_z.div_exact_pos(&p_bigu);
 
-    // Bias k by K_BIAS = 2^270 so k_biased = k + 2^270 ∈ [0, 2^271).
-    const K_BIAS_BITS: usize = 270;
-    const K_TOTAL_BITS: usize = 271; // limbs 0..4 (64 bits each) + limb 4 (15 bits)
-    let k_bias_bigu = {
-        let mut one = BigU(vec![1]);
-        one = one.shl_bits(K_BIAS_BITS);
-        one
-    };
+    // Bias k by K_BIAS = 2^263 so k_biased = k + 2^263 ∈ [0, 2^264) (3 limbs: 90 + 90 + 84).
+    const K_BIAS_BITS: usize = 263;
+    const K_TOTAL_BITS: usize = 264;
+    const K_TOP_BITS: usize = K_TOTAL_BITS - 2 * LIMB_BITS; // 84 bits
+    let k_bias_bigu = BigU(vec![1]).shl_bits(K_BIAS_BITS);
     let k_biased_bigi = k_signed.add(&BigI {
         neg: false,
         mag: k_bias_bigu,
     });
-    debug_assert!(!k_biased_bigi.neg, "k_biased underflowed (< -2^270)");
+    debug_assert!(!k_biased_bigi.neg, "k_biased underflowed (< -2^263)");
     debug_assert!(
         k_biased_bigi.mag.bit_len() <= K_TOTAL_BITS,
-        "k_biased overflowed (> 2^271): {} bits",
+        "k_biased overflowed (> 2^264): {} bits",
         k_biased_bigi.mag.bit_len()
     );
 
-    let mut kb_limbs = [0u64; 5];
-    for (i, slot) in kb_limbs.iter_mut().enumerate() {
-        *slot = *k_biased_bigi.mag.0.get(i).unwrap_or(&0);
-    }
+    let kb_limbs: [u128; 3] = [
+        k_biased_bigi.mag.extract_bits_u128(0, LIMB_BITS),
+        k_biased_bigi.mag.extract_bits_u128(LIMB_BITS, LIMB_BITS),
+        k_biased_bigi
+            .mag
+            .extract_bits_u128(2 * LIMB_BITS, K_TOP_BITS),
+    ];
 
-    // Allocate Boolean bits for k_biased (4 × 64 + 15 = 271 bits)
-    let mut kb_bits: Vec<Vec<BitVar>> = Vec::with_capacity(5);
-    for (idx, &limb_val) in kb_limbs.iter().enumerate() {
-        let width = if idx < 4 { 64 } else { K_TOTAL_BITS - 256 };
-        let mut bits = Vec::with_capacity(width);
-        for bit in 0..width {
-            bits.push(b.alloc_bit(((limb_val >> bit) & 1) == 1));
-        }
-        kb_bits.push(bits);
-    }
+    let kb_widths = [LIMB_BITS, LIMB_BITS, K_TOP_BITS];
+    let kb_bits: [Vec<BitVar>; 3] = std::array::from_fn(|idx| {
+        let lv = kb_limbs[idx];
+        (0..kb_widths[idx])
+            .map(|bit| b.alloc_bit(((lv >> bit) & 1) == 1))
+            .collect()
+    });
 
-    type LimbForms4 = [Vec<(usize, Fr)>; 4];
-    type ProdFormEntry = (i64, LimbForms4, LimbForms4, bool, bool);
-    type LinFormEntry = (i64, LimbForms4);
+    type LimbForms3 = [Vec<(usize, Fr)>; 3];
+    type ProdFormEntry = (i64, LimbForms3, LimbForms3, bool, bool);
+    type LinFormEntry = (i64, LimbForms3);
 
-    // Precompute symbolic limb forms for prods & lins
     let prod_forms: Vec<ProdFormEntry> = prods
         .iter()
         .map(|(alpha, a, bb)| {
@@ -679,78 +733,64 @@ fn enforce_fq_bilinear_eq(
         .map(|(beta, c)| (*beta, std::array::from_fn(|i| c.limb_form(i))))
         .collect();
 
-    // 2. Limb gates t = 0..5 checking X ≡ 0 (mod 2^320)
-    // Carry bound: |S_t| < 2^144 => |carry_t| < 2^80 => bias by 2^80, 81 bits.
-    const CARRY_BIAS_BITS: usize = 80;
-    const CARRY_TOTAL_BITS: usize = 81;
+    // 2. Limb gates t = 0, 1, 2 checking X ≡ 0 (mod 2^270)
+    // |S_t| < 2^191 => |carry_t = S_t / 2^90| < 2^101 => bias by 2^101, 102 bits.
+    const CARRY_BIAS_BITS: usize = 101;
+    const CARRY_TOTAL_BITS: usize = 102;
     let carry_bias_u128: u128 = 1u128 << CARRY_BIAS_BITS;
     let carry_bias_fr = Fr::from(carry_bias_u128);
-    let two_64_fr = Fr::from(1u128 << 64);
+    let two_90_fr = Fr::from(1u128 << LIMB_BITS);
+
+    // 2^263 * p ≡ 2^180 * ((p_0 & 0x7f) << 83) (mod 2^270), since 263 = 2*90 + 83
+    let bias_p_l2_u128: u128 = (p_limbs[0] & 0x7f) << (K_BIAS_BITS - 2 * LIMB_BITS);
 
     let mut prev_carry = BigI::zero();
     let mut prev_carry_bits: Option<Vec<BitVar>> = None;
 
-    for t in 0..5 {
-        // Compute exact integer S_t = D_t + prev_carry
+    for t in 0..3 {
         let mut s_t = prev_carry.clone();
         for &(alpha, al, bl) in &prod_limbs {
-            let a_fr_bi = BigI::from_i128(alpha as i128);
-            for (i, &ali) in al.iter().enumerate().take(t.min(3) + 1) {
+            let a_bi = BigI::from_i128(alpha as i128);
+            for (i, &ali) in al.iter().enumerate().take(t + 1) {
                 let j = t - i;
-                if j < 4 {
-                    let p_ij = BigI::from_i128(ali).mul(&BigI::from_i128(bl[j]));
-                    s_t = s_t.add(&a_fr_bi.mul(&p_ij));
-                }
+                let p_ij = BigI::from_i128(ali).mul(&BigI::from_i128(bl[j]));
+                s_t = s_t.add(&a_bi.mul(&p_ij));
             }
         }
-        if t < 4 {
-            for &(beta, cl) in &lin_limbs {
-                let term = BigI::from_i128(beta as i128).mul(&BigI::from_i128(cl[t]));
-                s_t = s_t.add(&term);
-            }
-            s_t = s_t.sub(&BigI::from_i128(r_limbs[t] as i128));
+        for &(beta, cl) in &lin_limbs {
+            s_t = s_t.add(&BigI::from_i128(beta as i128).mul(&BigI::from_i128(cl[t])));
         }
-        for (i, &kbi) in kb_limbs.iter().enumerate().take(t.min(4) + 1) {
+        s_t = s_t.sub(&BigI::from_i128(r_limbs[t] as i128));
+        for (i, &kbi) in kb_limbs.iter().enumerate().take(t + 1) {
             let j = t - i;
-            if j < 4 {
-                let kp = BigI::from_i128(kbi as i128).mul(&BigI::from_i128(p_limbs[j] as i128));
-                s_t = s_t.sub(&kp);
-            }
+            let kp = BigI::from_i128(kbi as i128).mul(&BigI::from_i128(p_limbs[j] as i128));
+            s_t = s_t.sub(&kp);
         }
-        if t == 4 {
-            // + 2^270 * p contributes 2^14 * p_0 at limb 4 (since 270 = 4*64 + 14)
-            let bias_p_l4 = BigI::from_i128((p_limbs[0] as i128) << (K_BIAS_BITS - 256));
-            s_t = s_t.add(&bias_p_l4);
+        if t == 2 {
+            s_t = s_t.add(&BigI::from_i128(bias_p_l2_u128 as i128));
         }
 
-        let carry_t = s_t.div_exact_pow2_64();
+        let carry_t = s_t.div_exact_pow2_90();
         let carry_biased = carry_t.add(&BigI::from_i128(carry_bias_u128 as i128));
         debug_assert!(!carry_biased.neg, "carry_t underflowed at limb {t}");
         let carry_biased_u128 = carry_biased.mag.to_u128();
         debug_assert!(
             carry_biased_u128 < (1u128 << CARRY_TOTAL_BITS),
-            "carry_t overflowed 81 bits at limb {t}"
+            "carry_t overflowed 102 bits at limb {t}"
         );
 
         let carry_bits: Vec<BitVar> = (0..CARRY_TOTAL_BITS)
             .map(|bit| b.alloc_bit(((carry_biased_u128 >> bit) & 1) == 1))
             .collect();
 
-        // Build Praxis Gate for limb t:
-        //   ∑_{prod} alpha * a_i * b_j =
-        //     - ∑_{lin} beta * c_t + r_t + ∑_{i+j=t} kb_i * p_j
-        //     - [t==4] * (2^14 * p_0) - prev_carry + carry_t * 2^64
         let mut g = Gate::empty();
         let mut rhs_lin: Vec<(usize, Fr)> = Vec::new();
 
         for (idx_p, (alpha, af, bf, a_const, b_const)) in prod_forms.iter().enumerate() {
             let alpha_fr = i128_to_fr(*alpha as i128);
             let (_, al_int, bl_int) = prod_limbs[idx_p];
-            for i in 0..=t.min(3) {
+            for i in 0..=t {
                 let j = t - i;
-                if j >= 4 {
-                    continue;
-                }
                 if af[i].is_empty() || bf[j].is_empty() {
                     continue;
                 }
@@ -772,47 +812,40 @@ fn enforce_fq_bilinear_eq(
             }
         }
 
-        if t < 4 {
-            for (beta, cf) in &lin_forms {
-                let neg_beta = -i128_to_fr(*beta as i128);
-                for &(w, c) in &cf[t] {
-                    rhs_lin.push((w, neg_beta * c));
-                }
-            }
-            if let Some(ref rv) = r_var_opt {
-                rhs_lin.extend(rv.limb_form(t));
-            } else if r_limbs[t] != 0 {
-                rhs_lin.push((0, Fr::from(r_limbs[t])));
+        for (beta, cf) in &lin_forms {
+            let neg_beta = -i128_to_fr(*beta as i128);
+            for &(w, c) in &cf[t] {
+                rhs_lin.push((w, neg_beta * c));
             }
         }
+        if let Some(ref rv) = r_var_opt {
+            rhs_lin.extend(rv.limb_form(t));
+        } else if r_limbs[t] != 0 {
+            rhs_lin.push((0, Fr::from(r_limbs[t])));
+        }
 
-        for (i, bits) in kb_bits.iter().enumerate().take(t.min(4) + 1) {
+        for (i, bits) in kb_bits.iter().enumerate().take(t + 1) {
             let j = t - i;
-            if j < 4 {
-                let pj = Fr::from(p_limbs[j]);
-                for (w, c) in limb_bits_form(bits) {
-                    rhs_lin.push((w, c * pj));
-                }
+            let pj = Fr::from(p_limbs[j]);
+            for (w, c) in limb_bits_form(bits) {
+                rhs_lin.push((w, c * pj));
             }
         }
 
-        if t == 4 {
-            let bias_p_l4_fr = Fr::from((p_limbs[0] as u128) << (K_BIAS_BITS - 256));
-            rhs_lin.push((0, -bias_p_l4_fr));
+        if t == 2 {
+            rhs_lin.push((0, -Fr::from(bias_p_l2_u128)));
         }
 
         if let Some(ref prev_bits) = prev_carry_bits {
-            // - prev_carry = carry_bias - prev_biased
             rhs_lin.push((0, carry_bias_fr));
             for (w, c) in limb_bits_form(prev_bits) {
                 rhs_lin.push((w, -c));
             }
         }
 
-        // + carry_t * 2^64 = (carry_biased - carry_bias) * 2^64
-        rhs_lin.push((0, -(carry_bias_fr * two_64_fr)));
+        rhs_lin.push((0, -(carry_bias_fr * two_90_fr)));
         for (w, c) in limb_bits_form(&carry_bits) {
-            rhs_lin.push((w, c * two_64_fr));
+            rhs_lin.push((w, c * two_90_fr));
         }
 
         g.linear = compact_form(rhs_lin);
@@ -822,8 +855,7 @@ fn enforce_fq_bilinear_eq(
         prev_carry_bits = Some(carry_bits);
     }
 
-    // 3. Mod-q gate: ∑ alpha A(mod q) B(mod q) + ∑ beta C(mod q) - R(mod q)
-    //                + (2^270 - k_biased(mod q)) * p(mod q) == 0 (mod q)
+    // 3. Mod-q gate
     let mut g_q = Gate::empty();
     let mut rhs_q: Vec<(usize, Fr)> = Vec::new();
 
@@ -869,18 +901,17 @@ fn enforce_fq_bilinear_eq(
     }
 
     let p_mod_q = bn254_p_mod_q();
-    let mut two_64_pow = Fr::one();
-    let two_64_step = Fr::from(1u128 << 64);
+    let mut two_90_pow = Fr::one();
     for bits in &kb_bits {
-        let scale = two_64_pow * p_mod_q;
+        let scale = two_90_pow * p_mod_q;
         for (w, c) in limb_bits_form(bits) {
             rhs_q.push((w, c * scale));
         }
-        two_64_pow *= two_64_step;
+        two_90_pow *= two_90_fr;
     }
 
-    let two_270_mod_q = Fr::from(2u64).pow([K_BIAS_BITS as u64]);
-    rhs_q.push((0, -(two_270_mod_q * p_mod_q)));
+    let two_263_mod_q = Fr::from(2u64).pow([K_BIAS_BITS as u64]);
+    rhs_q.push((0, -(two_263_mod_q * p_mod_q)));
 
     g_q.linear = compact_form(rhs_q);
     b.push_gate(g_q);
@@ -907,8 +938,8 @@ impl SymFq2 {
     }
     fn alloc(b: &mut BooleanRelationBuilder, v: Fq2) -> Self {
         Self {
-            c0: SymFq::from_var(NonNativeFqVar::alloc(b, v.c0)),
-            c1: SymFq::from_var(NonNativeFqVar::alloc(b, v.c1)),
+            c0: SymFq::from_var(Fq90Var::alloc(b, v.c0)),
+            c1: SymFq::from_var(Fq90Var::alloc(b, v.c1)),
         }
     }
     fn sub(&self, other: &Self) -> Self {
@@ -935,9 +966,7 @@ impl SymFq2 {
             c1: self.c1.neg(),
         }
     }
-    /// Fused `Fq2` multiplication returning freshly reduced `SymFq2` (only 2 CRT reductions!).
     fn mul_fused(b: &mut BooleanRelationBuilder, a: &Self, y: &Self) -> Self {
-        // (a0 + a1 u)(y0 + y1 u) = (a0 y0 - a1 y1) + (a0 y1 + a1 y0) u
         let r0 = enforce_fq_bilinear_eq(
             b,
             &[
@@ -965,7 +994,6 @@ impl SymFq2 {
             c1: SymFq::from_var(r1),
         }
     }
-    /// Enforce `a * y + lin == 0` in `Fq2` with **0 output vars** (only 2 zero-residual CRT checks!).
     fn enforce_mul_plus_lin_zero(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, lin: &Self) {
         enforce_fq_bilinear_eq(
             b,
@@ -1003,10 +1031,6 @@ struct SymG2 {
     value: G2Affine,
 }
 
-/// Fused witness-assisted `G2` doubling + line evaluation at `A = (x_A, y_A)`:
-/// witnesses `(lambda, x3, y3)` (6 `Fq` vars), checks the 3 doubling equations with
-/// zero-residual CRT checks, and computes `(-lambda * x_A, -mu)` (4 `Fq` vars) directly
-/// for the `034` sparse line!
 fn fused_g2_double_and_eval_at_g1(
     b: &mut BooleanRelationBuilder,
     t: &SymG2,
@@ -1017,9 +1041,6 @@ fn fused_g2_double_and_eval_at_g1(
     let x3 = SymFq2::alloc(b, t2_val.x);
     let y3 = SymFq2::alloc(b, t2_val.y);
 
-    // 1. (2 * y_T) * lam - 3 * x_T^2 == 0
-    //    c0: 2 y0 l0 - 2 y1 l1 - 3 x0^2 + 3 x1^2 == 0
-    //    c1: 2 y0 l1 + 2 y1 l0 - 6 x0 x1 == 0
     enforce_fq_bilinear_eq(
         b,
         &[
@@ -1044,16 +1065,13 @@ fn fused_g2_double_and_eval_at_g1(
         false,
     );
 
-    // 2. lam^2 - (2 * x_T + x3) == 0
     let rhs_x = t.x.scale(-2).sub(&x3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &lam, &rhs_x);
 
-    // 3. lam * (x_T - x3) - (y_T + y3) == 0
     let dx = t.x.sub(&x3);
     let neg_y_sum = t.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
-    // Sparse 034 line: (y_A, 0, 0; -lam * x_A, -mu, 0) where -mu = lam * x_T - y_T
     let neg_lam_xa0 = enforce_fq_bilinear_eq(
         b,
         &[(-1, lam.c0.clone(), a.x.clone())],
@@ -1115,7 +1133,6 @@ fn fused_g2_double_and_eval_at_g1(
     )
 }
 
-/// Fused witness-assisted `G2` addition `T + Q` + sparse `034` line evaluation at `A`.
 fn fused_g2_add_and_eval_at_g1(
     b: &mut BooleanRelationBuilder,
     t: &SymG2,
@@ -1127,21 +1144,17 @@ fn fused_g2_add_and_eval_at_g1(
     let x3 = SymFq2::alloc(b, t3_val.x);
     let y3 = SymFq2::alloc(b, t3_val.y);
 
-    // 1. lam * (x_Q - x_T) - (y_Q - y_T) == 0
     let dx_qt = q.x.sub(&t.x);
     let neg_dy_qt = t.y.sub(&q.y);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx_qt, &neg_dy_qt);
 
-    // 2. lam^2 - x_T - x_Q - x3 == 0
     let neg_x_sum = t.x.neg().sub(&q.x).sub(&x3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &lam, &neg_x_sum);
 
-    // 3. lam * (x_T - x3) - y_T - y3 == 0
     let dx = t.x.sub(&x3);
     let neg_y_sum = t.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
-    // Sparse 034 line: (y_A, 0, 0; -lam * x_A, lam * x_T - y_T, 0)
     let neg_lam_xa0 = enforce_fq_bilinear_eq(
         b,
         &[(-1, lam.c0.clone(), a.x.clone())],
@@ -1203,8 +1216,6 @@ fn fused_g2_add_and_eval_at_g1(
     )
 }
 
-/// Evaluate a constant `G2` line `(lambda, mu)` at a symbolic `G1` point `P`
-/// with **only 2 linear CRT reductions** (for `-lambda * x_P`, zero bilinear products!).
 fn fused_eval_const_line_at_g1(
     b: &mut BooleanRelationBuilder,
     line: &AffineLine,
@@ -1279,8 +1290,6 @@ fn fq_to_small_i64(x: Fq) -> i64 {
     panic!("unexpected non-small basis product entry in Fq12 multiplication table");
 }
 
-/// Precomputed exact `Fq12` basis multiplication table:
-/// `(a * b)_k = ∑_{(alpha, u, v) ∈ table[k]} alpha * a_u * b_v`, with `alpha ∈ {-9, -1, 1, 9}`.
 fn fq12_mul_table() -> &'static [Vec<(i64, usize, usize)>; 12] {
     static TABLE: OnceLock<[Vec<(i64, usize, usize)>; 12]> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -1306,7 +1315,6 @@ fn fq12_mul_table() -> &'static [Vec<(i64, usize, usize)>; 12] {
     })
 }
 
-/// Symbolic 12-coordinate `Fq12` element.
 #[derive(Clone, Debug)]
 struct SymFq12 {
     c: [SymFq; 12],
@@ -1316,7 +1324,7 @@ impl SymFq12 {
     fn alloc(b: &mut BooleanRelationBuilder, val: Fq12) -> Self {
         let coords = fq12_to_coords(val);
         Self {
-            c: std::array::from_fn(|i| SymFq::from_var(NonNativeFqVar::alloc(b, coords[i]))),
+            c: std::array::from_fn(|i| SymFq::from_var(Fq90Var::alloc(b, coords[i]))),
         }
     }
 
@@ -1327,7 +1335,6 @@ impl SymFq12 {
         }
     }
 
-    /// Construct D-type BN254 sparse `034` line: `Fq12(Fq6(y_p, 0, 0), Fq6(d0, d1, 0))`.
     fn from_sparse_034(y_p: SymFq, d0: SymFq2, d1: SymFq2) -> Self {
         Self {
             c: [
@@ -1347,8 +1354,9 @@ impl SymFq12 {
         }
     }
 
-    /// Fused `Fq12 * Fq12` (automatically exploits zero coordinates in sparse `034` lines
-    /// and constant multipliers!). Only **12** CRT reductions total.
+    /// Fused `Fq12 * Fq12` automatically skipping identically zero output coordinates
+    /// (e.g., `034 × 034` sparse line pairing automatically emits only **10** CRT reductions
+    /// instead of 12, saving 2 reductions per Miller loop step!).
     fn mul_fused(b: &mut BooleanRelationBuilder, a: &Self, y: &Self) -> Self {
         let table = fq12_mul_table();
         let out = std::array::from_fn(|k| {
@@ -1359,17 +1367,18 @@ impl SymFq12 {
                 }
                 prods.push((alpha, a.c[u].clone(), y.c[v].clone()));
             }
+            if prods.is_empty() {
+                return SymFq::zero();
+            }
             let r = enforce_fq_bilinear_eq(b, &prods, &[], Fq::zero(), true).unwrap();
             SymFq::from_var(r)
         });
         Self { c: out }
     }
 
-    /// Fused `Fq12::square` combining symmetric off-diagonal products `2 * a_u * a_v`!
     fn square_fused(b: &mut BooleanRelationBuilder, a: &Self) -> Self {
         let table = fq12_mul_table();
         let out = std::array::from_fn(|k| {
-            let mut prods: Vec<(i64, SymFq, SymFq)> = Vec::new();
             let mut pairs: std::collections::BTreeMap<(usize, usize), i64> =
                 std::collections::BTreeMap::new();
             for &(alpha, u, v) in &table[k] {
@@ -1379,10 +1388,14 @@ impl SymFq12 {
                 let key = if u <= v { (u, v) } else { (v, u) };
                 *pairs.entry(key).or_insert(0) += alpha;
             }
+            let mut prods = Vec::new();
             for ((u, v), coeff) in pairs {
                 if coeff != 0 {
                     prods.push((coeff, a.c[u].clone(), a.c[v].clone()));
                 }
+            }
+            if prods.is_empty() {
+                return SymFq::zero();
             }
             let r = enforce_fq_bilinear_eq(b, &prods, &[], Fq::zero(), true).unwrap();
             SymFq::from_var(r)
@@ -1390,7 +1403,6 @@ impl SymFq12 {
         Self { c: out }
     }
 
-    /// Enforce `a * y == target_const` with **0 output variable allocations**!
     fn enforce_mul_eq_const(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, target: Fq12) {
         let table = fq12_mul_table();
         let target_c = fq12_to_coords(target);
@@ -1406,7 +1418,6 @@ impl SymFq12 {
         }
     }
 
-    /// Enforce `a1 * b1 - a2 * b2 == 0` in `Fq12` with **0 output variable allocations**!
     fn enforce_mul_eq_mul(
         b: &mut BooleanRelationBuilder,
         a1: &Self,
@@ -1429,10 +1440,7 @@ impl SymFq12 {
         }
     }
 
-    /// Apply Frobenius map `x -> x^(p^power)` (`power ∈ {1, 2, 3}`) via exact `12 × 12`
-    /// constant matrix from `ark_bn254::Fq12::frobenius_map_in_place` (0 bilinear products!).
     fn frobenius_fused(b: &mut BooleanRelationBuilder, a: &Self, power: usize) -> Self {
-        // Compute exact 12x12 Fq linear matrix M where frob(e_u)_k = M[k][u]
         let mut mat = [[Fq::zero(); 12]; 12];
         for u in 0..12 {
             let mut c = [Fq::zero(); 12];
@@ -1460,7 +1468,6 @@ impl SymFq12 {
                 }
             }
             if prods.is_empty() && lins.len() == 1 && (lins[0].0 == 1 || lins[0].0 == -1) {
-                // Pure copy or negation (e.g. coordinate 0 or 1): 0 vars, 0 gates!
                 return lins[0].1.scale(lins[0].0);
             }
             let r = enforce_fq_bilinear_eq(b, &prods, &lins, Fq::zero(), true).unwrap();
@@ -1470,7 +1477,6 @@ impl SymFq12 {
     }
 }
 
-/// Fused `G2` Frobenius endomorphism `pi_p(B)` (4 linear CRT reductions, 0 bilinear products!).
 fn fused_g2_frobenius_p(b: &mut BooleanRelationBuilder, q: &SymG2) -> SymG2 {
     let xi = Fq2::new(Fq::from(9u64), Fq::one());
     let mut p_m1 = <Fq as PrimeField>::MODULUS.0;
@@ -1496,7 +1502,6 @@ fn fused_g2_frobenius_p(b: &mut BooleanRelationBuilder, q: &SymG2) -> SymG2 {
     }
 }
 
-/// Fused `-pi_{p^2}(B)` (2 linear CRT reductions + free negation!).
 fn fused_g2_neg_frobenius_p2(b: &mut BooleanRelationBuilder, q: &SymG2) -> SymG2 {
     let q1 = fused_g2_frobenius_p(b, q);
     let q2 = fused_g2_frobenius_p(b, &q1);
@@ -1507,12 +1512,9 @@ fn fused_g2_neg_frobenius_p2(b: &mut BooleanRelationBuilder, q: &SymG2) -> SymG2
     }
 }
 
-/// Allocate `k ∈ {0, 1, 2}` as 2 mutually exclusive Boolean bits `(k0, k1)` and select `w0^k`
-/// using only 2 bits + 1 gate + 12 linear `Fq` selections (0 `Fq` multiplications!).
 fn fused_select_w0_pow(b: &mut BooleanRelationBuilder, k: u8, w0: Fq12) -> SymFq12 {
     let k0 = b.alloc_bit(k == 1);
     let k1 = b.alloc_bit(k == 2);
-    // k0 * k1 == 0
     let mut g = Gate::empty();
     g.add_product(vec![(k0.0, Fr::one())], vec![(k1.0, Fr::one())]);
     b.push_gate(g);
@@ -1528,13 +1530,11 @@ fn fused_select_w0_pow(b: &mut BooleanRelationBuilder, k: u8, w0: Fq12) -> SymFq
     });
 
     let out = std::array::from_fn(|idx| {
-        let v = NonNativeFqVar::alloc(b, selected[idx]);
-        let l_one = fq_to_limbs(c_one[idx]);
-        let l_w0 = fq_to_limbs(c_w0[idx]);
-        let l_w02 = fq_to_limbs(c_w02[idx]);
-        // Exact limb-by-limb linear selection:
-        //   v_t = l_one[t] + k0 * (l_w0[t] - l_one[t]) + k1 * (l_w02[t] - l_one[t])
-        for t in 0..4 {
+        let v = Fq90Var::alloc(b, selected[idx]);
+        let l_one = fq_to_limbs_90(c_one[idx]);
+        let l_w0 = fq_to_limbs_90(c_w0[idx]);
+        let l_w02 = fq_to_limbs_90(c_w02[idx]);
+        for t in 0..3 {
             let mut gl = Gate::empty();
             let mut lin = v.limb_form(t);
             let f0 = Fr::from(l_one[t]);
@@ -1551,13 +1551,10 @@ fn fused_select_w0_pow(b: &mut BooleanRelationBuilder, k: u8, w0: Fq12) -> SymFq
     SymFq12 { c: out }
 }
 
-/// Enforce G1 curve equation `y^2 - x^3 - 3 == 0` over BN254 `Fq` (only 1 auxiliary `x^2`
-/// + 1 zero-residual check!).
 fn fused_enforce_g1_on_curve(b: &mut BooleanRelationBuilder, p: &SymG1) {
     let x2 =
         enforce_fq_bilinear_eq(b, &[(1, p.x.clone(), p.x.clone())], &[], Fq::zero(), true).unwrap();
     let x2_sym = SymFq::from_var(x2);
-    // y^2 - x2 * x == 3
     enforce_fq_bilinear_eq(
         b,
         &[(1, p.y.clone(), p.y.clone()), (-1, x2_sym, p.x.clone())],
@@ -1567,11 +1564,9 @@ fn fused_enforce_g1_on_curve(b: &mut BooleanRelationBuilder, p: &SymG1) {
     );
 }
 
-/// Enforce G2 curve equation `y^2 - x^3 - 3/(9+u) == 0` over BN254 `Fq2`.
 fn fused_enforce_g2_on_curve(b: &mut BooleanRelationBuilder, q: &SymG2) {
     let x2 = SymFq2::mul_fused(b, &q.x, &q.x);
     let b_twist = Fq2::from(3u64) * Fq2::new(Fq::from(9u64), Fq::one()).inverse().unwrap();
-    // y^2 - x2 * x == b_twist
     enforce_fq_bilinear_eq(
         b,
         &[
@@ -1598,11 +1593,8 @@ fn fused_enforce_g2_on_curve(b: &mut BooleanRelationBuilder, q: &SymG2) {
 }
 
 /// Compile the **complete BN254 Groth16 optimal Ate pairing verifier** into a compressed
-/// Praxis `Relation<Fr>` using fused symbolic-limb high-fan-in CRT gates.
-///
-/// Mathematically checks the exact same Groth16 verification equation as
-/// [`crate::groth16_pairing::compile_full_groth16_pairing_verifier`], with **>15× fewer
-/// Boolean variables** and **>20× fewer gates**.
+/// Praxis `Relation<Fr>` using 3×90-bit symbolic-limb CRT gates (`mod 2^270` + `mod q`)
+/// and fused `034 × 034` sparse line pairing.
 pub fn compile_fused_groth16_pairing_verifier(
     pkg: &IronwoodGroth16Package,
 ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
@@ -1610,10 +1602,10 @@ pub fn compile_fused_groth16_pairing_verifier(
     let naf = bn254_ate_naf();
     let mut b = BooleanRelationBuilder::new();
 
-    // 1. Allocate proof (A, B, C) and enforce curve membership with fused zero-residual gates
+    // 1. Allocate proof (A, B, C) and enforce curve membership with zero-residual gates
     let a_sym = SymG1 {
-        x: SymFq::from_var(NonNativeFqVar::alloc(&mut b, pkg.proof.a.x)),
-        y: SymFq::from_var(NonNativeFqVar::alloc(&mut b, pkg.proof.a.y)),
+        x: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.a.x)),
+        y: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.a.y)),
     };
     fused_enforce_g1_on_curve(&mut b, &a_sym);
 
@@ -1625,12 +1617,11 @@ pub fn compile_fused_groth16_pairing_verifier(
     fused_enforce_g2_on_curve(&mut b, &b_sym);
 
     let c_sym = SymG1 {
-        x: SymFq::from_var(NonNativeFqVar::alloc(&mut b, pkg.proof.c.x)),
-        y: SymFq::from_var(NonNativeFqVar::alloc(&mut b, pkg.proof.c.y)),
+        x: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.c.x)),
+        y: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.c.y)),
     };
     fused_enforce_g1_on_curve(&mut b, &c_sym);
 
-    // Free symbolic negations (0 vars, 0 gates!)
     let neg_c_sym = SymG1 {
         x: c_sym.x.clone(),
         y: c_sym.y.neg(),
@@ -1646,7 +1637,7 @@ pub fn compile_fused_groth16_pairing_verifier(
     let c_inv_fq12 = SymFq12::alloc(&mut b, pw.c_inv);
     SymFq12::enforce_mul_eq_const(&mut b, &c_fq12, &c_inv_fq12, Fq12::one());
 
-    // 3. Fused 64-step optimal Ate Miller loop: ML(A, B) * ML(-C, delta) * c^(-(6x+2))
+    // 3. Fused 64-step optimal Ate Miller loop with 034 x 034 sparse line pairing
     let mut t_sym = b_sym.clone();
     let mut f_sym = c_inv_fq12.clone();
     let mut d_idx = 0usize;
@@ -1658,25 +1649,26 @@ pub fn compile_fused_groth16_pairing_verifier(
         d_idx += 1;
 
         let f2 = SymFq12::square_fused(&mut b, &f_sym);
-        let f2_lb = SymFq12::mul_fused(&mut b, &f2, &l_b);
-        f_sym = SymFq12::mul_fused(&mut b, &f2_lb, &l_d);
+        // Pair two 034 sparse lines (only 10 non-zero Fq coords!) before multiplying into f2
+        let l_pair = SymFq12::mul_fused(&mut b, &l_b, &l_d);
+        f_sym = SymFq12::mul_fused(&mut b, &f2, &l_pair);
 
         if digit == 1 {
             let (t3, l_b_add) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &b_sym, &a_sym);
             t_sym = t3;
             let l_d_add = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
             d_idx += 1;
-            let f_lb = SymFq12::mul_fused(&mut b, &f_sym, &l_b_add);
-            let f_ld = SymFq12::mul_fused(&mut b, &f_lb, &l_d_add);
-            f_sym = SymFq12::mul_fused(&mut b, &f_ld, &c_inv_fq12);
+            let l_pair_add = SymFq12::mul_fused(&mut b, &l_b_add, &l_d_add);
+            let f_lp = SymFq12::mul_fused(&mut b, &f_sym, &l_pair_add);
+            f_sym = SymFq12::mul_fused(&mut b, &f_lp, &c_inv_fq12);
         } else if digit == -1 {
             let (t3, l_b_sub) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &neg_b_sym, &a_sym);
             t_sym = t3;
             let l_d_sub = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
             d_idx += 1;
-            let f_lb = SymFq12::mul_fused(&mut b, &f_sym, &l_b_sub);
-            let f_ld = SymFq12::mul_fused(&mut b, &f_lb, &l_d_sub);
-            f_sym = SymFq12::mul_fused(&mut b, &f_ld, &c_fq12);
+            let l_pair_sub = SymFq12::mul_fused(&mut b, &l_b_sub, &l_d_sub);
+            let f_lp = SymFq12::mul_fused(&mut b, &f_sym, &l_pair_sub);
+            f_sym = SymFq12::mul_fused(&mut b, &f_lp, &c_fq12);
         }
     }
 
@@ -1687,13 +1679,13 @@ pub fn compile_fused_groth16_pairing_verifier(
     let (t_f1, l_b1) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &q1_sym, &a_sym);
     let l_d1 = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
     d_idx += 1;
-    let f_1 = SymFq12::mul_fused(&mut b, &f_sym, &l_b1);
-    let f_1d = SymFq12::mul_fused(&mut b, &f_1, &l_d1);
+    let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
+    let f_1 = SymFq12::mul_fused(&mut b, &f_sym, &l_pair1);
 
     let (_t_f2, l_b2) = fused_g2_add_and_eval_at_g1(&mut b, &t_f1, &q2_sym, &a_sym);
     let l_d2 = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
-    let f_2 = SymFq12::mul_fused(&mut b, &f_1d, &l_b2);
-    let f_end = SymFq12::mul_fused(&mut b, &f_2, &l_d2);
+    let l_pair2 = SymFq12::mul_fused(&mut b, &l_b2, &l_d2);
+    let f_end = SymFq12::mul_fused(&mut b, &f_1, &l_pair2);
 
     // 5. Final pairing identity: f_end * M_const * w0^k * c^(p^2) - c^p * c^(p^3) == 0
     let w0_k_sym = fused_select_w0_pow(&mut b, pw.k, pw.w0);
@@ -1743,25 +1735,23 @@ mod tests {
             compile_fused_groth16_pairing_verifier(&pkg).expect("fused Groth16 compile");
         assert!(rel.is_witness(&praxis_wit));
 
-        // Verify dramatic compression vs unfused compiler (43.7M vars / 384k gates)
+        // Verify 3x90-bit CRT + 034x034 line pairing compresses under 3.5M vars / 18k gates
         assert!(
-            metrics.num_vars < 5_000_000,
-            "expected < 5M vars, got {}",
+            metrics.num_vars < 3_500_000,
+            "expected < 3.5M vars, got {}",
             metrics.num_vars
         );
         assert!(
-            metrics.num_gates < 40_000,
-            "expected < 40k gates, got {}",
+            metrics.num_gates < 18_000,
+            "expected < 18k gates, got {}",
             metrics.num_gates
         );
-        // Fits comfortably inside Params.main's U = 2048 (products_max = 2047)
         assert!(
             metrics.max_products_per_gate <= 2047,
             "exceeded Params.main products_max: {}",
             metrics.max_products_per_gate
         );
 
-        // Flip 1 bit of proof.a.x -> rejected!
         let mut bad_wit = praxis_wit;
         bad_wit[1] = Fr::one() - bad_wit[1];
         assert!(!rel.is_witness(&bad_wit));
