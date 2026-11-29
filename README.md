@@ -31,29 +31,58 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 | `praxis-ironwood::compiler`, `bn254_verifier` | `BooleanRelationBuilder` + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets | `praxis-lean/Praxis/Relation.lean` |
 | `praxis-ironwood::groth16_pairing` | Complete BN254 Groth16 optimal Ate pairing verifier compiled into Praxis Boolean quadratic gates (D-type Miller loop, witness-assisted final exponentiation with 3-Sylow cube root, `Fq12` Karatsuba & Frobenius) | Architecture A verifier |
 | `praxis-ironwood::groth16_bridge` | `IronwoodActionStatementCircuit` & `IronwoodActionBindingCircuit` over BN254 (`ark-groth16`) | Architecture A bridge |
-| `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, and streaming `ZCPX` witness encryption | CLI binary |
+| `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope + zero-auxiliary-variable Boolean Multivariate Quadratic (`MQ`) one-way commitment native to Praxis gates | Hybrid WE layer |
+| `praxis-ironwood::usecases` | End-to-end POCs for **Use Case 1 (Shielded Atomic Swap)** and **Use Case 2 (Pay-to-Decrypt Shielded Data Marketplace)** over real BN254 pairings | Application POCs |
+| `praxis-cli` (`zcash-praxis`) | End-to-end CLI for parameter inspection, Ironwood verification, Groth16 verifier compilation, streaming `ZCPX` WE, and file-based `swap-*` / `pay-*` POC workflows | CLI binary |
 
 ## Quickstart
 
-Run the full release test suite (28 unit & integration tests across `praxis-core` and `praxis-ironwood`):
+Run the full release test suite (32 unit & integration tests across `praxis-core` and `praxis-ironwood`):
 
 ```bash
 cargo test --workspace --release
 ```
 
-Run the `zcash-praxis` CLI subcommands:
+Run both end-to-end use-case POCs (Atomic Swap + Pay-to-Decrypt) on real BN254 pairings:
 
 ```bash
-# Inspect validated Params.main (100-bit BN254) and ZCPX ~7.88 GiB wire budget
+cargo run --release --bin zcash-praxis -- demo-usecases
+```
+
+### Interactive File-Based Use-Case Workflows
+
+**Use Case 1 — Shielded Atomic Swap (lock any file to a Zcash Ironwood note spend):**
+
+```bash
+# 1. Bob generates an authentic Ironwood spend witness & shares only public lock.json
+zcash-praxis swap-setup --out-lock lock.json --out-witness witness.json
+
+# 2. Alice encrypts a secret file using ONLY public lock.json
+zcash-praxis swap-lock --lock lock.json --in secret.txt --out swap.zcpxe
+
+# 3. Bob verifies full Ironwood ActionSpec & decrypts via BN254 Praxis pairings
+zcash-praxis swap-claim --in swap.zcpxe --witness witness.json --out recovered.txt
+```
+
+**Use Case 2 — Pay-to-Decrypt Shielded Data Marketplace (encrypt to a minimum price without knowing exact payment):**
+
+```bash
+# 1. Merchant Alice encrypts dataset.bin for >= 0.5 ZEC (50,000,000 zat)
+zcash-praxis pay-lock --in dataset.bin --price 50000000 --out listing.zcpxe --out-merchant merchant.json
+
+# 2. Buyer Bob pays 0.75 ZEC (75,000,000 zat) to Alice's diversified Pallas address
+zcash-praxis pay-buy --merchant merchant.json --amount 75000000 --out-receipt receipt.json
+
+# 3. Buyer verifies Ironwood ActionSpec + Groth16 + BN254 pairing inequality (v_new >= min_price)
+zcash-praxis pay-decrypt --in listing.zcpxe --receipt receipt.json --out unlocked.bin
+```
+
+Other CLI commands:
+
+```bash
 cargo run --release --bin zcash-praxis -- params-info
-
-# Verify a complete Zcash Ironwood (NU6.3) ActionSpec witness (Poseidon + Sinsemilla + depth-32 Merkle)
 cargo run --release --bin zcash-praxis -- ironwood-verify
-
-# Prove an Ironwood Action in BN254 Groth16 and compile the complete optimal Ate pairing verifier
 cargo run --release --bin zcash-praxis -- groth16-compile
-
-# Run end-to-end streaming BN254 Witness Encryption (ZCPX) with constant-RAM decryption
 cargo run --release --bin zcash-praxis -- demo-we
 ```
 

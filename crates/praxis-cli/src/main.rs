@@ -1,15 +1,19 @@
 //! `zcash-praxis` CLI: Inspect Praxis `Params.main`, verify full Zcash Ironwood (NU6.3)
-//! Actions, compile complete BN254 Groth16 optimal Ate pairing verifiers into Praxis
-//! Boolean relations, and run end-to-end streaming BN254 witness encryption (`ZCPX`).
+//! Actions, compile complete BN254 Groth16 optimal Ate pairing verifiers, and run real
+//! end-to-end file-encrypting Witness Encryption POCs for:
+//! - Use Case 1: Shielded Atomic Swap / Spend-Locked Secret Release (`swap-*`)
+//! - Use Case 2: Pay-to-Decrypt / Shielded Ironwood Data Marketplace (`pay-*`)
 
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use ark_bn254::Fr;
+use group::Group;
+use pasta_curves::pallas;
 use praxis_core::{
     Blake3FormOracle, Blake3Kdf, Msg, Params, Relation, RowPoints, SparsePublicParams, SparseQap,
     decrypt_streaming_bn254, encrypt_streaming_bn254,
@@ -17,10 +21,15 @@ use praxis_core::{
     wire_byte_len,
 };
 use praxis_ironwood::{
-    BooleanRelationBuilder, FullIronwoodActionWitness, compile_full_groth16_pairing_verifier,
-    prove_full_ironwood_action_groth16,
+    BooleanRelationBuilder, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
+    IronwoodActionPublic, IronwoodActionPublicJson, PayToDecryptReceipt, PayToDecryptReceiptJson,
+    claim_atomic_swap, compile_full_groth16_pairing_verifier, compute_pay_auth_digest,
+    compute_swap_lock_digest, decrypt_pay_to_decrypt, derive_swap_secret, encrypt_atomic_swap,
+    encrypt_pay_to_decrypt, mq_digest_from_hex, mq_digest_to_hex, pallas_point_from_hex,
+    pallas_point_to_hex, prove_full_ironwood_action_groth16, sample_merchant_payment,
 };
-use rand::{SeedableRng, rngs::StdRng};
+use rand::{RngCore, SeedableRng, rngs::StdRng};
+use serde::{Deserialize, Serialize};
 
 fn print_usage() {
     eprintln!(
@@ -30,15 +39,68 @@ zcash-praxis — Practical Witness Encryption (Praxis) for Zcash Ironwood (NU6.3
 USAGE:
     zcash-praxis <COMMAND> [OPTIONS]
 
-COMMANDS:
+CORE COMMANDS:
     params-info              Validate and display Praxis BN254 Params.main & ZCPX wire budget
     ironwood-verify          Verify a complete Zcash Ironwood (NU6.3) ActionSpec witness
     groth16-compile          Prove an Ironwood Action in BN254 Groth16 and compile the full
                              optimal Ate pairing verifier into a Praxis Boolean Relation
-    demo-we [--out <FILE>]   Run end-to-end streaming BN254 Witness Encryption (ZCPX) locked
-                             to an Ironwood Action predicate, with constant-RAM decryption
+    demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
+    demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
+                             end-to-end on real BN254 pairings with negative tamper tests
+
+USE CASE 1 — SHIELDED ATOMIC SWAP (FILE LOCKED TO IRONWOOD NOTE SPEND):
+    swap-setup   --out-lock <LOCK.json> --out-witness <WIT.json> [--seed <U64>]
+    swap-lock    --lock <LOCK.json> --in <SECRET_FILE> --out <SWAP.zcpxe> [--desc <TEXT>]
+    swap-claim   --in <SWAP.zcpxe> --witness <WIT.json> --out <OUT_FILE>
+
+USE CASE 2 — PAY-TO-DECRYPT (SHIELDED IRONWOOD DATA MARKETPLACE):
+    pay-lock     --in <DATA_FILE> --price <ZAT> --out <LISTING.zcpxe> --out-merchant <MERCH.json> [--desc <TEXT>]
+    pay-buy      --merchant <MERCH.json> --amount <ZAT> --out-receipt <RECEIPT.json> [--seed <U64>]
+    pay-decrypt  --in <LISTING.zcpxe> --receipt <RECEIPT.json> --out <OUT_FILE> [--no-groth16]
+
     help                     Show this help message"
     );
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SwapLockBundleJson {
+    action_public: IronwoodActionPublicJson,
+    disable_cross_address: bool,
+    mq_digest_hex: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MerchantBundleJson {
+    merchant_gd_hex: String,
+    merchant_pkd_hex: String,
+    min_price_zatoshis: u64,
+    require_same_address: bool,
+    pay_auth_secret_hex: String,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex_16(s: &str) -> Result<[u8; 16], String> {
+    if s.len() != 32 {
+        return Err(format!("expected 32 hex chars (16 bytes), got {}", s.len()));
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+            .map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn req_opt(val: Option<String>, flag: &str) -> Result<String, String> {
+    val.ok_or_else(|| format!("missing required option {flag}"))
 }
 
 fn cmd_params_info() -> Result<(), String> {
@@ -96,7 +158,6 @@ fn cmd_ironwood_verify() -> Result<(), String> {
         return Err("authentic Ironwood Action failed ActionSpec verification".into());
     }
 
-    // Verify NU6.3 cross-address enforcement
     let cross_wit = FullIronwoodActionWitness::sample(99, 50_000, 20_000, false);
     let cross_pub = cross_wit
         .derive_public(true, true)
@@ -153,7 +214,6 @@ fn cmd_groth16_compile() -> Result<(), String> {
         return Err("compiled BN254 Groth16 pairing verifier rejected honest witness".into());
     }
 
-    // Flip 1 bit of witness to confirm soundness
     let mut tampered = praxis_wit;
     tampered[0] = Fr::from(1u64) - tampered[0];
     if rel.is_witness(&tampered) {
@@ -190,7 +250,6 @@ fn cmd_demo_we(out_path: Option<PathBuf>) -> Result<(), String> {
         return Err("Ironwood action failed ActionSpec".into());
     }
 
-    // Lock a 32-byte payload to an Ironwood-bound 8-bit opening XOR predicate over BN254.
     let action_byte = action_pub.canonical_bytes()[0];
     let secret_opening: u8 = 0b1011_0101;
     let expected_xor: u8 = secret_opening ^ action_byte;
@@ -258,7 +317,6 @@ fn cmd_demo_we(out_path: Option<PathBuf>) -> Result<(), String> {
                 .map_err(|e| format!("streaming decrypt failed: {e}"))?
                 .ok_or_else(|| "honest witness failed to recover secret".to_string())?;
 
-        // Also verify a wrong witness is rejected cleanly
         let mut wrong_bits = vec![false; 24];
         for i in 0..8 {
             wrong_bits[i] = (((secret_opening ^ 1) >> i) & 1) == 1;
@@ -305,6 +363,479 @@ fn cmd_demo_we(out_path: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Use Case 1: Shielded Atomic Swap CLI commands
+// ---------------------------------------------------------------------------
+
+fn cmd_swap_setup(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
+    let mut out_lock = None;
+    let mut out_wit = None;
+    let mut seed: u64 = 777;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out-lock" => out_lock = args.next(),
+            "--out-witness" => out_wit = args.next(),
+            "--seed" => {
+                let s = req_opt(args.next(), "--seed")?;
+                seed = s.parse().map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            other => return Err(format!("unknown option '{other}' for swap-setup")),
+        }
+    }
+    let out_lock = req_opt(out_lock, "--out-lock")?;
+    let out_wit = req_opt(out_wit, "--out-witness")?;
+
+    let wit = FullIronwoodActionWitness::sample(seed, 100_000_000, 99_990_000, true);
+    let action_pub = wit
+        .derive_public(true, true)
+        .ok_or_else(|| "failed to derive authentic Ironwood Action public inputs".to_string())?;
+    let swap_secret = derive_swap_secret(&wit);
+    let mq_digest = compute_swap_lock_digest(&action_pub, &swap_secret);
+
+    let lock = SwapLockBundleJson {
+        action_public: IronwoodActionPublicJson::from(&action_pub),
+        disable_cross_address: true,
+        mq_digest_hex: mq_digest_to_hex(&mq_digest),
+    };
+    let wit_json = FullIronwoodActionWitnessJson::from(&wit);
+
+    fs::write(
+        &out_lock,
+        serde_json::to_string_pretty(&lock).map_err(|e| format!("json error: {e}"))?,
+    )
+    .map_err(|e| format!("write {out_lock}: {e}"))?;
+    fs::write(
+        &out_wit,
+        serde_json::to_string_pretty(&wit_json).map_err(|e| format!("json error: {e}"))?,
+    )
+    .map_err(|e| format!("write {out_wit}: {e}"))?;
+
+    println!("=== Use Case 1: Ironwood Atomic Swap Setup ===");
+    println!("  Public lock written    : {out_lock} (contains ZERO secret material)");
+    println!("  Private witness written: {out_wit}");
+    println!("  Target nullifier nf_old: {}", lock.action_public.nf_old);
+    Ok(())
+}
+
+fn cmd_swap_lock(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
+    let mut lock_path = None;
+    let mut in_path = None;
+    let mut out_path = None;
+    let mut desc = "Zcash Ironwood Shielded Atomic Swap".to_string();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--lock" => lock_path = args.next(),
+            "--in" => in_path = args.next(),
+            "--out" => out_path = args.next(),
+            "--desc" => desc = req_opt(args.next(), "--desc")?,
+            other => return Err(format!("unknown option '{other}' for swap-lock")),
+        }
+    }
+    let lock_path = req_opt(lock_path, "--lock")?;
+    let in_path = req_opt(in_path, "--in")?;
+    let out_path = req_opt(out_path, "--out")?;
+
+    let t0 = Instant::now();
+    let lock_str = fs::read_to_string(&lock_path).map_err(|e| format!("read {lock_path}: {e}"))?;
+    let lock: SwapLockBundleJson =
+        serde_json::from_str(&lock_str).map_err(|e| format!("parse {lock_path}: {e}"))?;
+    let action_pub = IronwoodActionPublic::try_from(&lock.action_public)?;
+    let mq_digest = mq_digest_from_hex(&lock.mq_digest_hex)?;
+    let plaintext = fs::read(&in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+
+    let f = File::create(&out_path).map_err(|e| format!("create {out_path}: {e}"))?;
+    let mut w = BufWriter::new(f);
+    let mut rng = rand::thread_rng();
+    let manifest = encrypt_atomic_swap(
+        &mut w,
+        &action_pub,
+        lock.disable_cross_address,
+        &mq_digest,
+        desc,
+        &plaintext,
+        &mut rng,
+    )?;
+    drop(w);
+
+    let out_size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    println!("=== Use Case 1: Atomic Swap Locked (ZPXE + BN254 ZCPX) ===");
+    println!(
+        "  Input payload          : {in_path} ({} bytes)",
+        plaintext.len()
+    );
+    println!("  Locked envelope        : {out_path} ({out_size} bytes)");
+    println!(
+        "  Praxis circuit         : N = {}, gates = {}, U = {}",
+        manifest.praxis_params.n_vars, manifest.praxis_params.gates_max, manifest.praxis_params.u
+    );
+    println!("  Elapsed                : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_swap_claim(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut wit_path = None;
+    let mut out_path = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = args.next(),
+            "--witness" => wit_path = args.next(),
+            "--out" => out_path = args.next(),
+            other => return Err(format!("unknown option '{other}' for swap-claim")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let wit_path = req_opt(wit_path, "--witness")?;
+    let out_path = req_opt(out_path, "--out")?;
+
+    let t0 = Instant::now();
+    let wit_str = fs::read_to_string(&wit_path).map_err(|e| format!("read {wit_path}: {e}"))?;
+    let wit_json: FullIronwoodActionWitnessJson =
+        serde_json::from_str(&wit_str).map_err(|e| format!("parse {wit_path}: {e}"))?;
+    let witness = FullIronwoodActionWitness::try_from(&wit_json)?;
+
+    let f = File::open(&in_path).map_err(|e| format!("open {in_path}: {e}"))?;
+    let mut r = BufReader::new(f);
+    let (manifest, plaintext) = claim_atomic_swap(&mut r, &witness)?;
+
+    fs::write(&out_path, &plaintext).map_err(|e| format!("write {out_path}: {e}"))?;
+    println!("=== Use Case 1: Atomic Swap Claimed & Decrypted ===");
+    println!("  Listing description    : {}", manifest.description);
+    println!("  Ironwood ActionSpec    : PASS (Poseidon + Sinsemilla + depth-32 Merkle + NU6.3)");
+    println!("  BN254 Praxis decrypt   : PASS (128-bit MQ preimage + nullifier verified)");
+    println!(
+        "  Recovered file         : {out_path} ({} bytes)",
+        plaintext.len()
+    );
+    println!("  Elapsed                : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Use Case 2: Pay-to-Decrypt Shielded Marketplace CLI commands
+// ---------------------------------------------------------------------------
+
+fn cmd_pay_lock(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut out_path = None;
+    let mut out_merchant = None;
+    let mut price: Option<u64> = None;
+    let mut desc = "Zcash Ironwood Pay-to-Decrypt Listing".to_string();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = args.next(),
+            "--out" => out_path = args.next(),
+            "--out-merchant" => out_merchant = args.next(),
+            "--price" => {
+                let s = req_opt(args.next(), "--price")?;
+                price = Some(s.parse().map_err(|e| format!("invalid --price: {e}"))?);
+            }
+            "--desc" => desc = req_opt(args.next(), "--desc")?,
+            other => return Err(format!("unknown option '{other}' for pay-lock")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let out_path = req_opt(out_path, "--out")?;
+    let out_merchant = req_opt(out_merchant, "--out-merchant")?;
+    let min_price = price.ok_or_else(|| "missing required option --price".to_string())?;
+
+    let t0 = Instant::now();
+    let plaintext = fs::read(&in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let mut rng = rand::thread_rng();
+
+    // Generate merchant's diversified Pallas payment address & listing auth secret
+    let g = pallas::Point::generator();
+    let gd_scalar = pallas::Scalar::from(rng.next_u64().max(1));
+    let ivk_scalar = pallas::Scalar::from(rng.next_u64().max(1));
+    let merchant_gd = g * gd_scalar;
+    let merchant_pkd = merchant_gd * ivk_scalar;
+    let mut pay_auth_secret = [0u8; 16];
+    rng.fill_bytes(&mut pay_auth_secret);
+
+    let auth_digest =
+        compute_pay_auth_digest(&merchant_gd, &merchant_pkd, min_price, &pay_auth_secret);
+
+    let f = File::create(&out_path).map_err(|e| format!("create {out_path}: {e}"))?;
+    let mut w = BufWriter::new(f);
+    let manifest = encrypt_pay_to_decrypt(
+        &mut w,
+        &merchant_gd,
+        &merchant_pkd,
+        min_price,
+        false,
+        &auth_digest,
+        desc,
+        &plaintext,
+        &mut rng,
+    )?;
+    drop(w);
+
+    let merchant = MerchantBundleJson {
+        merchant_gd_hex: pallas_point_to_hex(&merchant_gd),
+        merchant_pkd_hex: pallas_point_to_hex(&merchant_pkd),
+        min_price_zatoshis: min_price,
+        require_same_address: false,
+        pay_auth_secret_hex: encode_hex(&pay_auth_secret),
+    };
+    fs::write(
+        &out_merchant,
+        serde_json::to_string_pretty(&merchant).map_err(|e| format!("json error: {e}"))?,
+    )
+    .map_err(|e| format!("write {out_merchant}: {e}"))?;
+
+    let out_size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    println!("=== Use Case 2: Pay-to-Decrypt Listing Created ===");
+    println!(
+        "  Dataset file           : {in_path} ({} bytes)",
+        plaintext.len()
+    );
+    println!("  Encrypted listing      : {out_path} ({out_size} bytes)");
+    println!("  Merchant bundle        : {out_merchant}");
+    println!("  Minimum price          : {min_price} zatoshis (exact buyer amount unknown!)");
+    println!(
+        "  Praxis circuit         : N = {}, gates = {}, U = {}",
+        manifest.praxis_params.n_vars, manifest.praxis_params.gates_max, manifest.praxis_params.u
+    );
+    println!("  Elapsed                : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_pay_buy(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
+    let mut merch_path = None;
+    let mut out_receipt = None;
+    let mut amount: Option<u64> = None;
+    let mut seed: u64 = 9001;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--merchant" => merch_path = args.next(),
+            "--out-receipt" => out_receipt = args.next(),
+            "--amount" => {
+                let s = req_opt(args.next(), "--amount")?;
+                amount = Some(s.parse().map_err(|e| format!("invalid --amount: {e}"))?);
+            }
+            "--seed" => {
+                let s = req_opt(args.next(), "--seed")?;
+                seed = s.parse().map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            other => return Err(format!("unknown option '{other}' for pay-buy")),
+        }
+    }
+    let merch_path = req_opt(merch_path, "--merchant")?;
+    let out_receipt = req_opt(out_receipt, "--out-receipt")?;
+    let amount = amount.ok_or_else(|| "missing required option --amount".to_string())?;
+
+    let merch_str =
+        fs::read_to_string(&merch_path).map_err(|e| format!("read {merch_path}: {e}"))?;
+    let merch: MerchantBundleJson =
+        serde_json::from_str(&merch_str).map_err(|e| format!("parse {merch_path}: {e}"))?;
+    let merchant_gd = pallas_point_from_hex(&merch.merchant_gd_hex)?;
+    let merchant_pkd = pallas_point_from_hex(&merch.merchant_pkd_hex)?;
+    let pay_auth_secret = decode_hex_16(&merch.pay_auth_secret_hex)?;
+
+    let v_old = amount.saturating_add(25_000_000);
+    let (action_pub, wit) =
+        sample_merchant_payment(seed, v_old, amount, merchant_gd, merchant_pkd)?;
+    let receipt = PayToDecryptReceipt {
+        action_public: action_pub,
+        witness: wit,
+        pay_auth_secret,
+    };
+    let receipt_json = PayToDecryptReceiptJson::from(&receipt);
+    fs::write(
+        &out_receipt,
+        serde_json::to_string_pretty(&receipt_json).map_err(|e| format!("json error: {e}"))?,
+    )
+    .map_err(|e| format!("write {out_receipt}: {e}"))?;
+
+    println!("=== Use Case 2: Ironwood Shielded Payment Receipt Created ===");
+    println!(
+        "  Paid amount            : {amount} zatoshis (listing min: {} zatoshis)",
+        merch.min_price_zatoshis
+    );
+    println!("  Receipt written        : {out_receipt}");
+    Ok(())
+}
+
+fn cmd_pay_decrypt(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut receipt_path = None;
+    let mut out_path = None;
+    let mut verify_groth16 = true;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = args.next(),
+            "--receipt" => receipt_path = args.next(),
+            "--out" => out_path = args.next(),
+            "--no-groth16" => verify_groth16 = false,
+            other => return Err(format!("unknown option '{other}' for pay-decrypt")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let receipt_path = req_opt(receipt_path, "--receipt")?;
+    let out_path = req_opt(out_path, "--out")?;
+
+    let t0 = Instant::now();
+    let rec_str =
+        fs::read_to_string(&receipt_path).map_err(|e| format!("read {receipt_path}: {e}"))?;
+    let rec_json: PayToDecryptReceiptJson =
+        serde_json::from_str(&rec_str).map_err(|e| format!("parse {receipt_path}: {e}"))?;
+    let receipt = PayToDecryptReceipt::try_from(&rec_json)?;
+
+    let f = File::open(&in_path).map_err(|e| format!("open {in_path}: {e}"))?;
+    let mut r = BufReader::new(f);
+    let mut rng = rand::thread_rng();
+    let res = decrypt_pay_to_decrypt(&mut r, &receipt, verify_groth16, &mut rng)?;
+
+    fs::write(&out_path, &res.plaintext).map_err(|e| format!("write {out_path}: {e}"))?;
+    println!("=== Use Case 2: Pay-to-Decrypt Unlocked ===");
+    println!("  Listing description    : {}", res.manifest.description);
+    println!(
+        "  Payment verified       : {} zatoshis >= {} zatoshis minimum",
+        res.paid_zatoshis, res.manifest.min_price_zatoshis
+    );
+    println!(
+        "  Outer BN254 Groth16    : {}",
+        if res.groth16_verified {
+            "PASS"
+        } else {
+            "skipped"
+        }
+    );
+    println!("  BN254 Praxis decrypt   : PASS (64-bit v_new >= min_price + 128-bit MQ auth)");
+    println!(
+        "  Recovered file         : {out_path} ({} bytes)",
+        res.plaintext.len()
+    );
+    println!("  Elapsed                : {:.2?}", t0.elapsed());
+    Ok(())
+}
+
+fn cmd_demo_usecases() -> Result<(), String> {
+    let mut rng = StdRng::seed_from_u64(0x2026_1128);
+
+    // --- Use Case 1: Shielded Atomic Swap ---
+    let t1 = Instant::now();
+    let bob_wit = FullIronwoodActionWitness::sample(777, 100_000_000, 99_990_000, true);
+    let action_pub = bob_wit.derive_public(true, true).unwrap();
+    let swap_secret = derive_swap_secret(&bob_wit);
+    let mq_digest = compute_swap_lock_digest(&action_pub, &swap_secret);
+    let btc_preimage = b"BTC-HTLC-PREIMAGE::0x9f8e7d6c5b4a3210::unlocked-by-ironwood-spend";
+
+    let mut swap_buf = Vec::new();
+    encrypt_atomic_swap(
+        &mut swap_buf,
+        &action_pub,
+        true,
+        &mq_digest,
+        "ZEC<->BTC Ironwood Atomic Swap",
+        btc_preimage,
+        &mut rng,
+    )?;
+
+    let mut cur1 = Cursor::new(&swap_buf);
+    let (_, recovered_swap) = claim_atomic_swap(&mut cur1, &bob_wit)?;
+    if recovered_swap != btc_preimage {
+        return Err("atomic swap recovered payload mismatch".into());
+    }
+    let wrong_wit = FullIronwoodActionWitness::sample(888, 100_000_000, 99_990_000, true);
+    let mut bad_cur = Cursor::new(&swap_buf);
+    if claim_atomic_swap(&mut bad_cur, &wrong_wit).is_ok() {
+        return Err("wrong swap witness was not rejected".into());
+    }
+    let dt1 = t1.elapsed();
+
+    println!("=== Use Case 1: Shielded Atomic Swap (Spend-Locked Decryption) ===");
+    println!(
+        "  Envelope size          : {} bytes (ZPXE + streaming BN254 ZCPX, N=192)",
+        swap_buf.len()
+    );
+    println!(
+        "  Recovered secret       : {:?}",
+        std::str::from_utf8(&recovered_swap).unwrap_or("<bytes>")
+    );
+    println!("  Impostor witness test  : PASS (rejected)");
+    println!("  Elapsed (enc + dec)    : {:.2?}", dt1);
+
+    // --- Use Case 2: Pay-to-Decrypt Shielded Marketplace ---
+    let t2 = Instant::now();
+    let g = pallas::Point::generator();
+    let merchant_gd = g * pallas::Scalar::from(123u64);
+    let merchant_pkd = merchant_gd * pallas::Scalar::from(456u64);
+    let min_price: u64 = 50_000_000;
+    let pay_auth_secret: [u8; 16] = *b"merchant-auth-01";
+    let auth_digest =
+        compute_pay_auth_digest(&merchant_gd, &merchant_pkd, min_price, &pay_auth_secret);
+    let dataset = b"CONFIDENTIAL DATA: Zcash Ironwood shielded marketplace payload (0.5 ZEC min)";
+
+    let mut pay_buf = Vec::new();
+    encrypt_pay_to_decrypt(
+        &mut pay_buf,
+        &merchant_gd,
+        &merchant_pkd,
+        min_price,
+        false,
+        &auth_digest,
+        "Shielded Research Report (0.5 ZEC minimum)",
+        dataset,
+        &mut rng,
+    )?;
+
+    // Buyer pays 0.75 ZEC (> 0.5 ZEC minimum)
+    let (pay_pub, pay_wit) =
+        sample_merchant_payment(9001, 100_000_000, 75_000_000, merchant_gd, merchant_pkd)?;
+    let receipt = PayToDecryptReceipt {
+        action_public: pay_pub,
+        witness: pay_wit,
+        pay_auth_secret,
+    };
+    let mut cur2 = Cursor::new(&pay_buf);
+    let pay_res = decrypt_pay_to_decrypt(&mut cur2, &receipt, true, &mut rng)?;
+    if pay_res.plaintext != dataset {
+        return Err("pay-to-decrypt recovered payload mismatch".into());
+    }
+
+    // Underpayment by 1 zatoshi must fail
+    let (low_pub, low_wit) =
+        sample_merchant_payment(9002, 100_000_000, min_price - 1, merchant_gd, merchant_pkd)?;
+    let low_receipt = PayToDecryptReceipt {
+        action_public: low_pub,
+        witness: low_wit,
+        pay_auth_secret,
+    };
+    let mut bad_cur2 = Cursor::new(&pay_buf);
+    if decrypt_pay_to_decrypt(&mut bad_cur2, &low_receipt, false, &mut rng).is_ok() {
+        return Err("underpayment was not rejected".into());
+    }
+    let dt2 = t2.elapsed();
+
+    println!();
+    println!("=== Use Case 2: Pay-to-Decrypt (Shielded Ironwood Data Marketplace) ===");
+    println!(
+        "  Envelope size          : {} bytes (ZPXE + streaming BN254 ZCPX, N=256)",
+        pay_buf.len()
+    );
+    println!(
+        "  Price check (in BN254) : paid {} zat >= {} zat minimum (overpayment accepted!)",
+        pay_res.paid_zatoshis, min_price
+    );
+    println!(
+        "  Outer BN254 Groth16    : {}",
+        if pay_res.groth16_verified {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    println!(
+        "  Recovered dataset      : {:?}",
+        std::str::from_utf8(&pay_res.plaintext).unwrap_or("<bytes>")
+    );
+    println!("  Underpayment (-1 zat)  : PASS (rejected)");
+    println!("  Elapsed (enc + g16 + dec): {:.2?}", dt2);
+
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
@@ -334,6 +865,13 @@ fn main() -> ExitCode {
             }
             cmd_demo_we(out_path)
         }
+        "demo-usecases" => cmd_demo_usecases(),
+        "swap-setup" => cmd_swap_setup(&mut args),
+        "swap-lock" => cmd_swap_lock(&mut args),
+        "swap-claim" => cmd_swap_claim(&mut args),
+        "pay-lock" => cmd_pay_lock(&mut args),
+        "pay-buy" => cmd_pay_buy(&mut args),
+        "pay-decrypt" => cmd_pay_decrypt(&mut args),
         "help" | "-h" | "--help" => {
             print_usage();
             Ok(())

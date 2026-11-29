@@ -5,19 +5,26 @@
 
 pub mod bn254_verifier;
 pub mod compiler;
+pub mod envelope;
 pub mod groth16_bridge;
 pub mod groth16_pairing;
 pub mod ironwood_crypto;
+pub mod mq_commit;
 pub mod poseidon_constants;
 pub mod sinsemilla;
 pub mod sinsemilla_generators;
 pub mod types;
+pub mod usecases;
 
 pub use bn254_verifier::{
     Bn254G1Var, Bn254G2Var, Groth16RelationSummary, NonNativeFq2Var, NonNativeFqVar,
     compile_groth16_proof_curve_checks,
 };
 pub use compiler::{BitVar, BooleanRelationBuilder};
+pub use envelope::{
+    EnvelopePrefix, aead_decrypt, aead_encrypt, open_envelope_payload, read_envelope_prefix,
+    write_envelope_prefix,
+};
 pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,
     prove_full_ironwood_action_groth16, prove_ironwood_action_groth16,
@@ -31,6 +38,10 @@ pub use ironwood_crypto::{
     extract_p, ivk_q, merkle_q, note_commit_r, note_q, nullifier_k, poseidon_hash_2,
     poseidon_permute, spend_auth_g, spend_auth_rk, value_commit, value_commit_r, value_commit_v,
 };
+pub use mq_commit::{
+    MQ_NUM_EQUATIONS, MQ_PRODUCTS_PER_GATE, bytes16_to_bits, fr_from_hex, fr_to_hex,
+    mq_commit_enforce, mq_commit_eval, mq_digest_from_hex, mq_digest_to_hex,
+};
 pub use sinsemilla::{
     SINSEMILLA_K, commit_ivk, commit_ivk_chunks, compute_merkle_root, incomplete_add,
     merkle_chunks, merkle_crh, note_commit, note_commit_chunks, sinsemilla_hash,
@@ -39,6 +50,15 @@ pub use sinsemilla::{
 pub use types::{
     IronwoodActionPublic, IronwoodMerklePath, IronwoodNote, MERKLE_DEPTH,
     pallas_base_to_bn254_digest,
+};
+pub use usecases::{
+    AtomicSwapManifest, FullIronwoodActionWitnessJson, IronwoodActionPublicJson,
+    PayToDecryptManifest, PayToDecryptReceipt, PayToDecryptReceiptJson, PayToDecryptResult,
+    atomic_swap_praxis_params, build_atomic_swap_relation, build_pay_to_decrypt_relation,
+    claim_atomic_swap, compute_pay_auth_digest, compute_swap_lock_digest, decrypt_pay_to_decrypt,
+    derive_swap_secret, encrypt_atomic_swap, encrypt_pay_to_decrypt, pallas_base_from_hex,
+    pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex, pay_listing_context,
+    pay_to_decrypt_praxis_params, sample_merchant_payment,
 };
 
 #[cfg(test)]
