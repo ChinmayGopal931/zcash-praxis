@@ -13,9 +13,13 @@ pub mod groth16_fused;
 pub mod groth16_pairing;
 pub mod ironwood_crypto;
 pub mod ironwood_in_groth16;
+pub mod k6_curve;
+pub mod kat;
+pub mod merkle_folding;
 pub mod mq_commit;
 pub mod pallas_in_groth16;
 pub mod poseidon_constants;
+pub mod rpc;
 pub mod secure_apps;
 pub mod sinsemilla;
 pub mod sinsemilla_generators;
@@ -39,7 +43,9 @@ pub use envelope::{
     write_envelope_prefix,
 };
 pub use groth16_2chain::{
-    Fr2, Fr6, TwoChainGroth16Metrics, compile_native_2chain_groth16_in_params_main,
+    Cp6Groth16PairingWitness, FpCpVar, Fr2, Fr6, SymFpCp, TwoChainGroth16Metrics,
+    compile_cp6_2chain_groth16_verifier, compile_native_2chain_groth16_in_params_main,
+    cp6_2chain_params,
 };
 pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,
@@ -56,13 +62,39 @@ pub use ironwood_crypto::{
     poseidon_permute, spend_auth_g, spend_auth_rk, value_commit, value_commit_r, value_commit_v,
 };
 pub use ironwood_in_groth16::{
+    FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS, FoldedDepth32ActionGroth16Circuit,
+    FoldedDepth32ActionMetrics, FoldedDepth32ActionProof, FoldedDepth32VerifyingKey,
     FullActionPublicPallas, FullIronwoodPallasActionMetrics, IronwoodFullActionGroth16Circuit,
     alloc_pallas_scalar_bits, alloc_u64_bits_le, compute_ironwood_merkle_root_prefix,
-    ironwood_commit_ivk_var, ironwood_derive_nullifier_fast_var, ironwood_merkle_crh_var,
-    ironwood_merkle_root_var, ironwood_note_commit_var, one_hot_bits_var,
-    pallas_fixed_base_mul_add_4bit, pallas_incomplete_add_fast, pallas_scalar_to_bits_le,
-    prove_full_ironwood_pallas_action_groth16, sinsemilla_double_and_add_var,
-    sinsemilla_hash_to_point_var, sinsemilla_lookup_var,
+    folded_depth32_verifying_key, ironwood_commit_ivk_var, ironwood_derive_nullifier_fast_var,
+    ironwood_merkle_crh_var, ironwood_merkle_crh_var_with_level_bits, ironwood_merkle_root_var,
+    ironwood_note_commit_var, one_hot_bits_var, pallas_fixed_base_mul_add_4bit,
+    pallas_incomplete_add_fast, pallas_scalar_to_bits_le, prove_folded_depth32_action_groth16,
+    prove_folded_depth32_raw_circuit_for_test, prove_full_ironwood_pallas_action_groth16,
+    sinsemilla_double_and_add_var, sinsemilla_hash_to_point_var, sinsemilla_lookup_var,
+    verify_folded_depth32_action_groth16, verify_folded_depth32_action_groth16_timed,
+};
+pub use k6_curve::{CP6_ATE_C0, CP6_ATE_C1, Cp6};
+pub use kat::{
+    CiphertextExpKat, CoinsKat, CommitIvkKat, DecTraceKat, DeriveNullifierKat, EncDecKat,
+    FixedBasesKat, FormMatrixKat, GateKat, HonestQuotientKat, IRONWOOD_COMMIT, IRONWOOD_REPO,
+    IRONWOOD_TOOLCHAIN, IncompleteAddKat, IronwoodLeanKatBundle, KAT_VERSION, KatError,
+    KatFormOracle, KummerKat, MerkleCrhKat, MerkleRootKat, NoteCommitKat, PRAXIS_LEAN_COMMIT,
+    PRAXIS_LEAN_REPO, PRAXIS_LEAN_TOOLCHAIN, PallasPointKat, ParamsKat, PoseidonHash2Kat,
+    PoseidonPermuteKat, PraxisLeanKatBundle, QapKat, RelationKat, RowPointsKat, SectorG2ExpKat,
+    SinsemillaGeneratorSampleKat, SinsemillaHashKat, SinsemillaStepKat, SparseTermKat, ZeroKdf,
+    bytes32_to_hex, fp_from_le_hex, fp_to_le_hex, fq_from_le_hex, fq_to_le_hex, fr_from_le_hex,
+    fr_to_le_hex, generate_ironwood_lean_kat_bundle, generate_praxis_lean_kat_bundle,
+    hex_to_bytes32, point_from_kat, point_opt_from_kat, point_opt_to_kat, point_to_kat,
+    verify_ironwood_lean_kat_bundle, verify_praxis_lean_kat_bundle,
+};
+pub use merkle_folding::{
+    FoldedMerkleAccumulator, FoldedMerkleDeciderWitness, MerkleFoldedOutput, MerkleFoldingBases,
+    MerkleFoldingSrs, MerkleStepCircuit, MerkleStepFoldRecord, MerkleStepPublicInputs,
+    MerkleStepShape, VerifiedMerkleFolding, commit_pallas_node_bn254, commit_pedersen_slot,
+    merkle_step_matrices, pallas_var_to_bn254_halves, poseidon_bn254_hash_4_var,
+    prove_depth32_merkle_folding, prove_depth32_merkle_folding_with_bases,
+    validate_levels_per_step, verify_depth32_merkle_folding,
 };
 pub use mq_commit::{
     MQ_NUM_EQUATIONS, MQ_PRODUCTS_PER_GATE, bytes16_to_bits, fr_from_hex, fr_to_hex,
@@ -73,6 +105,16 @@ pub use pallas_in_groth16::{
     PallasPointVar, ironwood_derive_nullifier_var, ironwood_poseidon_hash_2_var,
     pallas_ark_from_raw, pallas_ark_to_bn254_halves, pallas_ark_to_pasta, pasta_to_pallas_ark,
     prove_ironwood_pallas_in_groth16,
+};
+pub use rpc::{
+    FatPointerSignature, FatPointerToBftBlock, FinalityMode, GetBlockResponse,
+    GetBlockchainInfoResponse, GetRawTransactionResponse, MAX_RPC_RESPONSE_BYTES, MockRpcState,
+    MockSampleFixture, MockZcashRpcServer, RpcError, RpcFinalizedBlockResult, RpcFinalizedTxResult,
+    RpcOrchardBundle, TflBlockFinality, TflBlockHeightAndHash, TflProbe, ZcashRpcClient,
+    ZcashRpcConfig, canonical_le_hex_to_bytes, canonical_network_name,
+    display_hash_hex_to_internal_bytes, extract_validated_bundle,
+    internal_bytes_to_display_hash_hex, networks_compatible, rpc_block_hash_to_fr,
+    verify_finalized_snapshot_header_digest,
 };
 pub use secure_apps::{
     BuyerPaymentProof, FinalizedBlockSnapshot, MerchantListingSecret, SecureMarketplaceManifest,

@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::arch_a_we::{
     ArchAPairingManifest, ArchAPairingWitness, build_arch_a_pairing_relation,
-    sample_arch_a_pairing_statement,
+    sample_arch_a_pairing_statement, validate_arch_a_praxis_params,
 };
 use crate::ironwood_crypto::spend_auth_g;
 use crate::types::IronwoodActionPublic;
@@ -61,6 +61,9 @@ use crate::usecases::{
 
 pub const ZVWE_MAGIC: &[u8; 4] = b"ZVWE";
 pub const ZVWE_VERSION: u32 = 1;
+pub const MAX_VWE_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_VWE_CLOSED_ROUNDS: usize = 4096;
+pub const MAX_VWE_CIPHERTEXT_BYTES: u64 = 256 * 1024 * 1024;
 const FS_DOMAIN: &[u8] = b"zcash-praxis/vwe-cut-and-choose/adaptor-swap/v1";
 
 /// Compact, validated BN254 Praxis parameters for Cut-and-Choose VWE over the Architecture A
@@ -95,19 +98,30 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_32(s: &str) -> Result<[u8; 32], String> {
-    if s.len() != 64 {
-        return Err(format!("expected 64 hex chars, got {}", s.len()));
+    if !s.is_ascii() || s.len() != 64 {
+        return Err(format!(
+            "expected 64 ASCII hex chars, got {} bytes",
+            s.len()
+        ));
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-            .map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
+    for (i, (slot, chunk)) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)).enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex at byte {i}: '{pair}'"));
+        }
+        *slot =
+            u8::from_str_radix(pair, 16).map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
     }
     Ok(out)
 }
 
 /// Exact binomial coefficient `C(n, k)` as `f64` for reporting exact cheating-probability bounds.
 pub fn binomial_f64(n: usize, k: usize) -> f64 {
+    if k > n {
+        return 0.0;
+    }
     let k = k.min(n - k);
     let mut acc = 1.0f64;
     for i in 1..=k {
@@ -187,8 +201,16 @@ fn deterministic_encrypt_round_into<W: Write>(
     let mut form_seed: Seed = [0u8; 32];
     r.fill_bytes(&mut form_seed);
     let coins = Coins::sample_valid_sparse(pp, &mut r);
-    encrypt_streaming_bn254_with_coins(w, pp, &Blake3FormOracle, &Blake3Kdf, msg, form_seed, &coins)
-        .map_err(|e| format!("deterministic Praxis encrypt failed: {e}"))?;
+    encrypt_streaming_bn254_with_coins(
+        w,
+        pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        msg,
+        form_seed,
+        &coins,
+    )
+    .map_err(|e| format!("deterministic Praxis encrypt failed: {e}"))?;
     Ok(())
 }
 
@@ -264,6 +286,7 @@ pub fn derive_fiat_shamir_open_set(
 
 fn build_pp_from_manifest(manifest: &ArchAPairingManifest) -> Result<SparsePublicParams, String> {
     let params = manifest.praxis_params.clone();
+    validate_arch_a_praxis_params(&params)?;
     let (rel, _) = build_arch_a_pairing_relation(manifest, None)?;
     let pts = RowPoints::construct_bn254(&params).map_err(|e| format!("row points error: {e}"))?;
     let qap = SparseQap::new(&params, pts).map_err(|e| format!("sparse qap error: {e}"))?;
@@ -396,6 +419,33 @@ pub fn write_vwe_bundle<W: Write>(w: &mut W, bundle: &VweAdaptorBundle) -> Resul
     Ok(())
 }
 
+fn read_bounded_exact<R: Read>(
+    r: &mut R,
+    len: u64,
+    max_len: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if len > max_len {
+        return Err(format!(
+            "ZVWE {label} length {len} exceeds maximum allowed {max_len} bytes"
+        ));
+    }
+    let len_usize =
+        usize::try_from(len).map_err(|_| format!("ZVWE {label} length {len} overflows usize"))?;
+    let mut buf = Vec::new();
+    r.by_ref()
+        .take(len)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("ZVWE read failed ({label}): {e}"))?;
+    if buf.len() != len_usize {
+        return Err(format!(
+            "ZVWE read failed ({label}): unexpected EOF after {} of {len_usize} bytes",
+            buf.len()
+        ));
+    }
+    Ok(buf)
+}
+
 /// Deserialize a [`VweAdaptorBundle`] from the binary `ZVWE` v1 wire format.
 pub fn read_vwe_bundle<R: Read>(r: &mut R) -> Result<VweAdaptorBundle, String> {
     let io_err = |e: std::io::Error| format!("ZVWE read failed: {e}");
@@ -412,12 +462,18 @@ pub fn read_vwe_bundle<R: Read>(r: &mut R) -> Result<VweAdaptorBundle, String> {
     }
     let mut hlen_bytes = [0u8; 4];
     r.read_exact(&mut hlen_bytes).map_err(io_err)?;
-    let hlen = u32::from_le_bytes(hlen_bytes) as usize;
-    let mut header_bytes = vec![0u8; hlen];
-    r.read_exact(&mut header_bytes).map_err(io_err)?;
+    let hlen = u64::from(u32::from_le_bytes(hlen_bytes));
+    let header_bytes = read_bounded_exact(r, hlen, MAX_VWE_HEADER_BYTES, "header")?;
 
     let header: VweBundleHeader = serde_json::from_slice(&header_bytes)
         .map_err(|e| format!("ZVWE header deserialize failed: {e}"))?;
+    validate_arch_a_praxis_params(&header.manifest.praxis_params)?;
+    if header.closed.len() > MAX_VWE_CLOSED_ROUNDS {
+        return Err(format!(
+            "ZVWE closed rounds count {} exceeds maximum allowed {MAX_VWE_CLOSED_ROUNDS}",
+            header.closed.len()
+        ));
+    }
     let mut closed_ciphertexts = Vec::with_capacity(header.closed.len());
     for meta in &header.closed {
         let mut clen_bytes = [0u8; 8];
@@ -429,8 +485,12 @@ pub fn read_vwe_bundle<R: Read>(r: &mut R) -> Result<VweAdaptorBundle, String> {
                 meta.index, meta.ct_len, clen
             ));
         }
-        let mut ct = vec![0u8; clen as usize];
-        r.read_exact(&mut ct).map_err(io_err)?;
+        let ct = read_bounded_exact(
+            r,
+            clen,
+            MAX_VWE_CIPHERTEXT_BYTES,
+            &format!("closed round {} ciphertext", meta.index),
+        )?;
         closed_ciphertexts.push(ct);
     }
     Ok(VweAdaptorBundle {
@@ -455,6 +515,7 @@ pub fn verify_vwe_bundle_before_paying(
     expected_y_opt: Option<&pallas::Point>,
 ) -> Result<VweVerificationReport, String> {
     let h = &bundle.header;
+    validate_arch_a_praxis_params(&h.manifest.praxis_params)?;
     if h.kind != "ironwood_vwe_adaptor_swap_v1" {
         return Err(format!("unexpected ZVWE kind: {}", h.kind));
     }
@@ -609,6 +670,7 @@ pub fn decrypt_vwe_adaptor_secret(
     witness: &ArchAPairingWitness,
 ) -> Result<(pallas::Scalar, usize), String> {
     let h = &bundle.header;
+    validate_arch_a_praxis_params(&h.manifest.praxis_params)?;
     let g = spend_auth_g();
     let y = pallas_point_from_hex(&h.adaptor_pub_y_hex)?;
 
@@ -754,5 +816,229 @@ mod tests {
             deterministic_encrypt_round(&pp, &msg, round_seed).expect("buffered encrypt");
         assert_eq!(buffered_ct.len(), wire_byte_len(&pp.params));
         assert_eq!(streamed_hash, *blake3::hash(&buffered_ct).as_bytes());
+    }
+
+    #[test]
+    fn vwe_hex_binomial_and_bounded_wire_deserialization_are_hardened() {
+        let bad64 = format!("0é{}", "0".repeat(61));
+        assert_eq!(bad64.len(), 64);
+        assert!(decode_hex_32(&bad64).is_err());
+        assert!(decode_hex_32(&format!("+1{}", "0".repeat(62))).is_err());
+
+        assert_eq!(binomial_f64(5, 6), 0.0);
+        assert_eq!(binomial_f64(0, 1), 0.0);
+        assert_eq!(binomial_f64(5, 0), 1.0);
+        assert_eq!(binomial_f64(5, 5), 1.0);
+        assert_eq!(binomial_f64(5, 2), 10.0);
+
+        // Oversized ZVWE header (u32::MAX) must fail cleanly without panicking/OOM
+        let mut oversized_hdr = Vec::new();
+        oversized_hdr.extend_from_slice(ZVWE_MAGIC);
+        oversized_hdr.extend_from_slice(&ZVWE_VERSION.to_le_bytes());
+        oversized_hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_vwe_bundle(&mut Cursor::new(&oversized_hdr)).is_err());
+
+        // Truncated header below cap (10 MiB declared, 8 bytes available) must fail cleanly
+        let mut trunc_hdr = Vec::new();
+        trunc_hdr.extend_from_slice(ZVWE_MAGIC);
+        trunc_hdr.extend_from_slice(&ZVWE_VERSION.to_le_bytes());
+        trunc_hdr.extend_from_slice(&(10_000_000u32).to_le_bytes());
+        trunc_hdr.extend_from_slice(b"{\"kind\":");
+        assert!(read_vwe_bundle(&mut Cursor::new(&trunc_hdr)).is_err());
+
+        // Oversized closed ciphertext length (u64::MAX) in valid ZVWE header must fail cleanly
+        let iw = FullIronwoodActionWitness::sample(777, 120_000_000, 45_000_000, true);
+        let action_pub = iw.derive_public(true, true).unwrap();
+        let (manifest, _) = sample_vwe_arch_a_statement(&action_pub, "oversized ct");
+        let hdr = VweBundleHeader {
+            kind: "ironwood_vwe_adaptor_swap_v1".into(),
+            manifest,
+            adaptor_pub_y_hex: "00".repeat(32),
+            k_total: 2,
+            k_open: 1,
+            commitments: vec![],
+            opened: vec![],
+            closed: vec![VweClosedRoundMeta {
+                index: 0,
+                d_scalar_hex: "00".repeat(32),
+                ct_len: u64::MAX,
+            }],
+        };
+        let hdr_bytes = serde_json::to_vec(&hdr).unwrap();
+        let mut oversized_ct = Vec::new();
+        oversized_ct.extend_from_slice(ZVWE_MAGIC);
+        oversized_ct.extend_from_slice(&ZVWE_VERSION.to_le_bytes());
+        oversized_ct.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        oversized_ct.extend_from_slice(&hdr_bytes);
+        oversized_ct.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read_vwe_bundle(&mut Cursor::new(&oversized_ct)).is_err());
+    }
+
+    #[test]
+    fn vwe_rejects_unbounded_manifest_praxis_params_without_panic() {
+        let iw = FullIronwoodActionWitness::sample(777, 120_000_000, 45_000_000, true);
+        let action_pub = iw.derive_public(true, true).unwrap();
+        let (base_manifest, pairing_wit) =
+            sample_vwe_arch_a_statement(&action_pub, "unbounded vwe params");
+        let g = spend_auth_g();
+        let y = g * pallas::Scalar::from(3u64);
+        let r_pt = g * pallas::Scalar::from(2u64);
+        let d_pt = g;
+        let y_hex = pallas_point_to_hex(&y);
+        let r_hex = pallas_point_to_hex(&r_pt);
+        let d_hex = pallas_point_to_hex(&d_pt);
+        let r_hex_s = pallas_scalar_to_hex(&pallas::Scalar::from(2u64));
+        let d_hex_s = pallas_scalar_to_hex(&pallas::Scalar::from(1u64));
+
+        for mutator in [
+            |p: &mut Params| p.n_vars = usize::MAX,
+            |p: &mut Params| p.gates_max = usize::MAX,
+            |p: &mut Params| p.d_deg = usize::MAX,
+        ] {
+            let mut bad_manifest = base_manifest.clone();
+            mutator(&mut bad_manifest.praxis_params);
+
+            let commitments = vec![
+                VweRoundCommitment {
+                    r_point_hex: r_hex.clone(),
+                    d_point_hex: d_hex.clone(),
+                    ct_blake3_hex: encode_hex(blake3::hash(b"c0").as_bytes()),
+                },
+                VweRoundCommitment {
+                    r_point_hex: r_hex.clone(),
+                    d_point_hex: d_hex.clone(),
+                    ct_blake3_hex: encode_hex(blake3::hash(b"c1").as_bytes()),
+                },
+            ];
+            let open_set =
+                derive_fiat_shamir_open_set(&bad_manifest, &y, 2, 1, &commitments).unwrap();
+            let open_idx = *open_set.iter().next().unwrap();
+            let closed_idx = 1 - open_idx;
+            let closed_ct = b"c0".to_vec();
+            let mut commitments_fixed = commitments;
+            commitments_fixed[closed_idx].ct_blake3_hex =
+                encode_hex(blake3::hash(&closed_ct).as_bytes());
+            // Recompute FS open set after fixing closed hash if needed
+            let open_set2 =
+                derive_fiat_shamir_open_set(&bad_manifest, &y, 2, 1, &commitments_fixed).unwrap();
+            let open_idx2 = *open_set2.iter().next().unwrap();
+            let closed_idx2 = 1 - open_idx2;
+            commitments_fixed[closed_idx2].ct_blake3_hex =
+                encode_hex(blake3::hash(&closed_ct).as_bytes());
+
+            let bundle = VweAdaptorBundle {
+                header: VweBundleHeader {
+                    kind: "ironwood_vwe_adaptor_swap_v1".into(),
+                    manifest: bad_manifest,
+                    adaptor_pub_y_hex: y_hex.clone(),
+                    k_total: 2,
+                    k_open: 1,
+                    commitments: commitments_fixed,
+                    opened: vec![VweOpenedRound {
+                        index: open_idx2,
+                        r_scalar_hex: r_hex_s.clone(),
+                        round_seed_hex: "00".repeat(32),
+                    }],
+                    closed: vec![VweClosedRoundMeta {
+                        index: closed_idx2,
+                        d_scalar_hex: d_hex_s.clone(),
+                        ct_len: closed_ct.len() as u64,
+                    }],
+                },
+                closed_ciphertexts: vec![closed_ct],
+            };
+
+            let mut wire = Vec::new();
+            write_vwe_bundle(&mut wire, &bundle).unwrap();
+            assert!(read_vwe_bundle(&mut Cursor::new(&wire)).is_err());
+            assert!(verify_vwe_bundle_before_paying(&bundle, Some(&y)).is_err());
+            assert!(decrypt_vwe_adaptor_secret(&bundle, &pairing_wit).is_err());
+        }
+    }
+
+    #[test]
+    fn vwe_rejects_max_safe_d_deg_dos_and_downgrade_params() {
+        let iw = FullIronwoodActionWitness::sample(778, 120_000_000, 45_000_000, true);
+        let action_pub = iw.derive_public(true, true).unwrap();
+        let (base_manifest, pairing_wit) =
+            sample_vwe_arch_a_statement(&action_pub, "max_safe_d_deg vwe dos");
+        let g = spend_auth_g();
+        let y = g * pallas::Scalar::from(3u64);
+        let r_pt = g * pallas::Scalar::from(2u64);
+        let d_pt = g;
+        let y_hex = pallas_point_to_hex(&y);
+        let r_hex = pallas_point_to_hex(&r_pt);
+        let d_hex = pallas_point_to_hex(&d_pt);
+        let r_hex_s = pallas_scalar_to_hex(&pallas::Scalar::from(2u64));
+        let d_hex_s = pallas_scalar_to_hex(&pallas::Scalar::from(1u64));
+
+        let max_safe_params =
+            Params::for_bn254_circuit(15_999_998, 115_447, 1024, 65_536, 64, 256, 128, 1, 1, 5)
+                .expect("self-consistent MAX_SAFE_D_DEG params must validate at core level");
+        assert_eq!(max_safe_params.d_deg, praxis_core::MAX_SAFE_D_DEG);
+        let weak_params = Params::for_bn254_circuit(2816, 16, 8, 4, 2, 1, 2, 4, 4, 5).unwrap();
+
+        for bad_params in [max_safe_params, weak_params] {
+            let mut bad_manifest = base_manifest.clone();
+            bad_manifest.praxis_params = bad_params;
+            assert!(build_pp_from_manifest(&bad_manifest).is_err());
+
+            let closed_ct = vec![0u8; 1];
+            let ct_hash_hex = encode_hex(blake3::hash(&closed_ct).as_bytes());
+            assert_eq!(
+                ct_hash_hex,
+                "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+            );
+            let mut commitments = vec![
+                VweRoundCommitment {
+                    r_point_hex: r_hex.clone(),
+                    d_point_hex: d_hex.clone(),
+                    ct_blake3_hex: ct_hash_hex.clone(),
+                },
+                VweRoundCommitment {
+                    r_point_hex: r_hex.clone(),
+                    d_point_hex: d_hex.clone(),
+                    ct_blake3_hex: ct_hash_hex,
+                },
+            ];
+            let open_set =
+                derive_fiat_shamir_open_set(&bad_manifest, &y, 2, 1, &commitments).unwrap();
+            let open_idx = *open_set.iter().next().unwrap();
+            let closed_idx = 1 - open_idx;
+            commitments[open_idx].ct_blake3_hex = encode_hex(blake3::hash(b"open").as_bytes());
+            let open_set2 =
+                derive_fiat_shamir_open_set(&bad_manifest, &y, 2, 1, &commitments).unwrap();
+            let open_idx2 = *open_set2.iter().next().unwrap();
+            let closed_idx2 = 1 - open_idx2;
+
+            let bundle = VweAdaptorBundle {
+                header: VweBundleHeader {
+                    kind: "ironwood_vwe_adaptor_swap_v1".into(),
+                    manifest: bad_manifest,
+                    adaptor_pub_y_hex: y_hex.clone(),
+                    k_total: 2,
+                    k_open: 1,
+                    commitments,
+                    opened: vec![VweOpenedRound {
+                        index: open_idx2,
+                        r_scalar_hex: r_hex_s.clone(),
+                        round_seed_hex: "00".repeat(32),
+                    }],
+                    closed: vec![VweClosedRoundMeta {
+                        index: closed_idx2,
+                        d_scalar_hex: d_hex_s.clone(),
+                        ct_len: closed_ct.len() as u64,
+                    }],
+                },
+                closed_ciphertexts: vec![closed_ct],
+            };
+            let _ = closed_idx;
+
+            let mut wire = Vec::new();
+            write_vwe_bundle(&mut wire, &bundle).unwrap();
+            assert!(read_vwe_bundle(&mut Cursor::new(&wire)).is_err());
+            assert!(verify_vwe_bundle_before_paying(&bundle, Some(&y)).is_err());
+            assert!(decrypt_vwe_adaptor_secret(&bundle, &pairing_wit).is_err());
+        }
     }
 }

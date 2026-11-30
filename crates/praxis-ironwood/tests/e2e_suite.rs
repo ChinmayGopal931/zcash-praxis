@@ -40,8 +40,8 @@ use praxis_ironwood::groth16_pairing::{
     Groth16PairingWitness, bn254_ate_naf, compile_full_groth16_pairing_verifier,
 };
 use praxis_ironwood::ironwood_crypto::{
-    FullIronwoodActionWitness, base_to_scalar_mod_q, derive_nullifier, extract_p, merkle_q,
-    note_q, poseidon_hash_2, spend_auth_g,
+    FullIronwoodActionWitness, base_to_scalar_mod_q, derive_nullifier, extract_p, merkle_q, note_q,
+    poseidon_hash_2, spend_auth_g,
 };
 use praxis_ironwood::ironwood_in_groth16::{
     alloc_pallas_scalar_bits, ironwood_commit_ivk_var, ironwood_derive_nullifier_fast_var,
@@ -123,7 +123,11 @@ fn build_arch_a_pp(manifest: &ArchAPairingManifest) -> SparsePublicParams {
 fn sample_action_and_vwe_statement(
     seed: u64,
     desc: &str,
-) -> (IronwoodActionPublic, ArchAPairingManifest, ArchAPairingWitness) {
+) -> (
+    IronwoodActionPublic,
+    ArchAPairingManifest,
+    ArchAPairingWitness,
+) {
     let iw = FullIronwoodActionWitness::sample(seed, 120_000_000, 45_000_000, true);
     let action_pub = iw.derive_public(true, true).expect("derive action public");
     let (manifest, pairing_wit) = sample_vwe_arch_a_statement(&action_pub, desc);
@@ -245,7 +249,8 @@ fn t1_15_3_vwe_verify_without_expected_y_and_fiat_shamir_determinism() {
 
     let bundle =
         create_vwe_adaptor_bundle(&manifest, adaptor_secret, 4, 2, &mut rng).expect("create VWE");
-    let report = verify_vwe_bundle_before_paying(&bundle, None).expect("verify with None expected_y");
+    let report =
+        verify_vwe_bundle_before_paying(&bundle, None).expect("verify with None expected_y");
     assert_eq!(report.k_total, 4);
     assert_eq!(report.k_open, 2);
 
@@ -625,13 +630,7 @@ fn t1_18_2_pallas_groth16_different_chunks_do_not_collide_in_cache() {
     )
     .unwrap();
     let (_pk1023, pkg1023, m1023) = prove_ironwood_pallas_in_groth16(
-        action_pub,
-        iw.nk,
-        iw.rho_old,
-        iw.psi_old,
-        acc,
-        1023,
-        &mut rng,
+        action_pub, iw.nk, iw.rho_old, iw.psi_old, acc, 1023, &mut rng,
     )
     .unwrap();
 
@@ -786,7 +785,10 @@ fn t1_18_5_pallas_groth16_proves_and_verifies_cross_witness_public_inputs_reject
 #[test]
 fn t1_19_1_poseidon_pallas_r1cs_bit_for_bit_parity_vectors() {
     let vectors = [
-        (pallas::Base::from(111_222u64), pallas::Base::from(333_444u64)),
+        (
+            pallas::Base::from(111_222u64),
+            pallas::Base::from(333_444u64),
+        ),
         (pallas::Base::ZERO, pallas::Base::ZERO),
         (pallas::Base::ONE, pallas::Base::from(2u64)),
         (-pallas::Base::ONE, -pallas::Base::from(2u64)),
@@ -1298,10 +1300,7 @@ fn t2_16_5_sinsemilla_merkle_root_single_bit_and_sibling_sensitivity() {
 
         let mut flipped_sib = siblings;
         flipped_sib[idx] += pallas::Base::ONE;
-        assert_ne!(
-            compute_merkle_root(cm_x, &flipped_sib, &pos).unwrap(),
-            root
-        );
+        assert_ne!(compute_merkle_root(cm_x, &flipped_sib, &pos).unwrap(), root);
     }
 }
 
@@ -1489,13 +1488,7 @@ fn t2_18_1_pallas_groth16_chunk_boundaries_0_and_1023() {
         catch_unwind(AssertUnwindSafe(|| {
             let mut r = StdRng::seed_from_u64(0x2801_FFFF);
             let _ = prove_ironwood_pallas_in_groth16(
-                action_pub,
-                iw.nk,
-                iw.rho_old,
-                iw.psi_old,
-                acc,
-                1024,
-                &mut r,
+                action_pub, iw.nk, iw.rho_old, iw.psi_old, acc, 1024, &mut r,
             );
         }))
         .is_err()
@@ -1790,7 +1783,8 @@ fn t2_19_4_pallas_point_var_incomplete_add_rejects_colliding_x_in_r1cs() {
             x: PallasFpVar::new_witness(cs.clone(), || Ok(bx)).unwrap(),
             y: PallasFpVar::new_witness(cs.clone(), || Ok(by)).unwrap(),
         };
-        let res = PallasPointVar::incomplete_add(cs, &a_var, &b_var, Some((px, py)), Some((bx, by)));
+        let res =
+            PallasPointVar::incomplete_add(cs, &a_var, &b_var, Some((px, py)), Some((bx, by)));
         assert!(matches!(res, Err(SynthesisError::Unsatisfiable)));
     }
 }
@@ -1808,7 +1802,13 @@ fn t2_19_5_trustless_circuits_r1cs_reject_wrong_finalized_header_and_merkle_root
 
     // Pay circuit with flipped position_bits[0] (wrong Merkle root) -> unsatisfied
     {
-        let leaf = trustless_note_leaf(addr_digest, 50_000_000, Fr::from(1u64), Fr::from(2u64), Fr::from(3u64));
+        let leaf = trustless_note_leaf(
+            addr_digest,
+            50_000_000,
+            Fr::from(1u64),
+            Fr::from(2u64),
+            Fr::from(3u64),
+        );
         let root = poseidon_bn254_merkle_root_32(leaf, &siblings, &pos_bits);
         let header = finalized_block_header_digest(prev, 3_000_000, root, qc);
 
@@ -1956,7 +1956,8 @@ fn t3_2_vwe_swap_zcpx_wire_replay_and_claim() {
     );
 
     // Manually decrypt closed[0] via praxis_core::decrypt_streaming_bn254
-    let (rel, praxis_wit) = build_arch_a_pairing_relation(&parsed.header.manifest, Some(&pairing_wit)).unwrap();
+    let (rel, praxis_wit) =
+        build_arch_a_pairing_relation(&parsed.header.manifest, Some(&pairing_wit)).unwrap();
     assert!(rel.is_witness(&praxis_wit));
     let msg_closed0 = decrypt_streaming_bn254(
         &mut Cursor::new(&parsed.closed_ciphertexts[0]),
@@ -1983,7 +1984,8 @@ fn t3_3_trustless_pay_and_swap_to_fused_praxis() {
     let gd = g * pallas::Scalar::from(55u64);
     let pkd = gd * pallas::Scalar::from(66u64);
 
-    let (pay_pub, pay_wit) = sample_merchant_payment(30031, 100_000_000, 75_000_000, gd, pkd).unwrap();
+    let (pay_pub, pay_wit) =
+        sample_merchant_payment(30031, 100_000_000, 75_000_000, gd, pkd).unwrap();
     let (_pk_p, pay_pkg, _) = prove_trustless_ironwood_pay(
         pay_pub,
         &pay_wit,
@@ -2082,8 +2084,8 @@ fn t3_5_pallas_rpc_bundle_to_trustless_circuit_and_secure_apps() {
     let roundtripped_pub = IronwoodActionPublic::from_zcash_rpc_bundle(&parsed_rpc, 0).unwrap();
     assert_eq!(roundtripped_pub, action_pub);
 
-    let offer = create_secure_swap_offer("zcash-mainnet", 3_000_100, 10, true, &bob_wit, &mut rng)
-        .unwrap();
+    let offer =
+        create_secure_swap_offer("zcash-mainnet", 3_000_100, 10, true, &bob_wit, &mut rng).unwrap();
     assert_eq!(
         IronwoodActionPublic::from_zcash_rpc_bundle(&offer.rpc_orchard_bundle, 0).unwrap(),
         roundtripped_pub
@@ -2191,8 +2193,7 @@ fn t3_6_ironwood_in_groth16_gadgets_to_native_sinsemilla_parity() {
     let nf_hi_in = FpVar::new_input(cs.clone(), || Ok(nf_hi)).unwrap();
     enforce_pallas_eq_bn254_halves(&nf_var, &nf_lo_in, &nf_hi_in).unwrap();
 
-    let left_var =
-        PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(left))).unwrap();
+    let left_var = PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(left))).unwrap();
     let right_var =
         PallasFpVar::new_witness(cs.clone(), || Ok(pasta_to_pallas_ark(right))).unwrap();
     let merkle_var = ironwood_merkle_crh_var(cs.clone(), 0, &left_var, &right_var).unwrap();
@@ -2272,7 +2273,16 @@ fn t3_7_vwe_streaming_hash_coins_determinism_and_g2_subgroup_rejection() {
     leg_list_params.validate_bn254().unwrap();
     let target_g2 = g2_order(&leg_list_params)
         .into_iter()
-        .find(|item| matches!(item, G2Idx::R1 { sector: Sector::Plain, j: 0, .. }))
+        .find(|item| {
+            matches!(
+                item,
+                G2Idx::R1 {
+                    sector: Sector::Plain,
+                    j: 0,
+                    ..
+                }
+            )
+        })
         .expect("R1 j=0 must exist");
 
     // 1. Corrupt closed_ciphertexts[0] with wrong-subgroup G2 -> direct streaming decrypt rejects
@@ -2284,7 +2294,8 @@ fn t3_7_vwe_streaming_hash_coins_determinism_and_g2_subgroup_rejection() {
         target_g2,
         &bad_g2,
     );
-    let (_rel, praxis_wit) = build_arch_a_pairing_relation(&bundle.header.manifest, Some(&pairing_wit)).unwrap();
+    let (_rel, praxis_wit) =
+        build_arch_a_pairing_relation(&bundle.header.manifest, Some(&pairing_wit)).unwrap();
     let err = decrypt_streaming_bn254(
         &mut Cursor::new(&one_bad.closed_ciphertexts[0]),
         &pp,
@@ -2367,7 +2378,8 @@ fn t3_9_trustless_cache_fused_pairing_sparse_qap_and_streaming_we_roundtrip() {
     let gd = g * pallas::Scalar::from(77u64);
     let pkd = gd * pallas::Scalar::from(88u64);
 
-    let (pay_pub, pay_wit) = sample_merchant_payment(30091, 100_000_000, 60_000_000, gd, pkd).unwrap();
+    let (pay_pub, pay_wit) =
+        sample_merchant_payment(30091, 100_000_000, 60_000_000, gd, pkd).unwrap();
     let (_pk_p, pay_pkg, _) = prove_trustless_ironwood_pay(
         pay_pub,
         &pay_wit,
@@ -2419,8 +2431,15 @@ fn t3_9_trustless_cache_fused_pairing_sparse_qap_and_streaming_we_roundtrip() {
 
     let dek: Msg = *b"t3_9-trustless-fused-sparse-we!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &dek, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &dek,
+        &mut rng,
+    )
+    .unwrap();
     let recovered = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -2442,10 +2461,8 @@ fn t4_1_arch_a_we_full_lifecycle() {
     let mut rng = StdRng::seed_from_u64(0x4001_0001);
     let iw = FullIronwoodActionWitness::sample(4001, 200_000_000, 140_000_000, true);
     let action_pub = iw.derive_public(true, true).unwrap();
-    let (manifest, pairing_wit) = sample_arch_a_pairing_statement(
-        &action_pub,
-        "T4-1 Architecture A 4 KiB Lifecycle",
-    );
+    let (manifest, pairing_wit) =
+        sample_arch_a_pairing_statement(&action_pub, "T4-1 Architecture A 4 KiB Lifecycle");
 
     let mut payload = vec![0u8; 4096];
     for (i, b) in payload.iter_mut().enumerate() {
@@ -2541,14 +2558,12 @@ fn t4_2_secure_marketplace_both_profiles_and_attack_matrix() {
         )
         .expect("buyer payment proof");
 
-        let unlock = verify_payment_and_issue_unlock(&merchant_secret, &buyer_proof, &trusted_block)
-            .expect("verify payment & issue unlock");
-        let (dec_manifest, recovered) = decrypt_marketplace_listing(
-            &mut Cursor::new(&listing_wire),
-            pay_wit.v_new,
-            &unlock,
-        )
-        .expect("decrypt marketplace listing");
+        let unlock =
+            verify_payment_and_issue_unlock(&merchant_secret, &buyer_proof, &trusted_block)
+                .expect("verify payment & issue unlock");
+        let (dec_manifest, recovered) =
+            decrypt_marketplace_listing(&mut Cursor::new(&listing_wire), pay_wit.v_new, &unlock)
+                .expect("decrypt marketplace listing");
         assert_eq!(dec_manifest.listing_id_hex, manifest.listing_id_hex);
         assert_eq!(recovered, dataset);
 
@@ -2582,12 +2597,8 @@ fn t4_2_secure_marketplace_both_profiles_and_attack_matrix() {
         );
 
         assert!(
-            decrypt_marketplace_listing(
-                &mut Cursor::new(&listing_wire),
-                min_price - 1,
-                &unlock
-            )
-            .is_err()
+            decrypt_marketplace_listing(&mut Cursor::new(&listing_wire), min_price - 1, &unlock)
+                .is_err()
         );
     }
 }
@@ -2675,7 +2686,10 @@ fn t4_3_secure_atomic_swap_full_lifecycle_and_attack_matrix() {
 
     // 4. Mismatched ZcashRpcOrchardBundle
     let impostor_wit = FullIronwoodActionWitness::sample(4301, 150_000_000, 149_990_000, true);
-    let wrong_rpc = impostor_wit.derive_public(true, true).unwrap().to_zcash_rpc_bundle();
+    let wrong_rpc = impostor_wit
+        .derive_public(true, true)
+        .unwrap()
+        .to_zcash_rpc_bundle();
     assert!(
         claim_secure_swap(
             &mut Cursor::new(&wire),
@@ -2793,13 +2807,16 @@ fn t4_4_legacy_usecases_atomic_swap_and_pay_to_decrypt() {
 
     // Underpayment rejected
     let (low_pub, low_wit) =
-        sample_merchant_payment(4404, 100_000_000, min_price - 1, merchant_gd, merchant_pkd).unwrap();
+        sample_merchant_payment(4404, 100_000_000, min_price - 1, merchant_gd, merchant_pkd)
+            .unwrap();
     let low_receipt = PayToDecryptReceipt {
         action_public: low_pub,
         witness: low_wit,
         pay_auth_secret,
     };
-    assert!(decrypt_pay_to_decrypt(&mut Cursor::new(&pay_wire), &low_receipt, false, &mut rng).is_err());
+    assert!(
+        decrypt_pay_to_decrypt(&mut Cursor::new(&pay_wire), &low_receipt, false, &mut rng).is_err()
+    );
 
     // Wrong merchant address rejected
     let wrong_pkd = merchant_gd * pallas::Scalar::from(999u64);
@@ -2810,7 +2827,9 @@ fn t4_4_legacy_usecases_atomic_swap_and_pay_to_decrypt() {
         witness: wa_wit,
         pay_auth_secret,
     };
-    assert!(decrypt_pay_to_decrypt(&mut Cursor::new(&pay_wire), &wa_receipt, false, &mut rng).is_err());
+    assert!(
+        decrypt_pay_to_decrypt(&mut Cursor::new(&pay_wire), &wa_receipt, false, &mut rng).is_err()
+    );
 
     // Wrong pay_auth_secret rejected
     let mut bad_auth = pay_auth_secret;
@@ -2820,8 +2839,13 @@ fn t4_4_legacy_usecases_atomic_swap_and_pay_to_decrypt() {
         ..receipt
     };
     assert!(
-        decrypt_pay_to_decrypt(&mut Cursor::new(&pay_wire), &bad_auth_receipt, false, &mut rng)
-            .is_err()
+        decrypt_pay_to_decrypt(
+            &mut Cursor::new(&pay_wire),
+            &bad_auth_receipt,
+            false,
+            &mut rng
+        )
+        .is_err()
     );
 }
 
@@ -2840,7 +2864,9 @@ impl ConstraintSynthesizer<Fr> for TrailingZeroCircuit {
         self,
         cs: ark_relations::r1cs::ConstraintSystemRef<Fr>,
     ) -> Result<(), SynthesisError> {
-        let a = FpVar::new_input(cs.clone(), || self.a.ok_or(SynthesisError::AssignmentMissing))?;
+        let a = FpVar::new_input(cs.clone(), || {
+            self.a.ok_or(SynthesisError::AssignmentMissing)
+        })?;
         let b = FpVar::new_input(cs, || self.b.ok_or(SynthesisError::AssignmentMissing))?;
         let _ = &a * &a;
         let _ = &b * &b;
@@ -2932,21 +2958,38 @@ fn t3_10_probe1_groth16_pairing_input_length_and_empty_ic_rejected() {
     let mut empty_ic_pkg = valid_pkg;
     empty_ic_pkg.vk.gamma_abc_g1.clear();
     empty_ic_pkg.public_inputs.clear();
-    let r_gw = catch_unwind(AssertUnwindSafe(|| Groth16PairingWitness::compute(&empty_ic_pkg)));
-    assert!(r_gw.is_ok(), "Groth16PairingWitness::compute panicked on empty IC");
+    let r_gw = catch_unwind(AssertUnwindSafe(|| {
+        Groth16PairingWitness::compute(&empty_ic_pkg)
+    }));
+    assert!(
+        r_gw.is_ok(),
+        "Groth16PairingWitness::compute panicked on empty IC"
+    );
     assert!(matches!(r_gw.unwrap(), Err(PraxisError::InvalidWitness(_))));
 
     let r_fused = catch_unwind(AssertUnwindSafe(|| {
         compile_fused_groth16_pairing_verifier(&empty_ic_pkg)
     }));
-    assert!(r_fused.is_ok(), "compile_fused_groth16_pairing_verifier panicked on empty IC");
-    assert!(matches!(r_fused.unwrap(), Err(PraxisError::InvalidWitness(_))));
+    assert!(
+        r_fused.is_ok(),
+        "compile_fused_groth16_pairing_verifier panicked on empty IC"
+    );
+    assert!(matches!(
+        r_fused.unwrap(),
+        Err(PraxisError::InvalidWitness(_))
+    ));
 
     let r_full = catch_unwind(AssertUnwindSafe(|| {
         compile_full_groth16_pairing_verifier(&empty_ic_pkg)
     }));
-    assert!(r_full.is_ok(), "compile_full_groth16_pairing_verifier panicked on empty IC");
-    assert!(matches!(r_full.unwrap(), Err(PraxisError::InvalidWitness(_))));
+    assert!(
+        r_full.is_ok(),
+        "compile_full_groth16_pairing_verifier panicked on empty IC"
+    );
+    assert!(matches!(
+        r_full.unwrap(),
+        Err(PraxisError::InvalidWitness(_))
+    ));
 }
 
 #[test]
@@ -2975,14 +3018,9 @@ fn t3_11_trustless_circuits_min_minus_1_boundaries() {
     assert!(exact_pkg.verify().unwrap());
     assert_eq!(trustless_pay_verifying_key().unwrap(), exact_pkg.vk);
 
-    let (low_pub, low_wit) = sample_merchant_payment(
-        31102,
-        100_000_000,
-        min_price - 1,
-        merchant_gd,
-        merchant_pkd,
-    )
-    .unwrap();
+    let (low_pub, low_wit) =
+        sample_merchant_payment(31102, 100_000_000, min_price - 1, merchant_gd, merchant_pkd)
+            .unwrap();
     assert!(
         prove_trustless_ironwood_pay(
             low_pub,
@@ -3103,12 +3141,8 @@ fn t3_11_trustless_circuits_min_minus_1_boundaries() {
     .unwrap();
     assert!(cs_swap_ok.is_satisfied().unwrap());
 
-    let swap_blk_low = finalized_block_header_digest(
-        Fr::from(44u64),
-        min_height - 1,
-        nf_root_ok,
-        Fr::from(55u64),
-    );
+    let swap_blk_low =
+        finalized_block_header_digest(Fr::from(44u64), min_height - 1, nf_root_ok, Fr::from(55u64));
     let cs_swap_low = ConstraintSystem::<Fr>::new_ref();
     let res_swap_low = TrustlessIronwoodSwapCircuit {
         expected_nf_digest: Some(nf_d),
@@ -3168,13 +3202,9 @@ fn t4_2_forged_vk_rejected() {
     assert_eq!(honest_inputs.len(), 4);
 
     // Forge a trivial 4-input FakePayCircuit with its own (pk, vk)
-    let (fake_pk, fake_vk) = Groth16::<Bn254>::circuit_specific_setup(
-        FakePayCircuit {
-            inputs: [None; 4],
-        },
-        &mut rng,
-    )
-    .unwrap();
+    let (fake_pk, fake_vk) =
+        Groth16::<Bn254>::circuit_specific_setup(FakePayCircuit { inputs: [None; 4] }, &mut rng)
+            .unwrap();
     let fake_g16 = Groth16::<Bn254>::prove(
         &fake_pk,
         FakePayCircuit {

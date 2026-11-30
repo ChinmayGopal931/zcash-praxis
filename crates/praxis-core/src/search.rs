@@ -115,7 +115,7 @@ where
 ///
 /// Hashing only the 8-byte `u64` tag avoids SipHashing 384-byte `Fq12` elements on every
 /// DP table access while `PartialEq`/`Eq` preserves 100% exact `GT` equality.
-struct DpKey<GT>(u64, GT);
+pub(crate) struct DpKey<GT>(pub(crate) u64, pub(crate) GT);
 
 impl<GT: PartialEq> PartialEq for DpKey<GT> {
     #[inline]
@@ -133,7 +133,7 @@ impl<GT> Hash for DpKey<GT> {
     }
 }
 
-type DpTable<GT> = HashMap<DpKey<GT>, (bool, u128)>;
+pub(crate) type DpTable<GT> = HashMap<DpKey<GT>, (bool, u128)>;
 
 /// Low-memory Pollard's Kangaroo (lambda) discrete-log search in `B::GT` for
 /// `t in [-max_abs, max_abs]` satisfying `target == t * base`.
@@ -153,7 +153,7 @@ where
 }
 
 #[inline]
-fn diff_u128_to_i128(s: u128, max_abs: u128) -> Option<i128> {
+pub(crate) fn diff_u128_to_i128(s: u128, max_abs: u128) -> Option<i128> {
     if s >= max_abs {
         i128::try_from(s - max_abs).ok()
     } else {
@@ -167,7 +167,7 @@ fn diff_u128_to_i128(s: u128, max_abs: u128) -> Option<i128> {
 }
 
 #[inline]
-fn parallel_kangaroo_layout(w: u128, num_threads: usize) -> (usize, u128, u128) {
+pub(crate) fn parallel_kangaroo_layout(w: u128, num_threads: usize) -> (usize, u128, u128) {
     let sqrt_w = (w as f64).sqrt().max(4.0);
     let half_threads = ((num_threads / 2).max(1) as u128).min((w / 4).max(1)) as usize;
     let mean_jump = (((half_threads as f64) * sqrt_w / 2.0)
@@ -332,7 +332,22 @@ where
     if B::gt_is_zero(target) {
         return Some(0);
     }
+    if let Some(res) = B::try_gpu_kangaroo_parallel(target, base, max_abs, step_factor) {
+        return res;
+    }
+    find_t_kangaroo_parallel_cpu::<B>(target, base, max_abs, num_threads, step_factor)
+}
 
+pub(crate) fn find_t_kangaroo_parallel_cpu<B: BilinearGroups>(
+    target: &B::GT,
+    base: &B::GT,
+    max_abs: u128,
+    num_threads: usize,
+    step_factor: f64,
+) -> Option<i128>
+where
+    B::GT: Eq + Hash + Send + Sync,
+{
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -474,10 +489,9 @@ where
                             } else {
                                 // Same-herd DP hit means this walker merged onto an existing
                                 // same-herd trail; take a deterministic escape jump off-trail.
-                                let esc_idx = (thread_id
-                                    .wrapping_mul(13)
-                                    .wrapping_add(escapes_taken))
-                                    & (NUM_ESCAPES - 1);
+                                let esc_idx =
+                                    (thread_id.wrapping_mul(13).wrapping_add(escapes_taken))
+                                        & (NUM_ESCAPES - 1);
                                 escapes_taken = escapes_taken.wrapping_add(1);
                                 pos_or_dist = pos_or_dist.saturating_add(escape_dists[esc_idx]);
                                 pt = B::gt_add(&pt, &escape_points[esc_idx]);
@@ -943,7 +957,10 @@ mod tests {
         let big = (i128::MAX as u128) + 10;
         assert_eq!(diff_u128_to_i128(big, (i128::MAX as u128) + 5), Some(5));
         assert_eq!(diff_u128_to_i128((i128::MAX as u128) + 5, big), Some(-5));
-        assert_eq!(diff_u128_to_i128(0, (i128::MAX as u128) + 1), Some(i128::MIN));
+        assert_eq!(
+            diff_u128_to_i128(0, (i128::MAX as u128) + 1),
+            Some(i128::MIN)
+        );
 
         // Windowed search on a 2^65 bound resolves Stage 1 targets cleanly.
         let base = ExpGroups::enc_t(Fr::from(424242u64));

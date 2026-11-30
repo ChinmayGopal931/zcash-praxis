@@ -151,13 +151,25 @@ pub fn fr_to_hex(x: &Fr) -> String {
 
 /// Decode `Fr` from a 64-char little-endian hex string.
 pub fn fr_from_hex(s: &str) -> Result<Fr, String> {
-    if s.len() != 64 {
-        return Err(format!("expected 64 hex chars for Fr, got {}", s.len()));
+    if !s.is_ascii() || s.len() != 64 {
+        return Err(format!(
+            "expected 64 ASCII hex chars for Fr, got {} bytes",
+            s.len()
+        ));
     }
     let mut bytes = [0u8; 32];
-    for i in 0..32 {
-        bytes[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-            .map_err(|e| format!("invalid hex byte at {i}: {e}"))?;
+    for (i, (slot, chunk)) in bytes
+        .iter_mut()
+        .zip(s.as_bytes().chunks_exact(2))
+        .enumerate()
+    {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex byte at {i}: '{pair}'"));
+        }
+        *slot =
+            u8::from_str_radix(pair, 16).map_err(|e| format!("invalid hex byte at {i}: {e}"))?;
     }
     Ok(Fr::from_le_bytes_mod_order(&bytes))
 }
@@ -223,5 +235,15 @@ mod tests {
         let hexes = mq_digest_to_hex(&digest);
         let decoded = mq_digest_from_hex(&hexes).unwrap();
         assert_eq!(decoded, digest);
+    }
+
+    #[test]
+    fn fr_from_hex_rejects_non_ascii_utf8_and_signs_cleanly() {
+        let bad64 = format!("0é{}", "0".repeat(61));
+        assert_eq!(bad64.len(), 64);
+        assert!(fr_from_hex(&bad64).is_err());
+
+        let plus64 = format!("+1{}", "0".repeat(62));
+        assert!(fr_from_hex(&plus64).is_err());
     }
 }

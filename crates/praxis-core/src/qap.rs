@@ -30,6 +30,7 @@ impl RowPoints {
     /// Deterministic construction of an admissible `RowPoints` over BN254 `Fr`
     /// satisfying `RowPoints.Admissible` (`Praxis/Domain.lean`).
     pub fn construct_bn254(params: &Params) -> Result<Self> {
+        params.validate_bn254()?;
         let mu = compute_bn254_primitive_root(params.c0, params.u)?;
         let n_cols = params.n_vars + 1;
 
@@ -192,6 +193,7 @@ impl QapData {
     /// an evaluation-domain / streaming FFT builder should be used instead of dense `O(D^2)`
     /// Lagrange interpolation.
     pub fn from_relation(params: &Params, points: RowPoints, rel: &Relation<Fr>) -> Result<Self> {
+        params.validate_bn254()?;
         rel.check_in_shape(params)?;
         points.check_admissible(params)?;
 
@@ -442,6 +444,7 @@ pub struct SparseQap {
 impl SparseQap {
     /// Build a `SparseQap` for an admissible `RowPoints` domain (independent of the specific relation `S`).
     pub fn new(params: &Params, points: RowPoints) -> Result<Self> {
+        params.validate_bn254()?;
         points.check_admissible(params)?;
         let all_pts = points.all_points();
         let n_cols = params.n_vars + 1;
@@ -562,8 +565,7 @@ impl SparseQap {
             .par_chunks_mut(u)
             .enumerate()
             .for_each(|(t, out_row)| {
-                let scale_t =
-                    u_fr * p_delta_deriv_vals[t] * points.delta[t].pow([(u - 1) as u64]);
+                let scale_t = u_fr * p_delta_deriv_vals[t] * points.delta[t].pow([(u - 1) as u64]);
                 let z0_row = &z0_gate[t];
                 let mut mu_inv_pow = Fr::one();
                 for j in 0..u {
@@ -753,7 +755,12 @@ impl SparseQap {
             );
 
         // Step 2: Build G-leaf CosetSubproductTree on {delta_t^U} and interpolate R, P_{1,A}, P_{1,B}.
-        let delta_u: Vec<Fr> = self.points.delta.par_iter().map(|d| d.pow([u as u64])).collect();
+        let delta_u: Vec<Fr> = self
+            .points
+            .delta
+            .par_iter()
+            .map(|d| d.pow([u as u64]))
+            .collect();
         let mut delta_inv = self.points.delta.clone();
         batch_inversion(&mut delta_inv);
 
@@ -895,9 +902,9 @@ impl SparseQap {
             let (coset1, offset1_pow) = loop {
                 if !offset1.is_zero() {
                     let op = offset1.pow([m_size as u64]);
-                    let collides = (0..d_deg).into_par_iter().any(|k| {
-                        k != rho_idx && self.all_pts[k].pow([m_size as u64]) == op
-                    });
+                    let collides = (0..d_deg)
+                        .into_par_iter()
+                        .any(|k| k != rho_idx && self.all_pts[k].pow([m_size as u64]) == op);
                     if !collides && let Some(cd) = domain_m.get_coset(offset1) {
                         break (cd, op);
                     }
@@ -1601,12 +1608,7 @@ impl SubproductTree {
         out
     }
 
-    fn eval_node(
-        node: &SubproductNode,
-        xs: &[Fr],
-        poly: &DensePolynomial<Fr>,
-        out: &mut [Fr],
-    ) {
+    fn eval_node(node: &SubproductNode, xs: &[Fr], poly: &DensePolynomial<Fr>, out: &mut [Fr]) {
         if poly.is_zero() {
             return;
         }
@@ -1724,7 +1726,9 @@ impl SubproductTree {
                 ..
             } => {
                 if scratch.layers.len() <= depth {
-                    scratch.layers.resize_with(depth + 1, InterpLayerScratch::default);
+                    scratch
+                        .layers
+                        .resize_with(depth + 1, InterpLayerScratch::default);
                 }
                 let mut layer = std::mem::take(&mut scratch.layers[depth]);
                 Self::interp_node_into(left, xs, u_weights, depth + 1, &mut layer.left, scratch);
@@ -1858,8 +1862,7 @@ impl SubproductTree {
                         let mut nl_fft = n_l.coeffs;
                         nl_fft.resize(cf.fft_size, Fr::zero());
                         cf.plan.forward_in_place(&mut nl_fft);
-                        for (b, (&nl, &tr)) in
-                            buf.iter_mut().zip(nl_fft.iter().zip(&cf.right_fft))
+                        for (b, (&nl, &tr)) in buf.iter_mut().zip(nl_fft.iter().zip(&cf.right_fft))
                         {
                             *b += nl * tr;
                         }
@@ -1868,9 +1871,7 @@ impl SubproductTree {
                         let mut nr_fft = n_r.coeffs;
                         nr_fft.resize(cf.fft_size, Fr::zero());
                         cf.plan.forward_in_place(&mut nr_fft);
-                        for (b, (&nr, &tl)) in
-                            buf.iter_mut().zip(nr_fft.iter().zip(&cf.left_fft))
-                        {
+                        for (b, (&nr, &tl)) in buf.iter_mut().zip(nr_fft.iter().zip(&cf.left_fft)) {
                             *b += nr * tl;
                         }
                     }
@@ -2030,51 +2031,51 @@ fn add_pdelta_xpowu_mul_p0(
         && let Ok(plan) = Radix2Plan::new(fft_size, dom.group_gen)
     {
         let mut p_delta_fft = p_delta.coeffs.clone();
-                p_delta_fft.resize(fft_size, Fr::zero());
-                plan.forward_in_place(&mut p_delta_fft);
+        p_delta_fft.resize(fft_size, Fr::zero());
+        plan.forward_in_place(&mut p_delta_fft);
 
-                let batch_size = 128usize;
-                for batch_start in (0..u).step_by(batch_size) {
-                    let batch_end = (batch_start + batch_size).min(u);
-                    let prods: Vec<Vec<Fr>> = (batch_start..batch_end)
-                        .into_par_iter()
-                        .map(|s| {
-                            let mut buf = vec![Fr::zero(); fft_size];
-                            let mut any_nz = false;
-                            let mut q = 0usize;
-                            let mut idx = s;
-                            while idx < p0.coeffs.len() {
-                                let c = p0.coeffs[idx];
-                                if !c.is_zero() {
-                                    buf[q] = c;
-                                    any_nz = true;
-                                }
-                                q += 1;
-                                idx += u;
-                            }
-                            if !any_nz {
-                                return Vec::new();
-                            }
-                            plan.forward_in_place(&mut buf);
-                            for (b, &pd) in buf.iter_mut().zip(&p_delta_fft) {
-                                *b *= pd;
-                            }
-                            plan.inverse_in_place(&mut buf);
-                            buf.truncate(prod_len);
-                            buf
-                        })
-                        .collect();
-                    for (offset, prod) in prods.into_iter().enumerate() {
-                        let s = batch_start + offset;
-                        for (q, &c) in prod.iter().enumerate() {
-                            let idx = q * u + s;
-                            if idx < d_deg {
-                                out[idx] += c;
-                            }
+        let batch_size = 128usize;
+        for batch_start in (0..u).step_by(batch_size) {
+            let batch_end = (batch_start + batch_size).min(u);
+            let prods: Vec<Vec<Fr>> = (batch_start..batch_end)
+                .into_par_iter()
+                .map(|s| {
+                    let mut buf = vec![Fr::zero(); fft_size];
+                    let mut any_nz = false;
+                    let mut q = 0usize;
+                    let mut idx = s;
+                    while idx < p0.coeffs.len() {
+                        let c = p0.coeffs[idx];
+                        if !c.is_zero() {
+                            buf[q] = c;
+                            any_nz = true;
                         }
+                        q += 1;
+                        idx += u;
+                    }
+                    if !any_nz {
+                        return Vec::new();
+                    }
+                    plan.forward_in_place(&mut buf);
+                    for (b, &pd) in buf.iter_mut().zip(&p_delta_fft) {
+                        *b *= pd;
+                    }
+                    plan.inverse_in_place(&mut buf);
+                    buf.truncate(prod_len);
+                    buf
+                })
+                .collect();
+            for (offset, prod) in prods.into_iter().enumerate() {
+                let s = batch_start + offset;
+                for (q, &c) in prod.iter().enumerate() {
+                    let idx = q * u + s;
+                    if idx < d_deg {
+                        out[idx] += c;
                     }
                 }
-                return;
+            }
+        }
+        return;
     }
 
     if p_delta.coeffs.len() <= TREE_BASE || max_slice_len <= TREE_BASE {
@@ -2641,5 +2642,31 @@ mod tests {
         let params = Params::main_bn254();
         assert_eq!(params.d_deg, 3_861_007);
         verify_large_qap_identities(&params, "main_bn254");
+    }
+
+    #[test]
+    fn construct_bn254_rejects_unbounded_d_deg_vars_and_gates_before_allocation() {
+        let base = Params::toy_bn254();
+
+        let mut bad_d = base.clone();
+        bad_d.d_deg = usize::MAX;
+        assert!(matches!(
+            RowPoints::construct_bn254(&bad_d),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut bad_vars = base.clone();
+        bad_vars.n_vars = usize::MAX;
+        assert!(matches!(
+            RowPoints::construct_bn254(&bad_vars),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut bad_gates = base;
+        bad_gates.gates_max = usize::MAX;
+        assert!(matches!(
+            RowPoints::construct_bn254(&bad_gates),
+            Err(PraxisError::InvalidParams(_))
+        ));
     }
 }

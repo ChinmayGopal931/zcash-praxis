@@ -96,6 +96,24 @@ impl SecurityProfile {
     }
 }
 
+fn validate_secure_app_params(
+    profile: SecurityProfile,
+    params: &Params,
+    app_name: &str,
+) -> Result<(), String> {
+    params
+        .validate_bn254()
+        .map_err(|e| format!("invalid {app_name} praxis_params: {e}"))?;
+    let expected = profile.praxis_params();
+    if params != &expected {
+        return Err(format!(
+            "{app_name} praxis_params do not match declared security_profile {:?}",
+            profile
+        ));
+    }
+    Ok(())
+}
+
 /// Trusted finalized Zcash block header snapshot supplied by a light client / `zcashd` / `zebra`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalizedBlockSnapshot {
@@ -143,14 +161,18 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_vec(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("hex string must have even length".into());
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return Err("hex string must be even-length ASCII".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for i in 0..s.len() / 2 {
+    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex at byte {i}: '{pair}'"));
+        }
         out.push(
-            u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-                .map_err(|e| format!("invalid hex at byte {i}: {e}"))?,
+            u8::from_str_radix(pair, 16).map_err(|e| format!("invalid hex at byte {i}: {e}"))?,
         );
     }
     Ok(out)
@@ -181,11 +203,6 @@ fn serialize_ark_hex<T: CanonicalSerialize>(val: &T) -> Result<String, String> {
     val.serialize_compressed(&mut buf)
         .map_err(|e| format!("ark serialize failed: {e}"))?;
     Ok(encode_hex(&buf))
-}
-
-fn deserialize_ark_hex<T: CanonicalDeserialize>(hex: &str) -> Result<T, String> {
-    let bytes = decode_hex_vec(hex)?;
-    T::deserialize_compressed(&bytes[..]).map_err(|e| format!("ark deserialize failed: {e}"))
 }
 
 fn pallas_base_low_u64(x: &pallas::Base) -> u64 {
@@ -225,6 +242,53 @@ fn enforce_u64_ge_const(
     b.push_gate(g);
 }
 
+const MAX_VK_GAMMA_ABC: usize = 256;
+const BN254_VK_HEADER_BYTES: usize = 32 + 64 + 64 + 64;
+const BN254_G1_COMPRESSED_BYTES: usize = 32;
+const BN254_PROOF_COMPRESSED_BYTES: usize = 32 + 64 + 32;
+
+fn deserialize_bn254_proof_bounded(hex: &str) -> Result<Proof<Bn254>, String> {
+    let bytes = decode_hex_vec(hex)?;
+    if bytes.len() != BN254_PROOF_COMPRESSED_BYTES {
+        return Err(format!(
+            "Groth16 proof byte length mismatch: expected {BN254_PROOF_COMPRESSED_BYTES}, got {}",
+            bytes.len()
+        ));
+    }
+    Proof::<Bn254>::deserialize_compressed(&bytes[..])
+        .map_err(|e| format!("ark deserialize failed: {e}"))
+}
+
+fn deserialize_bn254_verifying_key_bounded(hex: &str) -> Result<VerifyingKey<Bn254>, String> {
+    let bytes = decode_hex_vec(hex)?;
+    if bytes.len() < BN254_VK_HEADER_BYTES + 8 {
+        return Err(format!(
+            "Groth16 verifying key too short: {} bytes < {}",
+            bytes.len(),
+            BN254_VK_HEADER_BYTES + 8
+        ));
+    }
+    let len_bytes: [u8; 8] = bytes[BN254_VK_HEADER_BYTES..BN254_VK_HEADER_BYTES + 8]
+        .try_into()
+        .map_err(|_| "invalid Groth16 verifying key gamma_abc_g1 length prefix".to_string())?;
+    let gamma_len_u64 = u64::from_le_bytes(len_bytes);
+    if gamma_len_u64 > MAX_VK_GAMMA_ABC as u64 {
+        return Err(format!(
+            "Groth16 verifying key gamma_abc_g1 length {gamma_len_u64} exceeds maximum {MAX_VK_GAMMA_ABC}"
+        ));
+    }
+    let gamma_len = gamma_len_u64 as usize;
+    let expected_len = BN254_VK_HEADER_BYTES + 8 + gamma_len * BN254_G1_COMPRESSED_BYTES;
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "Groth16 verifying key byte length mismatch: expected {expected_len}, got {}",
+            bytes.len()
+        ));
+    }
+    VerifyingKey::<Bn254>::deserialize_compressed(&bytes[..])
+        .map_err(|e| format!("ark deserialize failed: {e}"))
+}
+
 /// Serialized BN254 Groth16 proof + verifying key + public inputs for cross-process JSON exchange.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SerializedGroth16Proof {
@@ -247,8 +311,15 @@ impl SerializedGroth16Proof {
     }
 
     pub fn verify(&self) -> Result<Vec<Fr>, String> {
-        let proof: Proof<Bn254> = deserialize_ark_hex(&self.proof_hex)?;
-        let vk: VerifyingKey<Bn254> = deserialize_ark_hex(&self.vk_hex)?;
+        let proof = deserialize_bn254_proof_bounded(&self.proof_hex)?;
+        let vk = deserialize_bn254_verifying_key_bounded(&self.vk_hex)?;
+        if self.public_inputs_hex.len() >= MAX_VK_GAMMA_ABC {
+            return Err(format!(
+                "Groth16 public_inputs count {} exceeds maximum {}",
+                self.public_inputs_hex.len(),
+                MAX_VK_GAMMA_ABC - 1
+            ));
+        }
         let mut inputs = Vec::with_capacity(self.public_inputs_hex.len());
         for s in &self.public_inputs_hex {
             inputs.push(fr_from_hex(s)?);
@@ -262,10 +333,21 @@ impl SerializedGroth16Proof {
     }
 
     pub fn verify_with_vk(&self, expected_vk: &VerifyingKey<Bn254>) -> Result<Vec<Fr>, String> {
-        let proof: Proof<Bn254> = deserialize_ark_hex(&self.proof_hex)?;
-        let vk: VerifyingKey<Bn254> = deserialize_ark_hex(&self.vk_hex)?;
-        if vk != *expected_vk {
+        let mut expected_vk_bytes = Vec::new();
+        expected_vk
+            .serialize_compressed(&mut expected_vk_bytes)
+            .map_err(|e| format!("ark serialize failed: {e}"))?;
+        let vk_bytes = decode_hex_vec(&self.vk_hex)?;
+        if vk_bytes != expected_vk_bytes {
             return Err("Groth16 verifying key does not match canonical circuit VK".into());
+        }
+        let proof = deserialize_bn254_proof_bounded(&self.proof_hex)?;
+        if self.public_inputs_hex.len() + 1 != expected_vk.gamma_abc_g1.len() {
+            return Err(format!(
+                "expected {} Groth16 public inputs for canonical VK, got {}",
+                expected_vk.gamma_abc_g1.len().saturating_sub(1),
+                self.public_inputs_hex.len()
+            ));
         }
         let mut inputs = Vec::with_capacity(self.public_inputs_hex.len());
         for s in &self.public_inputs_hex {
@@ -409,6 +491,11 @@ fn build_secure_swap_relation(
     manifest: &SecureSwapManifest,
     swap_secret_opt: Option<[u8; 16]>,
 ) -> Result<(Relation<Fr>, Vec<Fr>), String> {
+    validate_secure_app_params(
+        manifest.security_profile,
+        &manifest.praxis_params,
+        "secure swap",
+    )?;
     let swap_id = decode_hex_32(&manifest.swap_id_hex)?;
     let action_pub = IronwoodActionPublic::try_from(&manifest.action_public)?;
     let mq_digest = mq_digest_from_hex(&manifest.mq_digest_hex)?;
@@ -513,6 +600,11 @@ pub fn claim_secure_swap<R: Read, G: RngCore + CryptoRng>(
             prefix.manifest.kind
         ));
     }
+    validate_secure_app_params(
+        prefix.manifest.security_profile,
+        &prefix.manifest.praxis_params,
+        "secure swap",
+    )?;
 
     // 1. Network, expiry, and finality checks
     if finalized_block.network != prefix.manifest.network {
@@ -527,9 +619,18 @@ pub fn claim_secure_swap<R: Read, G: RngCore + CryptoRng>(
             finalized_block.tx_block_height, prefix.manifest.expiry_block_height
         ));
     }
+    if finalized_block.block_height < finalized_block.tx_block_height {
+        return Err(format!(
+            "finalized height {} < tx height {}",
+            finalized_block.block_height, finalized_block.tx_block_height
+        ));
+    }
     let min_final = finalized_block
         .tx_block_height
-        .saturating_add(prefix.manifest.min_confirmations);
+        .checked_add(prefix.manifest.min_confirmations)
+        .ok_or_else(|| {
+            "required finalized height overflow (min_confirmations too large)".to_string()
+        })?;
     if finalized_block.block_height < min_final {
         return Err(format!(
             "insufficient confirmations: finalized height {} < required {}",
@@ -677,6 +778,11 @@ fn build_secure_marketplace_relation(
     manifest: &SecureMarketplaceManifest,
     witness_vals: Option<(u64, [u8; 16])>,
 ) -> Result<(Relation<Fr>, Vec<Fr>), String> {
+    validate_secure_app_params(
+        manifest.security_profile,
+        &manifest.praxis_params,
+        "marketplace",
+    )?;
     let listing_id = decode_hex_32(&manifest.listing_id_hex)?;
     let merchant_gd = pallas_point_from_hex(&manifest.merchant_gd_hex)?;
     let merchant_pkd = pallas_point_from_hex(&manifest.merchant_pkd_hex)?;
@@ -802,6 +908,11 @@ pub fn inspect_marketplace_listing<R: Read>(
             prefix.manifest.kind
         ));
     }
+    validate_secure_app_params(
+        prefix.manifest.security_profile,
+        &prefix.manifest.praxis_params,
+        "marketplace",
+    )?;
     Ok(prefix.manifest)
 }
 
@@ -824,6 +935,16 @@ pub fn create_buyer_payment_proof<R: RngCore + CryptoRng>(
     finality_qc_digest: Fr,
     rng: &mut R,
 ) -> Result<(BuyerPaymentProof, FinalizedBlockSnapshot), String> {
+    validate_secure_app_params(
+        manifest.security_profile,
+        &manifest.praxis_params,
+        "marketplace",
+    )?;
+    if finalized_block_height < tx_block_height {
+        return Err(format!(
+            "finalized_block_height ({finalized_block_height}) < tx_block_height ({tx_block_height})"
+        ));
+    }
     let merchant_gd = pallas_point_from_hex(&manifest.merchant_gd_hex)?;
     let merchant_pkd = pallas_point_from_hex(&manifest.merchant_pkd_hex)?;
 
@@ -914,9 +1035,18 @@ pub fn verify_payment_and_issue_unlock(
             buyer_proof.finalized_block_height, trusted_finalized_block.block_height
         ));
     }
+    if trusted_finalized_block.block_height < trusted_finalized_block.tx_block_height {
+        return Err(format!(
+            "finalized height {} < tx height {}",
+            trusted_finalized_block.block_height, trusted_finalized_block.tx_block_height
+        ));
+    }
     let min_final = trusted_finalized_block
         .tx_block_height
-        .saturating_add(merchant_secret.min_confirmations);
+        .checked_add(merchant_secret.min_confirmations)
+        .ok_or_else(|| {
+            "required finalized height overflow (min_confirmations too large)".to_string()
+        })?;
     if trusted_finalized_block.block_height < min_final {
         return Err(format!(
             "insufficient confirmations: finalized height {} < required {}",
@@ -985,6 +1115,11 @@ pub fn decrypt_marketplace_listing<R: Read>(
             prefix.manifest.kind
         ));
     }
+    validate_secure_app_params(
+        prefix.manifest.security_profile,
+        &prefix.manifest.praxis_params,
+        "marketplace",
+    )?;
     if unlock.listing_id_hex != prefix.manifest.listing_id_hex {
         return Err("unlock authorization listing_id does not match listing envelope".into());
     }
@@ -1242,5 +1377,262 @@ mod tests {
             verify_payment_and_issue_unlock(&merchant_secret, &tampered_proof, &trusted_block)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn decode_hex_vec_and_groth16_verify_reject_non_ascii_utf8() {
+        let bad64 = format!("0é{}", "0".repeat(61));
+        assert_eq!(bad64.len(), 64);
+        assert!(decode_hex_vec(&bad64).is_err());
+        assert!(decode_hex_vec("+1").is_err());
+
+        let bad_proof = SerializedGroth16Proof {
+            proof_hex: bad64.clone(),
+            vk_hex: "00".repeat(32),
+            public_inputs_hex: vec![],
+        };
+        assert!(bad_proof.verify().is_err());
+
+        let bad_vk = SerializedGroth16Proof {
+            proof_hex: "00".repeat(32),
+            vk_hex: bad64,
+            public_inputs_hex: vec![],
+        };
+        assert!(bad_vk.verify().is_err());
+    }
+
+    #[test]
+    fn secure_apps_reject_max_safe_d_deg_dos_and_profile_downgrade() {
+        use crate::envelope::{ENVELOPE_MAGIC, ENVELOPE_VERSION, NONCE_LEN, TAG_LEN};
+        use crate::usecases::sample_merchant_payment;
+        use group::Group;
+
+        let mut rng = StdRng::seed_from_u64(0x5EC0_D050);
+        let max_safe_params =
+            Params::for_bn254_circuit(15_999_998, 115_447, 1024, 65_536, 64, 256, 128, 1, 1, 5)
+                .expect("self-consistent MAX_SAFE_D_DEG params must validate at core level");
+        assert_eq!(max_safe_params.d_deg, praxis_core::MAX_SAFE_D_DEG);
+        let weak_n4_params = Params::for_bn254_circuit(256, 32, 8, 4, 2, 1, 2, 4, 4, 5).unwrap();
+
+        let g = pallas::Point::generator();
+        let merchant_gd = g * pallas::Scalar::from(314u64);
+        let merchant_pkd = merchant_gd * pallas::Scalar::from(159u64);
+        let min_price = 50_000_000u64;
+        let auth_secret = *b"sec-dos-auth-001";
+        let listing_id = [0x11u8; 32];
+        let ctx = secure_listing_context(
+            &listing_id,
+            "zcash-mainnet",
+            &merchant_gd,
+            &merchant_pkd,
+            min_price,
+            6,
+        );
+        let auth_digest = mq_commit_eval(&ctx, &bytes16_to_bits(&auth_secret));
+        let unlock = UnlockAuthorization {
+            listing_id_hex: encode_hex(&listing_id),
+            network: "zcash-mainnet".into(),
+            auth_secret_hex: encode_hex(&auth_secret),
+        };
+        let (pay_pub, pay_wit) =
+            sample_merchant_payment(9095, 120_000_000, 75_000_000, merchant_gd, merchant_pkd)
+                .unwrap();
+
+        let build_zpxe = |manifest_bytes: &[u8]| -> Vec<u8> {
+            let mut w = Vec::new();
+            w.extend_from_slice(ENVELOPE_MAGIC);
+            w.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+            w.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+            w.extend_from_slice(manifest_bytes);
+            w.extend_from_slice(&[0u8; NONCE_LEN]);
+            w.extend_from_slice(&[0u8; TAG_LEN]);
+            w.extend_from_slice(&0u64.to_le_bytes());
+            w
+        };
+
+        for (profile, bad_params) in [
+            (SecurityProfile::LaptopDemo, max_safe_params.clone()),
+            (
+                SecurityProfile::Hardened,
+                SecurityProfile::LaptopDemo.praxis_params(),
+            ),
+            (
+                SecurityProfile::LaptopDemo,
+                SecurityProfile::Hardened.praxis_params(),
+            ),
+            (SecurityProfile::Hardened, weak_n4_params.clone()),
+        ] {
+            let mkt_manifest = SecureMarketplaceManifest {
+                kind: "ironwood_secure_marketplace_v2".into(),
+                description: "adversarial".into(),
+                listing_id_hex: encode_hex(&listing_id),
+                network: "zcash-mainnet".into(),
+                merchant_gd_hex: pallas_point_to_hex(&merchant_gd),
+                merchant_pkd_hex: pallas_point_to_hex(&merchant_pkd),
+                merchant_addr_digest_hex: fr_to_hex(&merchant_pallas_addr_digest(
+                    &merchant_gd,
+                    &merchant_pkd,
+                )),
+                min_price_zatoshis: min_price,
+                min_confirmations: 6,
+                require_same_address: false,
+                auth_mq_digest_hex: mq_digest_to_hex(&auth_digest),
+                security_profile: profile,
+                praxis_params: bad_params,
+            };
+            assert!(build_secure_marketplace_relation(&mkt_manifest, None).is_err());
+            assert!(
+                create_buyer_payment_proof(
+                    &mkt_manifest,
+                    &pay_pub,
+                    &pay_wit,
+                    3_100_000,
+                    3_100_006,
+                    Fr::from(1u64),
+                    Fr::from(2u64),
+                    &mut rng,
+                )
+                .is_err()
+            );
+            let wire = build_zpxe(&serde_json::to_vec(&mkt_manifest).unwrap());
+            assert!(inspect_marketplace_listing(&mut Cursor::new(&wire)).is_err());
+            assert!(
+                decrypt_marketplace_listing(&mut Cursor::new(&wire), 75_000_000, &unlock).is_err()
+            );
+        }
+
+        // SecureAtomicSwap: MAX_SAFE_D_DEG DoS and profile downgrade
+        let bob_wit = FullIronwoodActionWitness::sample(4243, 150_000_000, 149_990_000, true);
+        let offer =
+            create_secure_swap_offer("zcash-mainnet", 3_000_100, 10, true, &bob_wit, &mut rng)
+                .unwrap();
+        let finalized = FinalizedBlockSnapshot::new(
+            "zcash-mainnet",
+            3_000_050,
+            3_000_060,
+            Fr::from(0x1111u64),
+            Fr::from(0x2222u64),
+            Fr::from(0x3333u64),
+        );
+        for (profile, bad_params) in [
+            (SecurityProfile::LaptopDemo, max_safe_params),
+            (
+                SecurityProfile::Hardened,
+                SecurityProfile::LaptopDemo.praxis_params(),
+            ),
+            (SecurityProfile::Hardened, weak_n4_params),
+        ] {
+            let swap_manifest = SecureSwapManifest {
+                kind: "ironwood_secure_swap_v2".into(),
+                description: "adversarial".into(),
+                swap_id_hex: offer.swap_id_hex.clone(),
+                network: offer.network.clone(),
+                expiry_block_height: offer.expiry_block_height,
+                min_confirmations: offer.min_confirmations,
+                disable_cross_address: offer.disable_cross_address,
+                action_public: offer.action_public.clone(),
+                mq_digest_hex: offer.mq_digest_hex.clone(),
+                security_profile: profile,
+                praxis_params: bad_params,
+            };
+            assert!(build_secure_swap_relation(&swap_manifest, None).is_err());
+            let wire = build_zpxe(&serde_json::to_vec(&swap_manifest).unwrap());
+            assert!(
+                claim_secure_swap(
+                    &mut Cursor::new(&wire),
+                    &bob_wit,
+                    &offer.rpc_orchard_bundle,
+                    &finalized,
+                    &mut rng,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn serialized_groth16_proof_rejects_oversized_vk_gamma_abc_without_panic_or_oom() {
+        use ark_ec::AffineRepr;
+
+        let g1 = ark_bn254::G1Affine::generator();
+        let g2 = ark_bn254::G2Affine::generator();
+        let mut vk_prefix = Vec::new();
+        g1.serialize_compressed(&mut vk_prefix).unwrap();
+        g2.serialize_compressed(&mut vk_prefix).unwrap();
+        g2.serialize_compressed(&mut vk_prefix).unwrap();
+        g2.serialize_compressed(&mut vk_prefix).unwrap();
+        assert_eq!(vk_prefix.len(), BN254_VK_HEADER_BYTES);
+
+        let proof_hex = serialize_ark_hex(&Proof::<Bn254>::default()).unwrap();
+        let expected_vk = crate::trustless_circuit::trustless_pay_verifying_key().unwrap();
+
+        for bad_len in [u64::MAX, 1u64 << 32, (MAX_VK_GAMMA_ABC as u64) + 1] {
+            let mut bad_vk = vk_prefix.clone();
+            bad_vk.extend_from_slice(&bad_len.to_le_bytes());
+            let bad_proof = SerializedGroth16Proof {
+                proof_hex: proof_hex.clone(),
+                vk_hex: encode_hex(&bad_vk),
+                public_inputs_hex: vec![fr_to_hex(&Fr::from(0u64)); 4],
+            };
+            assert!(
+                bad_proof.verify().is_err(),
+                "verify() must reject gamma_abc_g1 len={bad_len}"
+            );
+            assert!(
+                bad_proof.verify_with_vk(&expected_vk).is_err(),
+                "verify_with_vk() must reject gamma_abc_g1 len={bad_len}"
+            );
+        }
+
+        // Valid length prefix (5) but truncated body (0 G1 points instead of 5) must also reject.
+        let mut trunc_vk = vk_prefix;
+        trunc_vk.extend_from_slice(&5u64.to_le_bytes());
+        let trunc_proof = SerializedGroth16Proof {
+            proof_hex,
+            vk_hex: encode_hex(&trunc_vk),
+            public_inputs_hex: vec![fr_to_hex(&Fr::from(0u64)); 4],
+        };
+        assert!(trunc_proof.verify().is_err());
+        assert!(trunc_proof.verify_with_vk(&expected_vk).is_err());
+    }
+
+    #[test]
+    fn create_buyer_payment_proof_rejects_inverted_block_height() {
+        use crate::usecases::sample_merchant_payment;
+        use group::Group;
+
+        let mut rng = StdRng::seed_from_u64(0x5EC0_0099);
+        let g = pallas::Point::generator();
+        let merchant_gd = g * pallas::Scalar::from(314u64);
+        let merchant_pkd = merchant_gd * pallas::Scalar::from(159u64);
+        let mut wire = Vec::new();
+        let (manifest, _) = create_marketplace_listing(
+            &mut wire,
+            "zcash-mainnet",
+            &merchant_gd,
+            &merchant_pkd,
+            1_000,
+            u64::MAX,
+            false,
+            SecurityProfile::LaptopDemo,
+            "overflow check listing",
+            b"secret-payload",
+            &mut rng,
+        )
+        .unwrap();
+        let (pay_pub, pay_wit) =
+            sample_merchant_payment(9099, 100_000, 1_000, merchant_gd, merchant_pkd).unwrap();
+        let err = create_buyer_payment_proof(
+            &manifest,
+            &pay_pub,
+            &pay_wit,
+            3_100_000,
+            3_099_999,
+            Fr::from(1u64),
+            Fr::from(2u64),
+            &mut rng,
+        )
+        .unwrap_err();
+        assert!(err.contains("finalized_block_height"));
     }
 }

@@ -35,6 +35,30 @@ pub fn arch_a_pairing_we_params() -> Params {
         .expect("Architecture A pairing WE BN254 params must be valid")
 }
 
+/// Validate that `params` matches one of the canonical Architecture A / VWE parameter profiles
+/// and stays within tight application-level bounds.
+pub fn validate_arch_a_praxis_params(params: &Params) -> Result<(), String> {
+    params
+        .validate_bn254()
+        .map_err(|e| format!("invalid Architecture A praxis_params: {e}"))?;
+    if params.n_vars > 8_192 || params.gates_max > 256 || params.d_deg > 16_384 || params.n > 1_024
+    {
+        return Err(format!(
+            "Architecture A praxis_params exceed tight application bounds (n_vars={}, gates_max={}, d_deg={}, n={})",
+            params.n_vars, params.gates_max, params.d_deg, params.n
+        ));
+    }
+    if params != &arch_a_pairing_we_params()
+        && params != &crate::vwe_swap::vwe_arch_a_praxis_params()
+    {
+        return Err(
+            "Architecture A praxis_params do not match canonical arch_a_pairing_we_params() or vwe_arch_a_praxis_params()"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Public Architecture A pairing statement stored inside the `ZPXE` envelope manifest.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchAPairingManifest {
@@ -248,6 +272,7 @@ pub fn build_arch_a_pairing_relation(
     manifest: &ArchAPairingManifest,
     witness_opt: Option<&ArchAPairingWitness>,
 ) -> Result<(Relation<Fr>, Vec<Fr>), String> {
+    validate_arch_a_praxis_params(&manifest.praxis_params)?;
     let b_g1 = fr_from_hex(&manifest.b_g1_hex)?;
     let delta_const = fr_from_hex(&manifest.delta_const_hex)?;
     let m_const = fr2_from_hex(&manifest.m_const_hex)?;
@@ -322,6 +347,7 @@ pub fn encrypt_arch_a_pairing_we<W: Write, R: RngCore + CryptoRng>(
     rng: &mut R,
 ) -> Result<(), String> {
     let params = manifest.praxis_params.clone();
+    validate_arch_a_praxis_params(&params)?;
     let (rel, _placeholder) = build_arch_a_pairing_relation(manifest, None)?;
     let pts = RowPoints::construct_bn254(&params).map_err(|e| format!("row points error: {e}"))?;
     let qap = SparseQap::new(&params, pts).map_err(|e| format!("sparse qap error: {e}"))?;
@@ -349,6 +375,7 @@ pub fn decrypt_arch_a_pairing_we<R: Read>(
             prefix.manifest.kind
         ));
     }
+    validate_arch_a_praxis_params(&prefix.manifest.praxis_params)?;
 
     let (rel, praxis_wit) = build_arch_a_pairing_relation(&prefix.manifest, Some(witness))?;
     if !rel.is_witness(&praxis_wit) {
@@ -403,5 +430,44 @@ mod tests {
         bad_wit.c = Fr2::new(bad_wit.c.c0 + Fr::one(), bad_wit.c.c1);
         let mut bad_cur = Cursor::new(&envelope);
         assert!(decrypt_arch_a_pairing_we(&mut bad_cur, &bad_wit).is_err());
+    }
+
+    #[test]
+    fn arch_a_we_rejects_max_safe_d_deg_dos_and_downgrade_params() {
+        use crate::envelope::{ENVELOPE_MAGIC, ENVELOPE_VERSION, NONCE_LEN, TAG_LEN};
+
+        let mut rng = StdRng::seed_from_u64(0xA4C4_D050);
+        let iw = FullIronwoodActionWitness::sample(2027, 120_000_000, 45_000_000, true);
+        let action_pub = iw.derive_public(true, true).unwrap();
+        let (base_manifest, pairing_wit) =
+            sample_arch_a_pairing_statement(&action_pub, "arch a dos test");
+
+        let max_safe_params =
+            Params::for_bn254_circuit(15_999_998, 115_447, 1024, 65_536, 64, 256, 128, 1, 1, 5)
+                .expect("self-consistent MAX_SAFE_D_DEG params must validate at core level");
+        assert_eq!(max_safe_params.d_deg, praxis_core::MAX_SAFE_D_DEG);
+        let weak_params = Params::for_bn254_circuit(2816, 16, 8, 4, 2, 1, 2, 4, 4, 5).unwrap();
+
+        for bad_params in [max_safe_params, weak_params] {
+            let mut bad_manifest = base_manifest.clone();
+            bad_manifest.praxis_params = bad_params;
+            assert!(build_arch_a_pairing_relation(&bad_manifest, None).is_err());
+            let mut enc_buf = Vec::new();
+            assert!(
+                encrypt_arch_a_pairing_we(&mut enc_buf, &bad_manifest, b"secret", &mut rng)
+                    .is_err()
+            );
+
+            let manifest_bytes = serde_json::to_vec(&bad_manifest).unwrap();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(ENVELOPE_MAGIC);
+            wire.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+            wire.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+            wire.extend_from_slice(&manifest_bytes);
+            wire.extend_from_slice(&[0u8; NONCE_LEN]);
+            wire.extend_from_slice(&[0u8; TAG_LEN]);
+            wire.extend_from_slice(&0u64.to_le_bytes());
+            assert!(decrypt_arch_a_pairing_we(&mut Cursor::new(&wire), &pairing_wit).is_err());
+        }
     }
 }

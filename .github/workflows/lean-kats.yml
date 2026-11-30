@@ -1,0 +1,104 @@
+name: Lean 4 Differential KATs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  praxis-lean-kat:
+    name: Regenerate & Diff praxis-lean KATs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout zcash-praxis
+        uses: actions/checkout@v4
+
+      - name: Checkout psivesely/praxis-lean (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: psivesely/praxis-lean
+          ref: 60d3defeebd77caa0e57babe97991e672b948bb6
+          path: _upstream/praxis-lean
+
+      - name: Cache praxis-lean Lake packages and build
+        uses: actions/cache@v4
+        with:
+          path: _upstream/praxis-lean/.lake
+          key: praxis-lean-${{ runner.os }}-${{ hashFiles('_upstream/praxis-lean/lean-toolchain', '_upstream/praxis-lean/lake-manifest.json') }}
+          restore-keys: |
+            praxis-lean-${{ runner.os }}-
+
+      - name: Install elan & build Praxis
+        uses: leanprover/lean-action@v1.5.0
+        with:
+          lake-package-directory: _upstream/praxis-lean
+          build-args: "Praxis"
+
+      - name: Generate praxis-lean KAT JSON and diff byte-for-byte
+        run: |
+          cp scripts/lean-kats/gen_praxis_kats.lean _upstream/praxis-lean/gen_praxis_kats.lean
+          (cd _upstream/praxis-lean && lake env lean --run gen_praxis_kats.lean > ../../praxis_lean_kats.gen.json)
+          diff -u kats/praxis_lean_kats.json praxis_lean_kats.gen.json
+
+  ironwood-kat:
+    name: Regenerate & Diff zcash/ironwood KATs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout zcash-praxis
+        uses: actions/checkout@v4
+
+      - name: Checkout zcash/ironwood (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: zcash/ironwood
+          ref: ab5d90f510a4d1bc9833c139600caeac4dbd19dd
+          path: _upstream/ironwood
+
+      - name: Cache ironwood Lake packages and build
+        uses: actions/cache@v4
+        with:
+          path: _upstream/ironwood/.lake
+          key: ironwood-${{ runner.os }}-${{ hashFiles('_upstream/ironwood/lean-toolchain', '_upstream/ironwood/lake-manifest.json') }}
+          restore-keys: |
+            ironwood-${{ runner.os }}-
+
+      - name: Install elan & build Zcash
+        uses: leanprover/lean-action@v1.5.0
+        with:
+          lake-package-directory: _upstream/ironwood
+          build-args: "--wfail Zcash"
+
+      - name: Generate ironwood KAT JSON and diff byte-for-byte
+        run: |
+          cp scripts/lean-kats/gen_ironwood_kats.lean _upstream/ironwood/gen_ironwood_kats.lean
+          (cd _upstream/ironwood && lake env lean --run gen_ironwood_kats.lean > ../../ironwood_lean_kats.gen.json)
+          diff -u kats/ironwood_lean_kats.json ironwood_lean_kats.gen.json
+
+  rust-kat-verify:
+    name: Rust KAT Verifier & Perturbation Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout zcash-praxis
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check KAT Rust formatting
+        run: rustfmt --edition 2024 --config skip_children=true --check crates/praxis-ironwood/src/kat.rs crates/praxis-ironwood/src/lib.rs crates/praxis-ironwood/tests/kat_tests.rs
+
+      - name: Run Clippy on praxis-ironwood
+        run: cargo clippy -p praxis-ironwood --all-targets -- -D warnings
+
+      - name: Run Rust KAT verification and perturbation tests
+        run: cargo test --release -p praxis-ironwood -- kat

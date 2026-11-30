@@ -496,7 +496,11 @@ pub fn encrypt_with_coins<B: BilinearGroups, H: FormOracle, K: Kdf>(
     let u = coins.s.u;
     let b_prime = -pp.beta;
     let [lam_neg_u, lam_bprime_u, lam_betam1_u]: [Vec<Fr>; 3] = form_oracle
-        .eval_lam_batch(p, &seed, &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u])
+        .eval_lam_batch(
+            p,
+            &seed,
+            &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u],
+        )
         .try_into()
         .expect("eval_lam_batch returns 3 vectors");
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
@@ -736,7 +740,10 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xE4C0_0001);
         for _ in 0..64 {
             let cand = Fr::rand(&mut rng);
-            assert_eq!(row_points_contains(&canonical, cand), all_can.contains(&cand));
+            assert_eq!(
+                row_points_contains(&canonical, cand),
+                all_can.contains(&cand)
+            );
         }
 
         // Non-canonical admissible RowPoints (shifted col_pt, rho, and delta)
@@ -744,7 +751,11 @@ mod tests {
         let custom = RowPoints {
             col_pt: canonical.col_pt.iter().map(|&p| p + shift).collect(),
             rho: canonical.rho + shift,
-            delta: canonical.delta.iter().map(|&d| d * Fr::from(7u64)).collect(),
+            delta: canonical
+                .delta
+                .iter()
+                .map(|&d| d * Fr::from(7u64))
+                .collect(),
             mu: canonical.mu,
             u: canonical.u,
         };

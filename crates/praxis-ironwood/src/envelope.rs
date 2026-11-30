@@ -24,6 +24,8 @@ pub const ENVELOPE_MAGIC: &[u8; 4] = b"ZPXE";
 pub const ENVELOPE_VERSION: u32 = 1;
 pub const NONCE_LEN: usize = 24;
 pub const TAG_LEN: usize = 32;
+pub const MAX_ENVELOPE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ENVELOPE_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 const ENC_KEY_CTX: &str = "zcash-praxis/envelope/aead-enc/v1";
 const MAC_KEY_CTX: &str = "zcash-praxis/envelope/aead-mac/v1";
@@ -144,6 +146,33 @@ pub fn write_envelope_prefix<W: Write, M: Serialize, R: RngCore>(
     Ok(())
 }
 
+fn read_bounded_exact<R: Read>(
+    r: &mut R,
+    len: u64,
+    max_len: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if len > max_len {
+        return Err(format!(
+            "envelope {label} length {len} exceeds maximum allowed {max_len} bytes"
+        ));
+    }
+    let len_usize = usize::try_from(len)
+        .map_err(|_| format!("envelope {label} length {len} overflows usize"))?;
+    let mut buf = Vec::new();
+    r.by_ref()
+        .take(len)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("envelope read failed ({label}): {e}"))?;
+    if buf.len() != len_usize {
+        return Err(format!(
+            "envelope read failed ({label}): unexpected EOF after {} of {len_usize} bytes",
+            buf.len()
+        ));
+    }
+    Ok(buf)
+}
+
 /// Read the `ZPXE` prefix (manifest + AEAD ciphertext), leaving `r` positioned at byte 0 of
 /// the trailing `ZCPX` Praxis witness-encrypted DEK stream.
 pub fn read_envelope_prefix<R: Read, M: DeserializeOwned>(
@@ -165,12 +194,21 @@ pub fn read_envelope_prefix<R: Read, M: DeserializeOwned>(
 
     let mut mlen_bytes = [0u8; 4];
     r.read_exact(&mut mlen_bytes).map_err(io_err)?;
-    let mlen = u32::from_le_bytes(mlen_bytes) as usize;
-    let mut manifest_bytes = vec![0u8; mlen];
-    r.read_exact(&mut manifest_bytes).map_err(io_err)?;
+    let mlen = u64::from(u32::from_le_bytes(mlen_bytes));
+    let manifest_bytes = read_bounded_exact(r, mlen, MAX_ENVELOPE_MANIFEST_BYTES, "manifest")?;
 
     let manifest: M = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("manifest deserialize failed: {e}"))?;
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_slice::<serde_json::Value>(&manifest_bytes)
+        && let Some(raw_params) = map.get("praxis_params")
+    {
+        let params: praxis_core::Params = serde_json::from_value(raw_params.clone())
+            .map_err(|e| format!("invalid manifest.praxis_params: {e}"))?;
+        params
+            .validate_bn254()
+            .map_err(|e| format!("manifest.praxis_params failed validation: {e}"))?;
+    }
 
     let mut nonce = [0u8; NONCE_LEN];
     r.read_exact(&mut nonce).map_err(io_err)?;
@@ -179,9 +217,8 @@ pub fn read_envelope_prefix<R: Read, M: DeserializeOwned>(
 
     let mut ct_len_bytes = [0u8; 8];
     r.read_exact(&mut ct_len_bytes).map_err(io_err)?;
-    let ct_len = u64::from_le_bytes(ct_len_bytes) as usize;
-    let mut payload_ct = vec![0u8; ct_len];
-    r.read_exact(&mut payload_ct).map_err(io_err)?;
+    let ct_len = u64::from_le_bytes(ct_len_bytes);
+    let payload_ct = read_bounded_exact(r, ct_len, MAX_ENVELOPE_PAYLOAD_BYTES, "payload")?;
 
     Ok(EnvelopePrefix {
         manifest,
@@ -238,5 +275,77 @@ mod tests {
         let mut bad_prefix = prefix;
         bad_prefix.payload_ct[0] ^= 1;
         assert!(open_envelope_payload(&bad_prefix, &dek).is_err());
+    }
+
+    #[test]
+    fn read_envelope_prefix_rejects_oversized_and_truncated_headers_cleanly() {
+        // 1. Oversized manifest_len = u32::MAX
+        let mut bad_mlen = Vec::new();
+        bad_mlen.extend_from_slice(ENVELOPE_MAGIC);
+        bad_mlen.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+        bad_mlen.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            read_envelope_prefix::<_, serde_json::Value>(&mut std::io::Cursor::new(&bad_mlen))
+                .is_err()
+        );
+
+        // 2. Oversized ct_len = u64::MAX
+        let manifest_bytes = br#"{"kind":"test"}"#;
+        let mut bad_ct_len = Vec::new();
+        bad_ct_len.extend_from_slice(ENVELOPE_MAGIC);
+        bad_ct_len.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+        bad_ct_len.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+        bad_ct_len.extend_from_slice(manifest_bytes);
+        bad_ct_len.extend_from_slice(&[0u8; NONCE_LEN]);
+        bad_ct_len.extend_from_slice(&[0u8; TAG_LEN]);
+        bad_ct_len.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(
+            read_envelope_prefix::<_, serde_json::Value>(&mut std::io::Cursor::new(&bad_ct_len))
+                .is_err()
+        );
+
+        // 3. Truncated ct_len below cap (200 MiB declared, 0 bytes available) -> no OOM, clean Err
+        let mut trunc_ct_len = Vec::new();
+        trunc_ct_len.extend_from_slice(ENVELOPE_MAGIC);
+        trunc_ct_len.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+        trunc_ct_len.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+        trunc_ct_len.extend_from_slice(manifest_bytes);
+        trunc_ct_len.extend_from_slice(&[0u8; NONCE_LEN]);
+        trunc_ct_len.extend_from_slice(&[0u8; TAG_LEN]);
+        trunc_ct_len.extend_from_slice(&(200_000_000u64).to_le_bytes());
+        assert!(
+            read_envelope_prefix::<_, serde_json::Value>(&mut std::io::Cursor::new(&trunc_ct_len))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn read_envelope_prefix_rejects_unbounded_manifest_praxis_params() {
+        let base = praxis_core::Params::toy_bn254();
+        for mutator in [
+            |p: &mut praxis_core::Params| p.n_vars = usize::MAX,
+            |p: &mut praxis_core::Params| p.gates_max = usize::MAX,
+            |p: &mut praxis_core::Params| p.d_deg = usize::MAX,
+        ] {
+            let mut bad_p = base.clone();
+            mutator(&mut bad_p);
+            let manifest = serde_json::json!({
+                "kind": "test",
+                "praxis_params": bad_p,
+            });
+            let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(ENVELOPE_MAGIC);
+            wire.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+            wire.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+            wire.extend_from_slice(&manifest_bytes);
+            wire.extend_from_slice(&[0u8; NONCE_LEN]);
+            wire.extend_from_slice(&[0u8; TAG_LEN]);
+            wire.extend_from_slice(&0u64.to_le_bytes());
+            assert!(
+                read_envelope_prefix::<_, serde_json::Value>(&mut std::io::Cursor::new(&wire))
+                    .is_err()
+            );
+        }
     }
 }

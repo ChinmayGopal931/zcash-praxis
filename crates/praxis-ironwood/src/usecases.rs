@@ -54,13 +54,21 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_32(s: &str) -> Result<[u8; 32], String> {
-    if s.len() != 64 {
-        return Err(format!("expected 64 hex chars, got {}", s.len()));
+    if !s.is_ascii() || s.len() != 64 {
+        return Err(format!(
+            "expected 64 ASCII hex chars, got {} bytes",
+            s.len()
+        ));
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-            .map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
+    for (i, (slot, chunk)) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)).enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex at byte {i}: '{pair}'"));
+        }
+        *slot =
+            u8::from_str_radix(pair, 16).map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
     }
     Ok(out)
 }
@@ -273,6 +281,29 @@ pub fn atomic_swap_praxis_params() -> Params {
         .expect("atomic swap BN254 params must be valid")
 }
 
+fn validate_expected_usecase_params(
+    params: &Params,
+    expected: &Params,
+    label: &str,
+) -> Result<(), String> {
+    params
+        .validate_bn254()
+        .map_err(|e| format!("invalid {label} praxis_params: {e}"))?;
+    if params.n_vars > 8_192 || params.gates_max > 256 || params.d_deg > 16_384 || params.n > 1_024
+    {
+        return Err(format!(
+            "{label} praxis_params exceed tight application bounds (n_vars={}, gates_max={}, d_deg={}, n={})",
+            params.n_vars, params.gates_max, params.d_deg, params.n
+        ));
+    }
+    if params != expected {
+        return Err(format!(
+            "{label} praxis_params do not match canonical profile"
+        ));
+    }
+    Ok(())
+}
+
 /// Derive the 128-bit spend-bound swap secret deterministically from a `FullIronwoodActionWitness`.
 /// Only the note spender knowing `(nk, rho_old, psi_old, rcm_old)` can compute this secret.
 pub fn derive_swap_secret(wit: &FullIronwoodActionWitness) -> [u8; 16] {
@@ -325,6 +356,11 @@ pub fn build_atomic_swap_relation(
     manifest: &AtomicSwapManifest,
     swap_secret_opt: Option<[u8; 16]>,
 ) -> Result<(Relation<Fr>, Vec<Fr>), String> {
+    validate_expected_usecase_params(
+        &manifest.praxis_params,
+        &atomic_swap_praxis_params(),
+        "atomic swap",
+    )?;
     let action_pub = IronwoodActionPublic::try_from(&manifest.action_public)?;
     let mq_digest = mq_digest_from_hex(&manifest.mq_digest_hex)?;
     let nf_lo = pallas_base_low_u64(&action_pub.nf_old);
@@ -404,6 +440,11 @@ pub fn claim_atomic_swap<R: Read>(
             prefix.manifest.kind
         ));
     }
+    validate_expected_usecase_params(
+        &prefix.manifest.praxis_params,
+        &atomic_swap_praxis_params(),
+        "atomic swap",
+    )?;
 
     let action_pub = IronwoodActionPublic::try_from(&prefix.manifest.action_public)?;
     if !witness.satisfies_full_action_spec(&action_pub, prefix.manifest.disable_cross_address) {
@@ -510,12 +551,21 @@ impl From<&PayToDecryptReceipt> for PayToDecryptReceiptJson {
 impl TryFrom<&PayToDecryptReceiptJson> for PayToDecryptReceipt {
     type Error = String;
     fn try_from(j: &PayToDecryptReceiptJson) -> Result<Self, String> {
-        if j.pay_auth_secret_hex.len() != 32 {
-            return Err("expected 32 hex chars (16 bytes) for pay_auth_secret_hex".into());
+        if !j.pay_auth_secret_hex.is_ascii() || j.pay_auth_secret_hex.len() != 32 {
+            return Err("expected 32 ASCII hex chars (16 bytes) for pay_auth_secret_hex".into());
         }
         let mut auth = [0u8; 16];
-        for (i, slot) in auth.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&j.pay_auth_secret_hex[2 * i..2 * i + 2], 16)
+        for (i, (slot, chunk)) in auth
+            .iter_mut()
+            .zip(j.pay_auth_secret_hex.as_bytes().chunks_exact(2))
+            .enumerate()
+        {
+            let pair =
+                std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+            if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("invalid hex at byte {i}: '{pair}'"));
+            }
+            *slot = u8::from_str_radix(pair, 16)
                 .map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
         }
         Ok(Self {
@@ -538,6 +588,11 @@ pub fn build_pay_to_decrypt_relation(
     manifest: &PayToDecryptManifest,
     witness_vals: Option<(u64, [u8; 16])>,
 ) -> Result<(Relation<Fr>, Vec<Fr>), String> {
+    validate_expected_usecase_params(
+        &manifest.praxis_params,
+        &pay_to_decrypt_praxis_params(),
+        "pay-to-decrypt",
+    )?;
     let merchant_gd = pallas_point_from_hex(&manifest.merchant_gd_hex)?;
     let merchant_pkd = pallas_point_from_hex(&manifest.merchant_pkd_hex)?;
     let auth_digest = mq_digest_from_hex(&manifest.auth_mq_digest_hex)?;
@@ -636,6 +691,11 @@ pub fn decrypt_pay_to_decrypt<R: Read, G: RngCore + CryptoRng>(
             prefix.manifest.kind
         ));
     }
+    validate_expected_usecase_params(
+        &prefix.manifest.praxis_params,
+        &pay_to_decrypt_praxis_params(),
+        "pay-to-decrypt",
+    )?;
 
     let merchant_gd = pallas_point_from_hex(&prefix.manifest.merchant_gd_hex)?;
     let merchant_pkd = pallas_point_from_hex(&prefix.manifest.merchant_pkd_hex)?;
@@ -856,5 +916,177 @@ mod tests {
         assert!(
             decrypt_pay_to_decrypt(&mut bad_cur2, &wrong_addr_receipt, false, &mut rng).is_err()
         );
+    }
+
+    #[test]
+    fn hex_decoders_reject_non_ascii_utf8_and_signs_cleanly() {
+        let bad64 = format!("0é{}", "0".repeat(61));
+        assert_eq!(bad64.len(), 64);
+        assert!(decode_hex_32(&bad64).is_err());
+        assert!(pallas_base_from_hex(&bad64).is_err());
+        assert!(pallas_scalar_from_hex(&bad64).is_err());
+        assert!(pallas_point_from_hex(&bad64).is_err());
+
+        let plus64 = format!("+1{}", "0".repeat(62));
+        assert!(decode_hex_32(&plus64).is_err());
+
+        let wit = FullIronwoodActionWitness::sample(9090, 100_000_000, 50_000_000, true);
+        let pub_a = wit.derive_public(true, true).unwrap();
+        let bad32 = format!("0é{}", "0".repeat(29));
+        assert_eq!(bad32.len(), 32);
+        let bad_receipt = PayToDecryptReceiptJson {
+            action_public: IronwoodActionPublicJson::from(&pub_a),
+            witness: FullIronwoodActionWitnessJson::from(&wit),
+            pay_auth_secret_hex: bad32,
+        };
+        assert!(PayToDecryptReceipt::try_from(&bad_receipt).is_err());
+    }
+
+    #[test]
+    fn usecases_reject_unbounded_manifest_praxis_params_without_panic() {
+        let mut rng = StdRng::seed_from_u64(0x5A41_9999);
+        let g = pallas::Point::generator();
+        let merchant_gd = g * pallas::Scalar::from(123u64);
+        let merchant_pkd = merchant_gd * pallas::Scalar::from(456u64);
+        let min_price: u64 = 50_000_000;
+        let pay_auth_secret: [u8; 16] = *b"merchant-auth-01";
+        let auth_digest =
+            compute_pay_auth_digest(&merchant_gd, &merchant_pkd, min_price, &pay_auth_secret);
+        let (pay_pub, pay_wit) =
+            sample_merchant_payment(9001, 100_000_000, 75_000_000, merchant_gd, merchant_pkd)
+                .unwrap();
+        let receipt = PayToDecryptReceipt {
+            action_public: pay_pub,
+            witness: pay_wit.clone(),
+            pay_auth_secret,
+        };
+
+        for mutator in [
+            |p: &mut Params| p.n_vars = usize::MAX,
+            |p: &mut Params| p.gates_max = usize::MAX,
+            |p: &mut Params| p.d_deg = usize::MAX,
+        ] {
+            let mut bad_pay_p = pay_to_decrypt_praxis_params();
+            mutator(&mut bad_pay_p);
+            let bad_pay_manifest = PayToDecryptManifest {
+                kind: "ironwood_pay_to_decrypt_v1".into(),
+                description: "dos".into(),
+                merchant_gd_hex: pallas_point_to_hex(&merchant_gd),
+                merchant_pkd_hex: pallas_point_to_hex(&merchant_pkd),
+                min_price_zatoshis: min_price,
+                require_same_address: false,
+                auth_mq_digest_hex: mq_digest_to_hex(&auth_digest),
+                praxis_params: bad_pay_p,
+            };
+            let mut pay_wire = Vec::new();
+            write_envelope_prefix(&mut pay_wire, &bad_pay_manifest, &[0u8; 32], b"x", &mut rng)
+                .unwrap();
+            assert!(
+                decrypt_pay_to_decrypt(&mut Cursor::new(&pay_wire), &receipt, false, &mut rng)
+                    .is_err()
+            );
+
+            let action_pub = pay_wit.derive_public(true, true).unwrap();
+            let swap_secret = derive_swap_secret(&pay_wit);
+            let mq_digest = compute_swap_lock_digest(&action_pub, &swap_secret);
+            let mut bad_swap_p = atomic_swap_praxis_params();
+            mutator(&mut bad_swap_p);
+            let bad_swap_manifest = AtomicSwapManifest {
+                kind: "ironwood_atomic_swap_v1".into(),
+                description: "dos".into(),
+                action_public: IronwoodActionPublicJson::from(&action_pub),
+                disable_cross_address: true,
+                mq_digest_hex: mq_digest_to_hex(&mq_digest),
+                praxis_params: bad_swap_p,
+            };
+            let mut swap_wire = Vec::new();
+            write_envelope_prefix(
+                &mut swap_wire,
+                &bad_swap_manifest,
+                &[0u8; 32],
+                b"x",
+                &mut rng,
+            )
+            .unwrap();
+            assert!(claim_atomic_swap(&mut Cursor::new(&swap_wire), &pay_wit).is_err());
+        }
+    }
+
+    #[test]
+    fn usecases_reject_max_safe_d_deg_dos_and_downgrade_params() {
+        use crate::envelope::{ENVELOPE_MAGIC, ENVELOPE_VERSION, NONCE_LEN, TAG_LEN};
+
+        let mut rng = StdRng::seed_from_u64(0x5A41_D050);
+        let max_safe_params =
+            Params::for_bn254_circuit(15_999_998, 115_447, 1024, 65_536, 64, 256, 128, 1, 1, 5)
+                .expect("self-consistent MAX_SAFE_D_DEG params must validate at core level");
+        assert_eq!(max_safe_params.d_deg, praxis_core::MAX_SAFE_D_DEG);
+        let weak_pay_params = Params::for_bn254_circuit(256, 32, 8, 4, 2, 1, 2, 4, 4, 5).unwrap();
+        let weak_swap_params = Params::for_bn254_circuit(192, 32, 8, 4, 2, 1, 2, 4, 4, 5).unwrap();
+
+        let g = pallas::Point::generator();
+        let merchant_gd = g * pallas::Scalar::from(123u64);
+        let merchant_pkd = merchant_gd * pallas::Scalar::from(456u64);
+        let min_price: u64 = 50_000_000;
+        let pay_auth_secret: [u8; 16] = *b"merchant-auth-01";
+        let auth_digest =
+            compute_pay_auth_digest(&merchant_gd, &merchant_pkd, min_price, &pay_auth_secret);
+        let (pay_pub, pay_wit) =
+            sample_merchant_payment(9001, 100_000_000, 75_000_000, merchant_gd, merchant_pkd)
+                .unwrap();
+        let receipt = PayToDecryptReceipt {
+            action_public: pay_pub,
+            witness: pay_wit,
+            pay_auth_secret,
+        };
+
+        let swap_wit = FullIronwoodActionWitness::sample(9002, 100_000_000, 99_990_000, true);
+        let action_pub = swap_wit.derive_public(true, true).unwrap();
+        let swap_secret = derive_swap_secret(&swap_wit);
+        let mq_digest = compute_swap_lock_digest(&action_pub, &swap_secret);
+
+        let build_zpxe = |manifest_bytes: &[u8]| -> Vec<u8> {
+            let mut w = Vec::new();
+            w.extend_from_slice(ENVELOPE_MAGIC);
+            w.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+            w.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+            w.extend_from_slice(manifest_bytes);
+            w.extend_from_slice(&[0u8; NONCE_LEN]);
+            w.extend_from_slice(&[0u8; TAG_LEN]);
+            w.extend_from_slice(&0u64.to_le_bytes());
+            w
+        };
+
+        for bad_pay_p in [max_safe_params.clone(), weak_pay_params] {
+            let bad_pay_manifest = PayToDecryptManifest {
+                kind: "ironwood_pay_to_decrypt_v1".into(),
+                description: "dos".into(),
+                merchant_gd_hex: pallas_point_to_hex(&merchant_gd),
+                merchant_pkd_hex: pallas_point_to_hex(&merchant_pkd),
+                min_price_zatoshis: min_price,
+                require_same_address: false,
+                auth_mq_digest_hex: mq_digest_to_hex(&auth_digest),
+                praxis_params: bad_pay_p,
+            };
+            assert!(build_pay_to_decrypt_relation(&bad_pay_manifest, None).is_err());
+            let wire = build_zpxe(&serde_json::to_vec(&bad_pay_manifest).unwrap());
+            assert!(
+                decrypt_pay_to_decrypt(&mut Cursor::new(&wire), &receipt, false, &mut rng).is_err()
+            );
+        }
+
+        for bad_swap_p in [max_safe_params, weak_swap_params] {
+            let bad_swap_manifest = AtomicSwapManifest {
+                kind: "ironwood_atomic_swap_v1".into(),
+                description: "dos".into(),
+                action_public: IronwoodActionPublicJson::from(&action_pub),
+                disable_cross_address: true,
+                mq_digest_hex: mq_digest_to_hex(&mq_digest),
+                praxis_params: bad_swap_p,
+            };
+            assert!(build_atomic_swap_relation(&bad_swap_manifest, None).is_err());
+            let wire = build_zpxe(&serde_json::to_vec(&bad_swap_manifest).unwrap());
+            assert!(claim_atomic_swap(&mut Cursor::new(&wire), &swap_wit).is_err());
+        }
     }
 }

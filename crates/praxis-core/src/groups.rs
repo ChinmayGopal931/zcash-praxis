@@ -59,6 +59,18 @@ pub trait BilinearGroups: Sized {
 
     /// Zero-allocation canonical `u64` tag for Kangaroo jump selection and DP checks.
     fn gt_u64_tag(elem: &Self::GT) -> u64;
+
+    /// Optional hardware-accelerated parallel Kangaroo hook.
+    #[doc(hidden)]
+    fn try_gpu_kangaroo_parallel(
+        target: &Self::GT,
+        base: &Self::GT,
+        max_abs: u128,
+        step_factor: f64,
+    ) -> Option<Option<i128>> {
+        let _ = (target, base, max_abs, step_factor);
+        None
+    }
 }
 
 #[inline(always)]
@@ -155,9 +167,11 @@ const BOOTH_RADIX: usize = 1 << BOOTH_W; // 1024
 const BOOTH_MASK: u64 = (BOOTH_RADIX as u64) - 1; // 1023
 const BOOTH_TOP_BITS: usize = 254 - (BOOTH_NUM_WINDOWS - 1) * BOOTH_W; // 4
 const BOOTH_TOP_MAX: usize = 1 << BOOTH_TOP_BITS; // 16
-const PAR_THRESHOLD: usize = 512;
+pub(crate) const PAR_THRESHOLD: usize = 512;
+#[cfg(feature = "gpu")]
+const GPU_ENC_THRESHOLD: usize = 512;
 
-fn batch_inversion_serial<F: Field>(v: &mut [F]) {
+pub(crate) fn batch_inversion_serial<F: Field>(v: &mut [F]) {
     if v.is_empty() {
         return;
     }
@@ -356,6 +370,16 @@ fn g2_table() -> &'static G2FixedTable {
     G2_FIXED_TABLE.get_or_init(G2FixedTable::build)
 }
 
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub(crate) fn g1_fixed_table_points() -> &'static [G1Affine] {
+    &g1_table().table
+}
+
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub(crate) fn g2_fixed_table_points() -> &'static [G2Affine] {
+    &g2_table().table
+}
+
 /// Real BN254 elliptic-curve bilinear pairing group via `ark-bn254`, accelerated with
 /// cached 10-bit signed Booth fixed-base comb tables for `G1` and `G2` encodings.
 ///
@@ -366,6 +390,19 @@ pub struct Bn254Groups;
 impl Bn254Groups {
     /// Parallel fixed-base `G1` batch encoding returning normalized affine points.
     pub fn batch_enc1_affine(exps: &[Fr]) -> Vec<G1Affine> {
+        #[cfg(feature = "gpu")]
+        if exps.len() >= GPU_ENC_THRESHOLD
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            return crate::gpu::batch_enc1_affine(
+                &crate::gpu::GpuBackend::Device(ctx.clone()),
+                exps,
+            );
+        }
+        Self::batch_enc1_affine_cpu(exps)
+    }
+
+    pub(crate) fn batch_enc1_affine_cpu(exps: &[Fr]) -> Vec<G1Affine> {
         let tbl = g1_table();
         if exps.len() < PAR_THRESHOLD {
             let proj: Vec<G1Projective> = exps.iter().map(|&e| tbl.mul(e)).collect();
@@ -390,6 +427,19 @@ impl Bn254Groups {
 
     /// Parallel fixed-base `G2` batch encoding returning normalized affine points.
     pub fn batch_enc2_affine(exps: &[Fr]) -> Vec<G2Affine> {
+        #[cfg(feature = "gpu")]
+        if exps.len() >= GPU_ENC_THRESHOLD
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            return crate::gpu::batch_enc2_affine(
+                &crate::gpu::GpuBackend::Device(ctx.clone()),
+                exps,
+            );
+        }
+        Self::batch_enc2_affine_cpu(exps)
+    }
+
+    pub(crate) fn batch_enc2_affine_cpu(exps: &[Fr]) -> Vec<G2Affine> {
         let tbl = g2_table();
         if exps.len() < PAR_THRESHOLD {
             let proj: Vec<G2Projective> = exps.iter().map(|&e| tbl.mul(e)).collect();
@@ -414,6 +464,27 @@ impl Bn254Groups {
 
     /// Fused fixed-base `G1` batch encode + normalize + compressed serialize into reusable scratch.
     pub fn batch_enc1_compressed_into(
+        exps: &[Fr],
+        proj_scratch: &mut Vec<G1Projective>,
+        z_scratch: &mut Vec<ark_bn254::Fq>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        #[cfg(feature = "gpu")]
+        if exps.len() >= GPU_ENC_THRESHOLD
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            return crate::gpu::batch_enc1_compressed_into(
+                &crate::gpu::GpuBackend::Device(ctx.clone()),
+                exps,
+                proj_scratch,
+                z_scratch,
+                out,
+            );
+        }
+        Self::batch_enc1_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
+    }
+
+    pub(crate) fn batch_enc1_compressed_into_cpu(
         exps: &[Fr],
         proj_scratch: &mut Vec<G1Projective>,
         z_scratch: &mut Vec<ark_bn254::Fq>,
@@ -476,6 +547,27 @@ impl Bn254Groups {
 
     /// Fused fixed-base `G2` batch encode + normalize + compressed serialize into reusable scratch.
     pub fn batch_enc2_compressed_into(
+        exps: &[Fr],
+        proj_scratch: &mut Vec<G2Projective>,
+        z_scratch: &mut Vec<ark_bn254::Fq2>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        #[cfg(feature = "gpu")]
+        if exps.len() >= GPU_ENC_THRESHOLD
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            return crate::gpu::batch_enc2_compressed_into(
+                &crate::gpu::GpuBackend::Device(ctx.clone()),
+                exps,
+                proj_scratch,
+                z_scratch,
+                out,
+            );
+        }
+        Self::batch_enc2_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
+    }
+
+    pub(crate) fn batch_enc2_compressed_into_cpu(
         exps: &[Fr],
         proj_scratch: &mut Vec<G2Projective>,
         z_scratch: &mut Vec<ark_bn254::Fq2>,
@@ -659,6 +751,24 @@ impl BilinearGroups for Bn254Groups {
     fn gt_u64_tag(elem: &Self::GT) -> u64 {
         splitmix64(elem.0.c0.c0.c0.0.0[0])
     }
+
+    #[cfg(feature = "gpu")]
+    fn try_gpu_kangaroo_parallel(
+        target: &Self::GT,
+        base: &Self::GT,
+        max_abs: u128,
+        step_factor: f64,
+    ) -> Option<Option<i128>> {
+        let ctx = crate::gpu::GpuContext::global()?;
+        let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        Some(crate::gpu::find_t_kangaroo_parallel(
+            &backend,
+            target,
+            base,
+            max_abs,
+            step_factor,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -676,10 +786,10 @@ mod tests {
             -Fr::one(), // r - 1
             Fr::from(255u64),
             Fr::from(256u64),
-            Fr::from(512u64),        // 2^9
-            Fr::from(513u64),        // 2^9 + 1
-            Fr::from(1023u64),       // 2^10 - 1
-            Fr::from(1024u64),       // 2^10
+            Fr::from(512u64),  // 2^9
+            Fr::from(513u64),  // 2^9 + 1
+            Fr::from(1023u64), // 2^10 - 1
+            Fr::from(1024u64), // 2^10
         ];
         // Powers of two and adjacent values across all 254 bits
         let two = Fr::from(2u64);
@@ -717,8 +827,16 @@ mod tests {
         for (idx, &s) in scalars.iter().enumerate() {
             let exp1 = (G1Projective::generator() * s).into_affine();
             let exp2 = (G2Projective::generator() * s).into_affine();
-            assert_eq!(Bn254Groups::enc1(s).into_affine(), exp1, "enc1 mismatch at idx {idx}");
-            assert_eq!(Bn254Groups::enc2(s).into_affine(), exp2, "enc2 mismatch at idx {idx}");
+            assert_eq!(
+                Bn254Groups::enc1(s).into_affine(),
+                exp1,
+                "enc1 mismatch at idx {idx}"
+            );
+            assert_eq!(
+                Bn254Groups::enc2(s).into_affine(),
+                exp2,
+                "enc2 mismatch at idx {idx}"
+            );
             assert_eq!(g1_batch[idx], exp1, "batch_enc1 mismatch at idx {idx}");
             assert_eq!(g2_batch[idx], exp2, "batch_enc2 mismatch at idx {idx}");
         }
@@ -761,8 +879,13 @@ mod tests {
                 exps[len - 1] = -Fr::one();
             }
 
-            Bn254Groups::batch_enc1_compressed_into(&exps, &mut p1_scratch, &mut z1_scratch, &mut out1)
-                .unwrap();
+            Bn254Groups::batch_enc1_compressed_into(
+                &exps,
+                &mut p1_scratch,
+                &mut z1_scratch,
+                &mut out1,
+            )
+            .unwrap();
             let aff1 = Bn254Groups::batch_enc1_affine(&exps);
             let mut expected1 = Vec::with_capacity(len * 32);
             for pt in &aff1 {
@@ -770,8 +893,13 @@ mod tests {
             }
             assert_eq!(out1, expected1, "G1 compressed mismatch for len={len}");
 
-            Bn254Groups::batch_enc2_compressed_into(&exps, &mut p2_scratch, &mut z2_scratch, &mut out2)
-                .unwrap();
+            Bn254Groups::batch_enc2_compressed_into(
+                &exps,
+                &mut p2_scratch,
+                &mut z2_scratch,
+                &mut out2,
+            )
+            .unwrap();
             let aff2 = Bn254Groups::batch_enc2_affine(&exps);
             let mut expected2 = Vec::with_capacity(len * 64);
             for pt in &aff2 {

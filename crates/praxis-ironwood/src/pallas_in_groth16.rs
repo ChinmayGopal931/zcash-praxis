@@ -438,8 +438,7 @@ fn linear_comb_reduce(
 
         let c_buf;
         let c_vec;
-        let c_limbs: &[Bn254Fr] = if opt_type == OptimizationType::Constraints && num_limbs == 17
-        {
+        let c_limbs: &[Bn254Fr] = if opt_type == OptimizationType::Constraints && num_limbs == 17 {
             c_buf = pallas_const_limbs_17(*coeff);
             &c_buf
         } else {
@@ -1178,11 +1177,12 @@ mod tests {
             assert_eq!(got, expected, "PoseidonSparsePlan native mismatch");
 
             let fast_limbs = pallas_const_limbs_17(ark_a);
-            let ref_limbs = AllocatedEmulatedFpVar::<PallasFpArk, Bn254Fr>::get_limbs_representations(
-                &ark_a,
-                OptimizationType::Constraints,
-            )
-            .unwrap();
+            let ref_limbs =
+                AllocatedEmulatedFpVar::<PallasFpArk, Bn254Fr>::get_limbs_representations(
+                    &ark_a,
+                    OptimizationType::Constraints,
+                )
+                .unwrap();
             assert_eq!(fast_limbs.as_slice(), ref_limbs.as_slice());
         }
     }
@@ -1324,7 +1324,10 @@ mod tests {
         assert_eq!(pkg1.vk, pkg2.vk);
         assert_ne!(pkg1.proof, pkg2.proof);
         assert_eq!(metrics1.num_r1cs_constraints, metrics2.num_r1cs_constraints);
-        assert!(pkg2.verify().expect("second BN254 Groth16 verify must succeed"));
+        assert!(
+            pkg2.verify()
+                .expect("second BN254 Groth16 verify must succeed")
+        );
 
         // Tampering with the public Poseidon output invalidates the BN254 Groth16 proof
         let mut bad_pkg = pkg1.clone();

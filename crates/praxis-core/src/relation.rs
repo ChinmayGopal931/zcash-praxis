@@ -90,6 +90,7 @@ impl<F: Field> Relation<F> {
 
     /// Pad gates with empty gates up to `params.gates_max` if needed.
     pub fn pad_to_params(&mut self, params: &Params) -> Result<()> {
+        params.validate_bn254()?;
         if self.n_vars != params.n_vars {
             return Err(PraxisError::InvalidRelationShape(format!(
                 "relation n_vars {} != params.n_vars {}",
@@ -103,6 +104,7 @@ impl<F: Field> Relation<F> {
                 params.gates_max
             )));
         }
+        self.gates.reserve(params.gates_max - self.gates.len());
         while self.gates.len() < params.gates_max {
             self.gates.push(Gate::empty());
         }
@@ -111,6 +113,7 @@ impl<F: Field> Relation<F> {
 
     /// Check `Praxis.InShape`: exact variable/gate counts and `products <= products_max` per gate.
     pub fn check_in_shape(&self, params: &Params) -> Result<()> {
+        params.validate_bounds()?;
         if self.n_vars != params.n_vars {
             return Err(PraxisError::InvalidRelationShape(format!(
                 "n_vars {} != params.n_vars {}",
@@ -181,5 +184,39 @@ impl<F: Field> Relation<F> {
             x.push(if b { F::one() } else { F::zero() });
         }
         x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_bn254::Fr;
+
+    #[test]
+    fn pad_to_params_rejects_unbounded_gates_max_and_n_vars_cleanly() {
+        let base = Params::toy_bn254();
+        let mut rel = Relation::<Fr>::new(base.n_vars, 1);
+
+        let mut bad_gates = base.clone();
+        bad_gates.gates_max = usize::MAX;
+        assert!(matches!(
+            rel.pad_to_params(&bad_gates),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut bad_vars = base.clone();
+        bad_vars.n_vars = usize::MAX;
+        let mut rel_vars = Relation::<Fr>::new(usize::MAX, 1);
+        assert!(matches!(
+            rel_vars.pad_to_params(&bad_vars),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut bad_d = base;
+        bad_d.d_deg = usize::MAX;
+        assert!(matches!(
+            rel.pad_to_params(&bad_d),
+            Err(PraxisError::InvalidParams(_))
+        ));
     }
 }

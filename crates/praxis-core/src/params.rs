@@ -5,6 +5,21 @@ use std::str::FromStr;
 
 use crate::error::{PraxisError, Result};
 
+/// Maximum safe witness variable count (`N`) for bounded resource allocation.
+/// Accommodates all legitimate profiles including `cp6_2chain_params` (~7.6M vars).
+pub const MAX_SAFE_VARS: usize = 16_000_000;
+
+/// Maximum safe gate count (`gates_max`) for bounded resource allocation.
+/// Accommodates all legitimate profiles including `cp6_2chain_params` (~32k gates).
+pub const MAX_SAFE_GATES: usize = 131_072;
+
+/// Maximum safe QAP domain size (`d_deg = N + 2 + U * gates_max`) for bounded allocation.
+/// Accommodates all legitimate profiles including `cp6_2chain_params` (~73M).
+pub const MAX_SAFE_D_DEG: usize = 134_217_728;
+
+/// Maximum safe Kummer extension degree (`n`) for bounded allocation.
+pub const MAX_SAFE_N: usize = 65_536;
+
 /// BN254 scalar field order `q`, matching `Praxis.Constants.q` and `Praxis.Encryption.BN254.r`.
 pub const BN254_Q_DEC: &str =
     "21888242871839275222246405745257275088548364400416034343698204186575808495617";
@@ -118,9 +133,25 @@ impl Params {
         wr: usize,
         g: u64,
     ) -> Result<Self> {
-        if u < 2 || n == 0 || ring_d == 0 || mq == 0 || wr == 0 || gates_max == 0 {
+        if n_vars == 0 || n_vars > MAX_SAFE_VARS {
+            return Err(PraxisError::InvalidParams(format!(
+                "n_vars {n_vars} out of safe range 1..={MAX_SAFE_VARS}"
+            )));
+        }
+        if gates_max == 0 || gates_max > MAX_SAFE_GATES {
+            return Err(PraxisError::InvalidParams(format!(
+                "gates_max {gates_max} out of safe range 1..={MAX_SAFE_GATES}"
+            )));
+        }
+        if n == 0 || n > MAX_SAFE_N {
+            return Err(PraxisError::InvalidParams(format!(
+                "n {n} out of safe range 1..={MAX_SAFE_N}"
+            )));
+        }
+        if !(2..=MAX_SAFE_D_DEG).contains(&u) || ring_d == 0 || mq == 0 || wr == 0 {
             return Err(PraxisError::InvalidParams(
-                "all structural dimensions must be positive (and u >= 2)".into(),
+                "all structural dimensions must be positive and within safe bounds (and u >= 2)"
+                    .into(),
             ));
         }
         if !n.is_multiple_of(2) {
@@ -135,7 +166,15 @@ impl Params {
         let rows = n / ring_d - 1;
         let cols = n_vars.div_ceil(ring_d);
         let products_max = u - 1;
-        let d_deg = n_vars + 2 + u * gates_max;
+        let d_deg = u
+            .checked_mul(gates_max)
+            .and_then(|ug| n_vars.checked_add(2)?.checked_add(ug))
+            .ok_or_else(|| PraxisError::InvalidParams("d_deg overflows usize".into()))?;
+        if d_deg > MAX_SAFE_D_DEG {
+            return Err(PraxisError::InvalidParams(format!(
+                "d_deg {d_deg} exceeds MAX_SAFE_D_DEG {MAX_SAFE_D_DEG}"
+            )));
+        }
         let e1 = d_deg.div_ceil(mq);
         if !gates_max.is_multiple_of(wr) {
             return Err(PraxisError::InvalidParams(
@@ -184,6 +223,26 @@ impl Params {
             .expect("toy_bn254 parameters must be valid")
     }
 
+    /// Calibrated BN254-in-BN254 parameter set fitting the compressed fused Groth16
+    /// optimal Ate pairing verifier (`n_vars = 3_108_940`, `gates_max = 15_765`,
+    /// `u = 256` with `products_max = 255 >= 132`, `wr = 5 | 15_765`) and satisfying all
+    /// `Params.Valid` + `BetaLaws` invariants.
+    pub fn for_bn254_in_bn254() -> Self {
+        Self::for_bn254_circuit(
+            3_108_940,
+            15_765,
+            256,
+            4_608,
+            64,
+            192,
+            12,
+            11,
+            5,
+            1_736_375_024_658_487,
+        )
+        .expect("for_bn254_in_bn254 parameters must be valid")
+    }
+
     /// Field element `c0` in BN254 `Fr`.
     pub fn c0_fr(&self) -> Fr {
         Fr::from(self.c0)
@@ -195,30 +254,88 @@ impl Params {
             .map_err(|_| PraxisError::InvalidParams(format!("invalid beta: {}", self.beta_dec)))
     }
 
+    /// Fast structural resource upper-bound check before any allocation or arithmetic.
+    pub fn validate_bounds(&self) -> Result<()> {
+        if self.n_vars == 0 || self.n_vars > MAX_SAFE_VARS {
+            return Err(PraxisError::InvalidParams(format!(
+                "Params.n_vars {} out of safe range 1..={MAX_SAFE_VARS}",
+                self.n_vars
+            )));
+        }
+        if self.gates_max == 0 || self.gates_max > MAX_SAFE_GATES {
+            return Err(PraxisError::InvalidParams(format!(
+                "Params.gates_max {} out of safe range 1..={MAX_SAFE_GATES}",
+                self.gates_max
+            )));
+        }
+        if self.d_deg == 0 || self.d_deg > MAX_SAFE_D_DEG {
+            return Err(PraxisError::InvalidParams(format!(
+                "Params.d_deg {} out of safe range 1..={MAX_SAFE_D_DEG}",
+                self.d_deg
+            )));
+        }
+        if !(2..=MAX_SAFE_D_DEG).contains(&self.u) {
+            return Err(PraxisError::InvalidParams(format!(
+                "Params.u {} out of safe range 2..={MAX_SAFE_D_DEG}",
+                self.u
+            )));
+        }
+        if self.n == 0 || self.n > MAX_SAFE_N || self.m == 0 || self.m > MAX_SAFE_N {
+            return Err(PraxisError::InvalidParams(format!(
+                "Params.(n={}, m={}) out of safe range 1..={MAX_SAFE_N}",
+                self.n, self.m
+            )));
+        }
+        if self.ring_d == 0
+            || self.ring_d > MAX_SAFE_N
+            || self.rows == 0
+            || self.rows > MAX_SAFE_N
+            || self.k1 == 0
+            || self.k1 > MAX_SAFE_N
+            || self.k2 == 0
+            || self.k2 > MAX_SAFE_N
+        {
+            return Err(PraxisError::InvalidParams(
+                "Params ring/grid dimensions out of safe bounds".into(),
+            ));
+        }
+        if self.cols == 0 || self.cols > MAX_SAFE_VARS + 1 {
+            return Err(PraxisError::InvalidParams(format!(
+                "Params.cols {} out of safe bounds",
+                self.cols
+            )));
+        }
+        if self.mq == 0
+            || self.mq > MAX_SAFE_D_DEG
+            || self.e1 == 0
+            || self.e1 > MAX_SAFE_D_DEG
+            || self.wr == 0
+            || self.wr > MAX_SAFE_GATES
+            || self.e1p == 0
+            || self.e1p > MAX_SAFE_GATES
+        {
+            return Err(PraxisError::InvalidParams(
+                "Params chunk dimensions out of safe bounds".into(),
+            ));
+        }
+        if self.g == 0 {
+            return Err(PraxisError::InvalidParams(
+                "Params.g must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate all conditions of `Praxis.Params.Valid` (`Praxis/Params.lean`)
     /// plus `BetaLaws` (`Praxis/Kummer.lean`) over BN254's scalar field `Fr`.
     pub fn validate_bn254(&self) -> Result<()> {
-        if self.n_vars == 0
-            || self.gates_max == 0
-            || self.u == 0
-            || self.n == 0
-            || self.ring_d == 0
-            || self.rows == 0
-            || self.cols == 0
-            || self.k1 == 0
-            || self.k2 == 0
-            || self.mq == 0
-            || self.wr == 0
-            || self.g == 0
-        {
-            return Err(PraxisError::InvalidParams("Params.Valid.pos failed".into()));
-        }
-        if self.products_max + 1 != self.u {
+        self.validate_bounds()?;
+        if self.products_max.checked_add(1) != Some(self.u) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.products failed: products_max + 1 != u".into(),
             ));
         }
-        if self.n != 2 * self.m {
+        if self.m.checked_mul(2) != Some(self.n) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.n_eq failed: n != 2 * m".into(),
             ));
@@ -233,34 +350,53 @@ impl Params {
                 "Params.Valid.reserved_eq failed".into(),
             ));
         }
-        if self.n != self.ring_d * (self.rows + 1) {
+        if self
+            .rows
+            .checked_add(1)
+            .and_then(|r| self.ring_d.checked_mul(r))
+            != Some(self.n)
+        {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.rows_eq failed".into(),
             ));
         }
-        if self.n_vars > self.cols * self.ring_d
-            || self.cols * self.ring_d >= self.n_vars + self.ring_d
-        {
+        let cols_d = self
+            .cols
+            .checked_mul(self.ring_d)
+            .ok_or_else(|| PraxisError::InvalidParams("Params cols * ring_d overflow".into()))?;
+        let n_plus_d = self
+            .n_vars
+            .checked_add(self.ring_d)
+            .ok_or_else(|| PraxisError::InvalidParams("Params n_vars + ring_d overflow".into()))?;
+        if self.n_vars > cols_d || cols_d >= n_plus_d {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.cols_ge / cols_lt failed".into(),
             ));
         }
-        if self.k1 * self.k2 != self.m {
+        if self.k1.checked_mul(self.k2) != Some(self.m) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.legs failed: k1 * k2 != m".into(),
             ));
         }
-        if self.d_deg != self.n_vars + 2 + self.u * self.gates_max {
+        let expected_d_deg = self
+            .u
+            .checked_mul(self.gates_max)
+            .and_then(|ug| self.n_vars.checked_add(2)?.checked_add(ug));
+        if expected_d_deg != Some(self.d_deg) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.D_eq failed".into(),
             ));
         }
-        if self.d_deg > self.e1 * self.mq {
+        let quot_cov = self
+            .e1
+            .checked_mul(self.mq)
+            .ok_or_else(|| PraxisError::InvalidParams("Params e1 * mq overflow".into()))?;
+        if self.d_deg > quot_cov {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.quot_cover failed".into(),
             ));
         }
-        if self.e1p * self.wr != self.gates_max {
+        if self.e1p.checked_mul(self.wr) != Some(self.gates_max) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.rem_cover failed".into(),
             ));
@@ -275,7 +411,10 @@ impl Params {
                 "Params.Valid.g_odd failed: g must be odd".into(),
             ));
         }
-        if self.t_bound != (self.n_vars as u128 + 1) * (self.g as u128 + 1) {
+        let expected_t_bound = (self.n_vars as u128)
+            .checked_add(1)
+            .and_then(|a| a.checked_mul((self.g as u128).checked_add(1)?));
+        if expected_t_bound != Some(self.t_bound) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.tBound_eq failed".into(),
             ));
@@ -285,7 +424,7 @@ impl Params {
                 "Params.Valid.label_fit failed for BN254".into(),
             ));
         }
-        if self.name_bits != 2 * self.label_bits {
+        if self.label_bits.checked_mul(2) != Some(self.name_bits) {
             return Err(PraxisError::InvalidParams(
                 "Params.Valid.name_eq failed".into(),
             ));
@@ -438,5 +577,55 @@ mod tests {
         let p = Params::toy_bn254();
         p.validate_bn254()
             .expect("toy_bn254 must satisfy Params.Valid + BetaLaws");
+    }
+
+    #[test]
+    fn for_bn254_in_bn254_params_pass_validation() {
+        let p = Params::for_bn254_in_bn254();
+        p.validate_bn254()
+            .expect("for_bn254_in_bn254 must satisfy Params.Valid + BetaLaws");
+        assert_eq!(p.n_vars, 3_108_940);
+        assert_eq!(p.gates_max, 15_765);
+        assert_eq!(p.u, 256);
+        assert_eq!(p.products_max, 255);
+        assert!(p.products_max >= 132);
+    }
+
+    #[test]
+    fn unbounded_params_rejected_cleanly_without_overflow_or_panic() {
+        let base = Params::toy_bn254();
+
+        let mut max_vars = base.clone();
+        max_vars.n_vars = usize::MAX;
+        assert!(matches!(
+            max_vars.validate_bn254(),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut max_gates = base.clone();
+        max_gates.gates_max = usize::MAX;
+        assert!(matches!(
+            max_gates.validate_bn254(),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut max_d = base.clone();
+        max_d.d_deg = usize::MAX;
+        assert!(matches!(
+            max_d.validate_bn254(),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut max_n = base;
+        max_n.n = usize::MAX;
+        assert!(matches!(
+            max_n.validate_bn254(),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        assert!(matches!(
+            Params::for_bn254_circuit(usize::MAX, 4, 4, 8, 2, 2, 2, 2, 2, 5),
+            Err(PraxisError::InvalidParams(_))
+        ));
     }
 }

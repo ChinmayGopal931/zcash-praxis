@@ -682,13 +682,7 @@ mod tests {
         let v_toy = expand_form_vecs(&toy, &oracle.sample_forms(&toy, &seed));
         let toy_cases: Vec<Vec<Fr>> = vec![
             // Boolean with an entire zero column (col 0: x[1..=2] = [0, 0])
-            vec![
-                Fr::one(),
-                Fr::zero(),
-                Fr::zero(),
-                Fr::one(),
-                Fr::zero(),
-            ],
+            vec![Fr::one(), Fr::zero(), Fr::zero(), Fr::one(), Fr::zero()],
             // Dense Boolean witness
             vec![Fr::one(); toy.n_vars + 1],
             // All-zero x
@@ -734,7 +728,9 @@ mod tests {
                 Fr::zero(),
             ],
             vec![Fr::zero(); deep.n_vars + 1],
-            (0..=deep.n_vars).map(|i| Fr::from((i + 9) as u64)).collect(),
+            (0..=deep.n_vars)
+                .map(|i| Fr::from((i + 9) as u64))
+                .collect(),
             vec![Fr::zero(), Fr::from(4u64), Fr::one(), Fr::from(6u64)],
             (0..(deep.n_vars + 5))
                 .map(|i| Fr::from((i + 2) as u64))

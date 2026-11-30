@@ -131,6 +131,7 @@ impl BooleanRelationBuilder {
 
     /// Finalize into a `Relation<Fr>` padded to `params`, and return `(relation, witness)`.
     pub fn build(self, params: &Params) -> Result<(Relation<Fr>, Vec<Fr>)> {
+        params.validate_bn254()?;
         if self.n_vars > params.n_vars {
             return Err(PraxisError::InvalidRelationShape(format!(
                 "builder allocated {} vars > params.n_vars {}",
@@ -161,5 +162,36 @@ impl BooleanRelationBuilder {
 impl Default for BooleanRelationBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_build_rejects_unbounded_params_without_allocation_panic() {
+        let base = Params::toy_bn254();
+
+        let mut bad_vars = base.clone();
+        bad_vars.n_vars = usize::MAX;
+        assert!(matches!(
+            BooleanRelationBuilder::new().build(&bad_vars),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut bad_gates = base.clone();
+        bad_gates.gates_max = usize::MAX;
+        assert!(matches!(
+            BooleanRelationBuilder::new().build(&bad_gates),
+            Err(PraxisError::InvalidParams(_))
+        ));
+
+        let mut bad_d = base;
+        bad_d.d_deg = usize::MAX;
+        assert!(matches!(
+            BooleanRelationBuilder::new().build(&bad_d),
+            Err(PraxisError::InvalidParams(_))
+        ));
     }
 }

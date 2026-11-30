@@ -22,18 +22,20 @@ use praxis_core::{
     wire_byte_len,
 };
 use praxis_ironwood::{
-    ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, FinalizedBlockSnapshot, Fr2,
-    FullIronwoodActionWitness, FullIronwoodActionWitnessJson, IronwoodActionPublic,
-    IronwoodActionPublicJson, MerchantListingSecret, PayToDecryptReceipt, PayToDecryptReceiptJson,
-    SecurityProfile, UnlockAuthorization, claim_atomic_swap, claim_secure_swap,
-    compile_full_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier,
-    compile_native_2chain_groth16_in_params_main, compute_pay_auth_digest,
-    compute_swap_lock_digest, create_buyer_payment_proof, create_marketplace_listing,
-    create_secure_swap_offer, create_vwe_adaptor_bundle, decrypt_arch_a_pairing_we,
-    decrypt_marketplace_listing, decrypt_pay_to_decrypt, decrypt_vwe_adaptor_secret,
-    derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap, encrypt_pay_to_decrypt,
-    encrypt_secure_swap, fr_from_hex, fr_to_hex, inspect_marketplace_listing, mq_digest_from_hex,
-    mq_digest_to_hex, note_q, pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
+    ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, FinalityMode,
+    FinalizedBlockSnapshot, Fr2, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
+    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, PayToDecryptReceipt,
+    PayToDecryptReceiptJson, SecurityProfile, TflProbe, UnlockAuthorization, ZcashRpcClient,
+    ZcashRpcConfig, ZcashRpcOrchardBundle, canonical_le_hex_to_bytes, claim_atomic_swap,
+    claim_secure_swap, compile_full_groth16_pairing_verifier,
+    compile_fused_groth16_pairing_verifier, compile_native_2chain_groth16_in_params_main,
+    compute_pay_auth_digest, compute_swap_lock_digest, create_buyer_payment_proof,
+    create_marketplace_listing, create_secure_swap_offer, create_vwe_adaptor_bundle,
+    decrypt_arch_a_pairing_we, decrypt_marketplace_listing, decrypt_pay_to_decrypt,
+    decrypt_vwe_adaptor_secret, derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap,
+    encrypt_pay_to_decrypt, encrypt_secure_swap, fr_from_hex, fr_to_hex,
+    inspect_marketplace_listing, mq_digest_from_hex, mq_digest_to_hex, networks_compatible, note_q,
+    pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
     prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
     prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, read_vwe_bundle,
     sample_arch_a_pairing_statement, sample_merchant_payment, sample_vwe_arch_a_statement,
@@ -49,7 +51,7 @@ fn print_usage() {
 zcash-praxis — Practical Witness Encryption (Praxis) for Zcash Ironwood (NU6.3)
 
 USAGE:
-    zcash-praxis <COMMAND> [OPTIONS]
+    zcash-praxis [--rpc-url <URL>] [--rpc-user <USER>] [--rpc-pass <PASS>] <COMMAND> [OPTIONS]
 
 CORE COMMANDS:
     params-info              Validate and display Praxis BN254 Params.main & ZCPX wire budget
@@ -84,10 +86,18 @@ HARDENED MARKETPLACE (STRICT PUBLIC / PRIVATE SPLIT — 4-FILE WORKFLOW):
     market-list   --in <FILE> --price <ZAT> --out-listing <PUBLIC.zcpxe> --out-secret <MERCH_SECRET.json>
                   [--network <NET>] [--confs <N>] [--hardened] [--desc <TEXT>]
     market-buy    --listing <PUBLIC.zcpxe> --amount <ZAT> --out-proof <BUYER_PROOF.json>
-                  --out-block <BLOCK.json> [--seed <U64>]
-    market-settle --secret <MERCH_SECRET.json> --proof <BUYER_PROOF.json> --block <BLOCK.json>
-                  --out-unlock <UNLOCK.json>
+                  --out-block <BLOCK.json> [--seed <U64>] [--rpc-url <URL>]
+                  [--rpc-user <USER>] [--rpc-pass <PASS>] [--min-confirmations <N>]
+    market-settle --secret <MERCH_SECRET.json> --proof <BUYER_PROOF.json> --out-unlock <UNLOCK.json>
+                  --block <BLOCK.json> [--rpc-url <URL> [--rpc-user <USER>] [--rpc-pass <PASS>]
+                  [--txid <64-HEX>] [--min-confirmations <N>]]
     market-open   --listing <PUBLIC.zcpxe> --amount <ZAT> --unlock <UNLOCK.json> --out <OUT_FILE>
+
+RPC / LIGHT-CLIENT INTEGRATION (zcashd / zebra / Crosslink PoS):
+    rpc-info      --rpc-url <URL> [--rpc-user <USER>] [--rpc-pass <PASS>] [--json]
+    rpc-sync      --rpc-url <URL> [--rpc-user <USER>] [--rpc-pass <PASS>]
+                  [--txid <64-HEX>] [--action-index <USIZE>] [--min-confirmations <N>]
+                  [--out-snapshot <BLOCK.json>] [--out-bundle <BUNDLE.json>] [--json]
 
 USE CASE 1 — SHIELDED ATOMIC SWAP (FILE LOCKED TO IRONWOOD NOTE SPEND):
     swap-setup   --out-lock <LOCK.json> --out-witness <WIT.json> [--seed <U64>]
@@ -129,15 +139,97 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_16(s: &str) -> Result<[u8; 16], String> {
-    if s.len() != 32 {
-        return Err(format!("expected 32 hex chars (16 bytes), got {}", s.len()));
+    if !s.is_ascii() || s.len() != 32 {
+        return Err(format!(
+            "expected 32 ASCII hex chars (16 bytes), got {} bytes",
+            s.len()
+        ));
     }
     let mut out = [0u8; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-            .map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
+    for (i, (slot, chunk)) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)).enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex at byte {i}: '{pair}'"));
+        }
+        *slot =
+            u8::from_str_radix(pair, 16).map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
     }
     Ok(out)
+}
+
+fn validate_strict_hex(s: &str, field: &str, expected_bytes: Option<usize>) -> Result<(), String> {
+    if !s.is_ascii() {
+        return Err(format!(
+            "invalid {field}: non-ASCII characters in hex string"
+        ));
+    }
+    if let Some(n) = expected_bytes {
+        if s.len() != n * 2 {
+            return Err(format!(
+                "invalid {field}: expected {} ASCII hex chars, got {}",
+                n * 2,
+                s.len()
+            ));
+        }
+    } else if !s.len().is_multiple_of(2) {
+        return Err(format!("invalid {field}: hex string must have even length"));
+    }
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid {field}: contains non-hex characters"));
+    }
+    Ok(())
+}
+
+fn validate_rpc_bundle_hex(bundle: &ZcashRpcOrchardBundle, context: &str) -> Result<(), String> {
+    canonical_le_hex_to_bytes(&bundle.anchor).map_err(|e| format!("{context} anchor: {e}"))?;
+    for (idx, act) in bundle.actions.iter().enumerate() {
+        canonical_le_hex_to_bytes(&act.cv)
+            .map_err(|e| format!("{context} action {idx} cv: {e}"))?;
+        canonical_le_hex_to_bytes(&act.nullifier)
+            .map_err(|e| format!("{context} action {idx} nullifier: {e}"))?;
+        canonical_le_hex_to_bytes(&act.rk)
+            .map_err(|e| format!("{context} action {idx} rk: {e}"))?;
+        canonical_le_hex_to_bytes(&act.cmx)
+            .map_err(|e| format!("{context} action {idx} cmx: {e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_action_public_json_hex(
+    ap: &IronwoodActionPublicJson,
+    context: &str,
+) -> Result<(), String> {
+    validate_strict_hex(&ap.rt, &format!("{context} rt"), Some(32))?;
+    validate_strict_hex(&ap.cv_net, &format!("{context} cv_net"), Some(32))?;
+    validate_strict_hex(&ap.nf_old, &format!("{context} nf_old"), Some(32))?;
+    validate_strict_hex(&ap.rk, &format!("{context} rk"), Some(32))?;
+    validate_strict_hex(&ap.cm_x, &format!("{context} cm_x"), Some(32))?;
+    Ok(())
+}
+
+fn validate_witness_json_hex(
+    w: &FullIronwoodActionWitnessJson,
+    context: &str,
+) -> Result<(), String> {
+    validate_strict_hex(&w.rcv, &format!("{context} rcv"), Some(32))?;
+    validate_strict_hex(&w.ak, &format!("{context} ak"), Some(32))?;
+    validate_strict_hex(&w.alpha, &format!("{context} alpha"), Some(32))?;
+    validate_strict_hex(&w.nk, &format!("{context} nk"), Some(32))?;
+    validate_strict_hex(&w.rivk, &format!("{context} rivk"), Some(32))?;
+    validate_strict_hex(&w.gd_old, &format!("{context} gd_old"), Some(32))?;
+    validate_strict_hex(&w.pkd_old, &format!("{context} pkd_old"), Some(32))?;
+    validate_strict_hex(&w.rho_old, &format!("{context} rho_old"), Some(32))?;
+    validate_strict_hex(&w.psi_old, &format!("{context} psi_old"), Some(32))?;
+    validate_strict_hex(&w.rcm_old, &format!("{context} rcm_old"), Some(32))?;
+    validate_strict_hex(&w.gd_new, &format!("{context} gd_new"), Some(32))?;
+    validate_strict_hex(&w.pkd_new, &format!("{context} pkd_new"), Some(32))?;
+    validate_strict_hex(&w.psi_new, &format!("{context} psi_new"), Some(32))?;
+    validate_strict_hex(&w.rcm_new, &format!("{context} rcm_new"), Some(32))?;
+    for (i, sib) in w.merkle_siblings.iter().enumerate() {
+        validate_strict_hex(sib, &format!("{context} merkle_siblings[{i}]"), Some(32))?;
+    }
+    Ok(())
 }
 
 fn req_opt(val: Option<String>, flag: &str) -> Result<String, String> {
@@ -854,6 +946,10 @@ fn cmd_swap_lock(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
     let lock_str = fs::read_to_string(&lock_path).map_err(|e| format!("read {lock_path}: {e}"))?;
     let lock: SwapLockBundleJson =
         serde_json::from_str(&lock_str).map_err(|e| format!("parse {lock_path}: {e}"))?;
+    validate_action_public_json_hex(&lock.action_public, "swap lock action_public")?;
+    for (i, h) in lock.mq_digest_hex.iter().enumerate() {
+        validate_strict_hex(h, &format!("swap lock mq_digest_hex[{i}]"), Some(32))?;
+    }
     let action_pub = IronwoodActionPublic::try_from(&lock.action_public)?;
     let mq_digest = mq_digest_from_hex(&lock.mq_digest_hex)?;
     let plaintext = fs::read(&in_path).map_err(|e| format!("read {in_path}: {e}"))?;
@@ -907,6 +1003,7 @@ fn cmd_swap_claim(args: &mut dyn Iterator<Item = String>) -> Result<(), String> 
     let wit_str = fs::read_to_string(&wit_path).map_err(|e| format!("read {wit_path}: {e}"))?;
     let wit_json: FullIronwoodActionWitnessJson =
         serde_json::from_str(&wit_str).map_err(|e| format!("parse {wit_path}: {e}"))?;
+    validate_witness_json_hex(&wit_json, "swap witness")?;
     let witness = FullIronwoodActionWitness::try_from(&wit_json)?;
 
     let f = File::open(&in_path).map_err(|e| format!("open {in_path}: {e}"))?;
@@ -1043,6 +1140,16 @@ fn cmd_pay_buy(args: &mut dyn Iterator<Item = String>) -> Result<(), String> {
         fs::read_to_string(&merch_path).map_err(|e| format!("read {merch_path}: {e}"))?;
     let merch: MerchantBundleJson =
         serde_json::from_str(&merch_str).map_err(|e| format!("parse {merch_path}: {e}"))?;
+    validate_strict_hex(
+        &merch.merchant_gd_hex,
+        "merchant bundle merchant_gd_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &merch.merchant_pkd_hex,
+        "merchant bundle merchant_pkd_hex",
+        Some(32),
+    )?;
     let merchant_gd = pallas_point_from_hex(&merch.merchant_gd_hex)?;
     let merchant_pkd = pallas_point_from_hex(&merch.merchant_pkd_hex)?;
     let pay_auth_secret = decode_hex_16(&merch.pay_auth_secret_hex)?;
@@ -1094,6 +1201,13 @@ fn cmd_pay_decrypt(args: &mut dyn Iterator<Item = String>) -> Result<(), String>
         fs::read_to_string(&receipt_path).map_err(|e| format!("read {receipt_path}: {e}"))?;
     let rec_json: PayToDecryptReceiptJson =
         serde_json::from_str(&rec_str).map_err(|e| format!("parse {receipt_path}: {e}"))?;
+    validate_action_public_json_hex(&rec_json.action_public, "receipt action_public")?;
+    validate_witness_json_hex(&rec_json.witness, "receipt witness")?;
+    validate_strict_hex(
+        &rec_json.pay_auth_secret_hex,
+        "receipt pay_auth_secret_hex",
+        Some(16),
+    )?;
     let receipt = PayToDecryptReceipt::try_from(&rec_json)?;
 
     let f = File::open(&in_path).map_err(|e| format!("open {in_path}: {e}"))?;
@@ -1552,12 +1666,268 @@ fn cmd_market_list(args: &mut impl Iterator<Item = String>) -> Result<(), String
     Ok(())
 }
 
-fn cmd_market_buy(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+#[derive(Clone, Debug, Default)]
+struct RpcCliOpts {
+    url: Option<String>,
+    user: Option<String>,
+    pass: Option<String>,
+    min_confirmations: Option<u64>,
+}
+
+impl RpcCliOpts {
+    fn has_any(&self) -> bool {
+        self.url.is_some()
+            || self.user.is_some()
+            || self.pass.is_some()
+            || self.min_confirmations.is_some()
+    }
+
+    fn build_config(&self, default_min_confirmations: u64) -> Result<ZcashRpcConfig, String> {
+        if self.pass.is_some() && self.user.is_none() {
+            return Err("--rpc-pass requires --rpc-user".into());
+        }
+        let url = req_opt(self.url.clone(), "--rpc-url")?;
+        Ok(ZcashRpcConfig {
+            url,
+            user: self.user.clone(),
+            pass: self.pass.clone(),
+            min_confirmations: self.min_confirmations.unwrap_or(default_min_confirmations),
+        })
+    }
+}
+
+fn cmd_rpc_info(
+    args: &mut impl Iterator<Item = String>,
+    global_rpc: RpcCliOpts,
+) -> Result<(), String> {
+    let mut rpc = global_rpc;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rpc-url" => rpc.url = Some(req_opt(args.next(), "--rpc-url")?),
+            "--rpc-user" => rpc.user = Some(req_opt(args.next(), "--rpc-user")?),
+            "--rpc-pass" => rpc.pass = Some(req_opt(args.next(), "--rpc-pass")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for rpc-info")),
+        }
+    }
+
+    let cfg = rpc.build_config(6)?;
+    let client = ZcashRpcClient::new(cfg).map_err(|e| format!("RPC client init failed: {e}"))?;
+    let info = client
+        .get_blockchain_info()
+        .map_err(|e| format!("getblockchaininfo failed: {e}"))?;
+    let tfl_tip = client
+        .get_tfl_final_block_height_and_hash()
+        .map_err(|e| format!("get_tfl_final_block_height_and_hash failed: {e}"))?;
+    let fat_ptr = client
+        .get_tfl_fat_pointer_to_bft_chain_tip()
+        .map_err(|e| format!("get_tfl_fat_pointer_to_bft_chain_tip failed: {e}"))?;
+
+    let crosslink_status = match &tfl_tip {
+        TflProbe::Available(tip) => {
+            format!("active (final height {}, hash {})", tip.height, tip.hash)
+        }
+        TflProbe::Inactive => "inactive (null)".to_string(),
+        TflProbe::Unsupported => "unsupported (-32601; PoW fallback)".to_string(),
+    };
+    let fat_ptr_sigs = match &fat_ptr {
+        TflProbe::Available(fp) => Some(fp.signatures.len()),
+        TflProbe::Inactive | TflProbe::Unsupported => None,
+    };
+
+    if json_out {
+        let out = serde_json::json!({
+            "chain": info.chain,
+            "blocks": info.blocks,
+            "headers": info.headers,
+            "bestblockhash": info.bestblockhash,
+            "crosslink": match &tfl_tip {
+                TflProbe::Available(tip) => serde_json::json!({
+                    "status": "active",
+                    "final_height": tip.height,
+                    "final_hash": tip.hash,
+                    "fat_pointer_signatures": fat_ptr_sigs,
+                }),
+                TflProbe::Inactive => serde_json::json!({ "status": "inactive" }),
+                TflProbe::Unsupported => serde_json::json!({ "status": "unsupported" }),
+            }
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| format!("json serialize: {e}"))?
+        );
+    } else {
+        println!("=== Zcash RPC Node Info ===");
+        println!("  Chain          : {}", info.chain);
+        println!("  Blocks/Headers : {}/{}", info.blocks, info.headers);
+        println!("  Best block     : {}", info.bestblockhash);
+        println!("  Crosslink TFL  : {crosslink_status}");
+        if let Some(sigs) = fat_ptr_sigs {
+            println!("  BFT signatures : {sigs}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_rpc_sync(
+    args: &mut impl Iterator<Item = String>,
+    global_rpc: RpcCliOpts,
+) -> Result<(), String> {
+    let mut rpc = global_rpc;
+    let mut txid: Option<String> = None;
+    let mut action_index: usize = 0;
+    let mut out_snapshot: Option<String> = None;
+    let mut out_bundle: Option<String> = None;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rpc-url" => rpc.url = Some(req_opt(args.next(), "--rpc-url")?),
+            "--rpc-user" => rpc.user = Some(req_opt(args.next(), "--rpc-user")?),
+            "--rpc-pass" => rpc.pass = Some(req_opt(args.next(), "--rpc-pass")?),
+            "--txid" => txid = Some(req_opt(args.next(), "--txid")?),
+            "--action-index" => {
+                let s = req_opt(args.next(), "--action-index")?;
+                action_index = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --action-index: {e}"))?;
+            }
+            "--min-confirmations" => {
+                let s = req_opt(args.next(), "--min-confirmations")?;
+                rpc.min_confirmations = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --min-confirmations: {e}"))?,
+                );
+            }
+            "--out-snapshot" => out_snapshot = Some(req_opt(args.next(), "--out-snapshot")?),
+            "--out-bundle" => out_bundle = Some(req_opt(args.next(), "--out-bundle")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for rpc-sync")),
+        }
+    }
+
+    if out_bundle.is_some() && txid.is_none() {
+        return Err("--out-bundle requires --txid".into());
+    }
+
+    let cfg = rpc.build_config(6)?;
+    let client = ZcashRpcClient::new(cfg).map_err(|e| format!("RPC client init failed: {e}"))?;
+
+    if let Some(txid_hex) = txid {
+        let res = client
+            .fetch_finalized_tx_snapshot_at_action(&txid_hex, action_index, FinalityMode::Auto)
+            .map_err(|e| format!("RPC tx sync failed: {e}"))?;
+
+        if let Some(ref path) = out_snapshot {
+            let s = serde_json::to_string_pretty(&res.snapshot)
+                .map_err(|e| format!("serialize snapshot: {e}"))?;
+            fs::write(path, s).map_err(|e| format!("failed to write '{path}': {e}"))?;
+        }
+        if let Some(ref path) = out_bundle {
+            let s = serde_json::to_string_pretty(&res.bundle)
+                .map_err(|e| format!("serialize bundle: {e}"))?;
+            fs::write(path, s).map_err(|e| format!("failed to write '{path}': {e}"))?;
+        }
+
+        let action_digest_hex = fr_to_hex(&res.action_publics[action_index].digest_bn254());
+        let finality_kind = if res.is_crosslink_finalized {
+            "crosslink"
+        } else {
+            "pow"
+        };
+
+        if json_out {
+            let payload = serde_json::json!({
+                "network": res.network,
+                "txid": res.txid,
+                "action_index": res.action_index,
+                "finality_mode": finality_kind,
+                "confirmations": res.confirmations,
+                "finalized_block_hash": res.finalized_block_hash,
+                "action_digest_bn254": action_digest_hex,
+                "snapshot": res.snapshot,
+                "bundle": res.bundle,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("json serialize: {e}"))?
+            );
+        } else {
+            println!("=== Zcash RPC Finality & Ironwood Sync ===");
+            println!("  Network        : {}", res.network);
+            println!(
+                "  Txid           : {} (action {})",
+                res.txid, res.action_index
+            );
+            println!(
+                "  Finality       : {} (tx height {}, final height {}, confs {})",
+                finality_kind,
+                res.snapshot.tx_block_height,
+                res.snapshot.block_height,
+                res.confirmations
+            );
+            println!("  Header digest  : {}", res.snapshot.header_digest_hex);
+            println!("  Action digest  : {action_digest_hex}");
+        }
+    } else {
+        let res = client
+            .fetch_finalized_tip_snapshot(FinalityMode::Auto)
+            .map_err(|e| format!("RPC tip sync failed: {e}"))?;
+
+        if let Some(ref path) = out_snapshot {
+            let s = serde_json::to_string_pretty(&res.snapshot)
+                .map_err(|e| format!("serialize snapshot: {e}"))?;
+            fs::write(path, s).map_err(|e| format!("failed to write '{path}': {e}"))?;
+        }
+
+        let finality_kind = if res.is_crosslink_finalized {
+            "crosslink"
+        } else {
+            "pow"
+        };
+
+        if json_out {
+            let payload = serde_json::json!({
+                "network": res.network,
+                "finality_mode": finality_kind,
+                "confirmations": res.confirmations,
+                "finalized_block_hash": res.finalized_block_hash,
+                "snapshot": res.snapshot,
+                "bundle": Option::<ZcashRpcOrchardBundle>::None,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("json serialize: {e}"))?
+            );
+        } else {
+            println!("=== Zcash RPC Finality & Ironwood Sync ===");
+            println!("  Network        : {}", res.network);
+            println!(
+                "  Finality       : {} (height {}, confs {})",
+                finality_kind, res.snapshot.block_height, res.confirmations
+            );
+            println!("  Block hash     : {}", res.finalized_block_hash);
+            println!("  Header digest  : {}", res.snapshot.header_digest_hex);
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_market_buy(
+    args: &mut impl Iterator<Item = String>,
+    global_rpc: RpcCliOpts,
+) -> Result<(), String> {
     let mut listing_path = None;
     let mut out_proof = None;
     let mut out_block = None;
     let mut amount: Option<u64> = None;
     let mut seed: u64 = 9090;
+    let mut rpc = global_rpc;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1577,6 +1947,16 @@ fn cmd_market_buy(args: &mut impl Iterator<Item = String>) -> Result<(), String>
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --seed: {e}"))?;
             }
+            "--rpc-url" => rpc.url = Some(req_opt(args.next(), "--rpc-url")?),
+            "--rpc-user" => rpc.user = Some(req_opt(args.next(), "--rpc-user")?),
+            "--rpc-pass" => rpc.pass = Some(req_opt(args.next(), "--rpc-pass")?),
+            "--min-confirmations" => {
+                let s = req_opt(args.next(), "--min-confirmations")?;
+                rpc.min_confirmations = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --min-confirmations: {e}"))?,
+                );
+            }
             other => return Err(format!("unknown option '{other}' for market-buy")),
         }
     }
@@ -1591,6 +1971,34 @@ fn cmd_market_buy(args: &mut impl Iterator<Item = String>) -> Result<(), String>
         File::open(&listing_path).map_err(|e| format!("failed to open '{listing_path}': {e}"))?;
     let manifest = inspect_marketplace_listing(&mut BufReader::new(f))?;
 
+    validate_strict_hex(
+        &manifest.listing_id_hex,
+        "listing manifest listing_id_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &manifest.merchant_gd_hex,
+        "listing manifest merchant_gd_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &manifest.merchant_pkd_hex,
+        "listing manifest merchant_pkd_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &manifest.merchant_addr_digest_hex,
+        "listing manifest merchant_addr_digest_hex",
+        Some(32),
+    )?;
+    for (i, h) in manifest.auth_mq_digest_hex.iter().enumerate() {
+        validate_strict_hex(
+            h,
+            &format!("listing manifest auth_mq_digest_hex[{i}]"),
+            Some(32),
+        )?;
+    }
+
     let merchant_gd = pallas_point_from_hex(&manifest.merchant_gd_hex)?;
     let merchant_pkd = pallas_point_from_hex(&manifest.merchant_pkd_hex)?;
     let v_old = amount.saturating_add(25_000_000);
@@ -1598,16 +2006,66 @@ fn cmd_market_buy(args: &mut impl Iterator<Item = String>) -> Result<(), String>
         sample_merchant_payment(seed, v_old, amount, merchant_gd, merchant_pkd)?;
 
     let mut rng = StdRng::seed_from_u64(seed ^ 0xB0B0_1234);
-    let tx_height = 3_100_000u64;
-    let finalized_height = tx_height + manifest.min_confirmations;
+    let (tx_height, finalized_height, prev_block_hash, finality_qc_digest) = if rpc.url.is_some() {
+        let cfg = rpc.build_config(manifest.min_confirmations)?;
+        let client =
+            ZcashRpcClient::new(cfg).map_err(|e| format!("RPC client init failed: {e}"))?;
+        let tip = client
+            .fetch_finalized_tip_snapshot(FinalityMode::Auto)
+            .map_err(|e| format!("RPC tip fetch failed: {e}"))?;
+        if !networks_compatible(&tip.network, &manifest.network) {
+            return Err(format!(
+                "RPC network '{}' does not match listing network '{}'",
+                tip.network, manifest.network
+            ));
+        }
+        if tip.snapshot.block_height < manifest.min_confirmations {
+            return Err(format!(
+                "RPC finalized height {} < listing min_confirmations {}",
+                tip.snapshot.block_height, manifest.min_confirmations
+            ));
+        }
+        let fin_h = tip.snapshot.block_height;
+        let tx_h = fin_h - manifest.min_confirmations;
+        validate_strict_hex(
+            &tip.snapshot.prev_block_hash_hex,
+            "RPC tip prev_block_hash_hex",
+            Some(32),
+        )?;
+        validate_strict_hex(
+            &tip.snapshot.finality_qc_digest_hex,
+            "RPC tip finality_qc_digest_hex",
+            Some(32),
+        )?;
+        let prev = fr_from_hex(&tip.snapshot.prev_block_hash_hex)?;
+        let qc = fr_from_hex(&tip.snapshot.finality_qc_digest_hex)?;
+        (tx_h, fin_h, prev, qc)
+    } else {
+        if rpc.pass.is_some() && rpc.user.is_none() {
+            return Err("--rpc-pass requires --rpc-user".into());
+        }
+        let tx_h = 3_100_000u64;
+        let fin_h = tx_h
+            .checked_add(manifest.min_confirmations)
+            .ok_or_else(|| {
+                "finalized block height overflow (min_confirmations too large)".to_string()
+            })?;
+        (
+            tx_h,
+            fin_h,
+            Fr::from(0xCAFE_BABEu64),
+            Fr::from(0xDEAD_BEEFu64),
+        )
+    };
+
     let (proof, block) = create_buyer_payment_proof(
         &manifest,
         &pay_pub,
         &pay_wit,
         tx_height,
         finalized_height,
-        Fr::from(0xCAFE_BABEu64),
-        Fr::from(0xDEAD_BEEFu64),
+        prev_block_hash,
+        finality_qc_digest,
         &mut rng,
     )?;
 
@@ -1634,11 +2092,16 @@ fn cmd_market_buy(args: &mut impl Iterator<Item = String>) -> Result<(), String>
     Ok(())
 }
 
-fn cmd_market_settle(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+fn cmd_market_settle(
+    args: &mut impl Iterator<Item = String>,
+    global_rpc: RpcCliOpts,
+) -> Result<(), String> {
     let mut secret_path = None;
     let mut proof_path = None;
     let mut block_path = None;
     let mut out_unlock = None;
+    let mut txid: Option<String> = None;
+    let mut rpc = global_rpc;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1646,14 +2109,30 @@ fn cmd_market_settle(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
             "--proof" => proof_path = args.next(),
             "--block" => block_path = args.next(),
             "--out-unlock" => out_unlock = args.next(),
+            "--txid" => txid = Some(req_opt(args.next(), "--txid")?),
+            "--rpc-url" => rpc.url = Some(req_opt(args.next(), "--rpc-url")?),
+            "--rpc-user" => rpc.user = Some(req_opt(args.next(), "--rpc-user")?),
+            "--rpc-pass" => rpc.pass = Some(req_opt(args.next(), "--rpc-pass")?),
+            "--min-confirmations" => {
+                let s = req_opt(args.next(), "--min-confirmations")?;
+                rpc.min_confirmations = Some(
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --min-confirmations: {e}"))?,
+                );
+            }
             other => return Err(format!("unknown option '{other}' for market-settle")),
         }
     }
 
     let secret_path = req_opt(secret_path, "--secret")?;
     let proof_path = req_opt(proof_path, "--proof")?;
-    let block_path = req_opt(block_path, "--block")?;
     let out_unlock = req_opt(out_unlock, "--out-unlock")?;
+    let block_path = block_path.ok_or_else(|| {
+        "missing required option --block <BLOCK.json>: TrustlessIronwoodPayCircuit commits to the snapshot's Poseidon Merkle root in --block; pass --block alongside optional --rpc-url to cross-verify live chain finality, heights, prev_block_hash, finality_qc_digest, and --txid bundle".to_string()
+    })?;
+    if rpc.pass.is_some() && rpc.user.is_none() {
+        return Err("--rpc-pass requires --rpc-user".into());
+    }
 
     let t0 = Instant::now();
     let secret: MerchantListingSecret = serde_json::from_str(
@@ -1666,13 +2145,149 @@ fn cmd_market_settle(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
             .map_err(|e| format!("failed to read '{proof_path}': {e}"))?,
     )
     .map_err(|e| format!("invalid buyer proof JSON: {e}"))?;
-    let block: FinalizedBlockSnapshot = serde_json::from_str(
+
+    let fb: FinalizedBlockSnapshot = serde_json::from_str(
         &fs::read_to_string(&block_path)
             .map_err(|e| format!("failed to read '{block_path}': {e}"))?,
     )
     .map_err(|e| format!("invalid finalized block JSON: {e}"))?;
 
-    let unlock = verify_payment_and_issue_unlock(&secret, &proof, &block)?;
+    // Unconditionally pre-validate all hex fields in `secret`, `proof`, and `fb` BEFORE any
+    // RPC call or `verify_payment_and_issue_unlock`, so non-ASCII UTF-8 or malformed hex cannot
+    // trigger slice panics in `praxis_ironwood::{types, secure_apps, mq_commit, usecases}`.
+    validate_strict_hex(
+        &secret.listing_id_hex,
+        "merchant secret listing_id_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &secret.merchant_gd_hex,
+        "merchant secret merchant_gd_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &secret.merchant_pkd_hex,
+        "merchant secret merchant_pkd_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &secret.auth_secret_hex,
+        "merchant secret auth_secret_hex",
+        Some(16),
+    )?;
+    validate_strict_hex(
+        &proof.listing_id_hex,
+        "buyer proof listing_id_hex",
+        Some(32),
+    )?;
+    validate_rpc_bundle_hex(&proof.rpc_orchard_bundle, "invalid buyer proof bundle")?;
+    validate_strict_hex(
+        &proof.groth16.proof_hex,
+        "buyer proof groth16.proof_hex",
+        None,
+    )?;
+    validate_strict_hex(&proof.groth16.vk_hex, "buyer proof groth16.vk_hex", None)?;
+    for (i, pi) in proof.groth16.public_inputs_hex.iter().enumerate() {
+        validate_strict_hex(
+            pi,
+            &format!("buyer proof groth16.public_inputs_hex[{i}]"),
+            Some(32),
+        )?;
+    }
+    validate_strict_hex(
+        &fb.prev_block_hash_hex,
+        "block prev_block_hash_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(
+        &fb.finality_qc_digest_hex,
+        "block finality_qc_digest_hex",
+        Some(32),
+    )?;
+    validate_strict_hex(&fb.header_digest_hex, "block header_digest_hex", Some(32))?;
+
+    if rpc.url.is_some() {
+        let cfg = rpc.build_config(secret.min_confirmations)?;
+        let client =
+            ZcashRpcClient::new(cfg).map_err(|e| format!("RPC client init failed: {e}"))?;
+
+        // 1. Cross-verify the finalized block snapshot itself against the live node (both Crosslink and PoW).
+        let rpc_block = client
+            .fetch_finalized_block_snapshot(
+                &fb.block_height.to_string(),
+                Some(proof.tx_block_height),
+                FinalityMode::Auto,
+            )
+            .map_err(|e| format!("RPC block finality check failed: {e}"))?;
+
+        if !networks_compatible(&rpc_block.network, &fb.network) {
+            return Err(format!(
+                "RPC network '{}' != block file network '{}'",
+                rpc_block.network, fb.network
+            ));
+        }
+        if rpc_block.snapshot.block_height != fb.block_height {
+            return Err(format!(
+                "RPC finalized height {} != block file height {}",
+                rpc_block.snapshot.block_height, fb.block_height
+            ));
+        }
+        if rpc_block.snapshot.tx_block_height != fb.tx_block_height {
+            return Err(format!(
+                "RPC tx height {} != block file tx height {}",
+                rpc_block.snapshot.tx_block_height, fb.tx_block_height
+            ));
+        }
+        if rpc_block.snapshot.prev_block_hash_hex != fb.prev_block_hash_hex
+            || rpc_block.snapshot.finality_qc_digest_hex != fb.finality_qc_digest_hex
+        {
+            return Err(
+                "RPC block metadata (prev_block_hash / finality_qc_digest) does not match --block"
+                    .into(),
+            );
+        }
+
+        // 2. If --txid is supplied, cross-verify live tx inclusion, finality, and Orchard/Ironwood bundle match.
+        if let Some(ref txid_hex) = txid {
+            let tx_res = client
+                .fetch_finalized_tx_snapshot(txid_hex, FinalityMode::Auto)
+                .map_err(|e| format!("RPC tx verification failed: {e}"))?;
+
+            let proof_action =
+                IronwoodActionPublic::from_zcash_rpc_bundle(&proof.rpc_orchard_bundle, 0)
+                    .map_err(|e| format!("invalid buyer proof rpc_orchard_bundle: {e}"))?;
+            let rpc_action = IronwoodActionPublic::from_zcash_rpc_bundle(&tx_res.bundle, 0)
+                .map_err(|e| format!("invalid on-chain rpc_orchard_bundle: {e}"))?;
+            if rpc_action != proof_action {
+                return Err(
+                    "on-chain RPC Orchard/Ironwood bundle does not match buyer_proof.rpc_orchard_bundle"
+                        .into(),
+                );
+            }
+            if !networks_compatible(&tx_res.network, &fb.network) {
+                return Err(format!(
+                    "RPC tx network '{}' != block file network '{}'",
+                    tx_res.network, fb.network
+                ));
+            }
+            if tx_res.snapshot.tx_block_height != fb.tx_block_height {
+                return Err(format!(
+                    "RPC tx height {} != block file tx height {}",
+                    tx_res.snapshot.tx_block_height, fb.tx_block_height
+                ));
+            }
+            if tx_res.snapshot.block_height < fb.block_height {
+                return Err(format!(
+                    "RPC finalized height {} < block file height {}",
+                    tx_res.snapshot.block_height, fb.block_height
+                ));
+            }
+        }
+    }
+
+    let trusted_block = fb;
+
+    let unlock = verify_payment_and_issue_unlock(&secret, &proof, &trusted_block)?;
     fs::write(
         &out_unlock,
         serde_json::to_string_pretty(&unlock).map_err(|e| format!("serialize unlock: {e}"))?,
@@ -1683,7 +2298,7 @@ fn cmd_market_settle(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
     println!("  Listing ID     : {}", unlock.listing_id_hex);
     println!(
         "  Groth16 & RPC  : VERIFIED against trusted finalized block {}",
-        block.block_height
+        trusted_block.block_height
     );
     println!("  Unlock token   : {out_unlock}");
     println!("  Elapsed        : {:.2?}", t0.elapsed());
@@ -1723,6 +2338,8 @@ fn cmd_market_open(args: &mut impl Iterator<Item = String>) -> Result<(), String
             .map_err(|e| format!("failed to read '{unlock_path}': {e}"))?,
     )
     .map_err(|e| format!("invalid unlock JSON: {e}"))?;
+    validate_strict_hex(&unlock.listing_id_hex, "unlock listing_id_hex", Some(32))?;
+    validate_strict_hex(&unlock.auth_secret_hex, "unlock auth_secret_hex", Some(16))?;
 
     let f =
         File::open(&listing_path).map_err(|e| format!("failed to open '{listing_path}': {e}"))?;
@@ -1953,7 +2570,10 @@ fn cmd_vwe_verify(args: &mut impl Iterator<Item = String>) -> Result<(), String>
     }
     let in_path = req_opt(in_path, "--in")?;
     let expected_y = match expected_y_hex {
-        Some(hex) => Some(pallas_point_from_hex(&hex)?),
+        Some(hex) => {
+            validate_strict_hex(&hex, "--expected-y", Some(32))?;
+            Some(pallas_point_from_hex(&hex)?)
+        }
         None => None,
     };
 
@@ -1998,6 +2618,12 @@ fn cmd_vwe_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
         &fs::read_to_string(&wit_path).map_err(|e| format!("failed to read '{wit_path}': {e}"))?,
     )
     .map_err(|e| format!("invalid witness JSON: {e}"))?;
+    validate_strict_hex(&wit_j.ax_hex, "witness ax_hex", Some(32))?;
+    validate_strict_hex(&wit_j.ay_hex, "witness ay_hex", Some(32))?;
+    validate_strict_hex(&wit_j.c0_hex, "witness c0_hex", Some(32))?;
+    validate_strict_hex(&wit_j.c1_hex, "witness c1_hex", Some(32))?;
+    validate_strict_hex(&wit_j.ci0_hex, "witness ci0_hex", Some(32))?;
+    validate_strict_hex(&wit_j.ci1_hex, "witness ci1_hex", Some(32))?;
     let wit = ArchAPairingWitness::try_from(&wit_j)?;
 
     let (secret_s, used_round) = decrypt_vwe_adaptor_secret(&bundle, &wit)?;
@@ -2020,7 +2646,65 @@ fn cmd_vwe_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
-    let Some(cmd) = args.next() else {
+    let mut global_rpc = RpcCliOpts::default();
+    let mut cmd_opt: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rpc-url" => match args.next() {
+                Some(v) => global_rpc.url = Some(v),
+                None => {
+                    eprintln!("error: missing required value for --rpc-url");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--rpc-user" => match args.next() {
+                Some(v) => global_rpc.user = Some(v),
+                None => {
+                    eprintln!("error: missing required value for --rpc-user");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--rpc-pass" => match args.next() {
+                Some(v) => global_rpc.pass = Some(v),
+                None => {
+                    eprintln!("error: missing required value for --rpc-pass");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--min-confirmations" => match args.next() {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(n) => global_rpc.min_confirmations = Some(n),
+                    Err(e) => {
+                        eprintln!("error: invalid --min-confirmations: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => {
+                    eprintln!("error: missing required value for --min-confirmations");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "help" | "-h" | "--help" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown global option '{other}' (run `zcash-praxis help`)");
+                return ExitCode::FAILURE;
+            }
+            _ => {
+                cmd_opt = Some(arg);
+                break;
+            }
+        }
+    }
+
+    let Some(cmd) = cmd_opt else {
+        if global_rpc.has_any() {
+            eprintln!("error: missing command after RPC flags (run `zcash-praxis help`)");
+            return ExitCode::FAILURE;
+        }
         print_usage();
         return ExitCode::SUCCESS;
     };
@@ -2075,9 +2759,11 @@ fn main() -> ExitCode {
         "vwe-verify" => cmd_vwe_verify(&mut args),
         "vwe-claim" => cmd_vwe_claim(&mut args),
         "market-list" => cmd_market_list(&mut args),
-        "market-buy" => cmd_market_buy(&mut args),
-        "market-settle" => cmd_market_settle(&mut args),
+        "market-buy" => cmd_market_buy(&mut args, global_rpc),
+        "market-settle" => cmd_market_settle(&mut args, global_rpc),
         "market-open" => cmd_market_open(&mut args),
+        "rpc-info" => cmd_rpc_info(&mut args, global_rpc),
+        "rpc-sync" => cmd_rpc_sync(&mut args, global_rpc),
         "swap-setup" => cmd_swap_setup(&mut args),
         "swap-lock" => cmd_swap_lock(&mut args),
         "swap-claim" => cmd_swap_claim(&mut args),
@@ -2098,6 +2784,59 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_16_rejects_non_ascii_32_byte_utf8_without_panic() {
+        let mut s = String::from("a");
+        for _ in 0..15 {
+            s.push('é');
+        }
+        s.push('a');
+        assert_eq!(s.len(), 32);
+        assert!(!s.is_ascii());
+        assert!(decode_hex_16(&s).is_err());
+
+        // Reject '+' prefix and accept valid 32-char ASCII hex
+        assert!(decode_hex_16(&format!("+1{}", "00".repeat(15))).is_err());
+        assert_eq!(decode_hex_16(&"ab".repeat(16)).unwrap(), [0xabu8; 16]);
+    }
+
+    #[test]
+    fn validate_strict_hex_and_bundle_reject_non_ascii_utf8_without_panic() {
+        let bad64 = format!("a{}a", "é".repeat(31));
+        assert_eq!(bad64.len(), 64);
+        assert!(!bad64.is_ascii());
+        assert!(validate_strict_hex(&bad64, "field", Some(32)).is_err());
+        assert!(validate_strict_hex(&bad64, "field", None).is_err());
+        assert!(validate_strict_hex(&format!("0x{}", "ab".repeat(32)), "field", Some(32)).is_err());
+        assert!(validate_strict_hex(&"ab".repeat(32), "field", Some(32)).is_ok());
+
+        let wit = FullIronwoodActionWitness::sample(123, 100_000, 90_000, true);
+        let pub_act = wit.derive_public(true, true).unwrap();
+        let valid_bundle = pub_act.to_zcash_rpc_bundle();
+        assert!(validate_rpc_bundle_hex(&valid_bundle, "test").is_ok());
+
+        for field in ["anchor", "cv", "nullifier", "rk", "cmx"] {
+            let mut b = valid_bundle.clone();
+            match field {
+                "anchor" => b.anchor = bad64.clone(),
+                "cv" => b.actions[0].cv = bad64.clone(),
+                "nullifier" => b.actions[0].nullifier = bad64.clone(),
+                "rk" => b.actions[0].rk = bad64.clone(),
+                "cmx" => b.actions[0].cmx = bad64.clone(),
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_rpc_bundle_hex(&b, "test").is_err(),
+                "expected Err for non-ASCII {field}"
+            );
         }
     }
 }

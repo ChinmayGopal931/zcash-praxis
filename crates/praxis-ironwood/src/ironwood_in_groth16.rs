@@ -21,35 +21,50 @@
 //!    `rho_new = nf_old`, and `MerklePath` to `anchor`), pinning `(nf_old, cm_x, anchor)` in
 //!    6 lossless BN254 `Fr` public inputs!
 
+use std::io::{Read, Write};
 use std::marker::PhantomData;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use ark_bn254::{Bn254, Fr as Bn254Fr};
-use ark_ff::Zero;
-use ark_groth16::{Groth16, ProvingKey};
+use ark_bn254::{Bn254, Fr as Bn254Fr, G1Affine, G1Projective, G2Affine};
+use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
+use ark_ff::{AdditiveGroup, Field, One, PrimeField, UniformRand, Zero};
+use ark_groth16::{Groth16, Proof, ProvingKey};
 use ark_r1cs_std::{
+    R1CSVar,
     alloc::AllocVar,
     boolean::Boolean,
     convert::ToBitsGadget,
+    eq::EqGadget,
     fields::{
         FieldVar,
         emulated_fp::{AllocatedEmulatedFpVar, EmulatedFpVar, params::OptimizationType},
-        fp::FpVar,
+        fp::{AllocatedFp, FpVar},
     },
     select::CondSelectGadget,
 };
 use ark_relations::r1cs::{
-    ConstraintSynthesizer, ConstraintSystemRef, OptimizationGoal, SynthesisError,
+    ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, LinearCombination,
+    OptimizationGoal, SynthesisError, Variable,
+};
+use ark_serialize::{
+    CanonicalDeserialize, CanonicalSerialize, Compress, SerializationError, Valid, Validate,
 };
 use ark_snark::SNARK;
 use ff::PrimeField as FfPrimeField;
-use group::Group;
+use group::{Group, GroupEncoding};
 use pasta_curves::pallas;
-use rand::{CryptoRng, RngCore};
+use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
+use rayon::prelude::*;
 
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::ironwood_crypto::{
     FullIronwoodActionWitness, commit_ivk_r, ivk_q, merkle_q, note_commit_r, note_q, nullifier_k,
+};
+use crate::merkle_folding::{
+    FoldedMerkleAccumulator, FoldedMerkleDeciderWitness, MerkleFoldingBases, merkle_step_matrices,
+    pallas_var_to_bn254_halves, poseidon_bn254_hash_4_var, prove_depth32_merkle_folding_with_bases,
+    validate_levels_per_step, verify_depth32_merkle_folding,
 };
 use crate::pallas_in_groth16::{
     PallasFpArk, PallasFpVar, PallasPointVar, enforce_pallas_eq_bn254_halves,
@@ -58,6 +73,7 @@ use crate::pallas_in_groth16::{
 };
 use crate::sinsemilla::{affine_coords, commit_ivk, merkle_crh, note_commit};
 use crate::sinsemilla_generators::SINSEMILLA_S_RAW;
+use crate::types::IronwoodActionPublic;
 
 // ---------------------------------------------------------------------------
 // Helpers: OptimizationType, Normal-Form Limb Assembly, One-Hot Selector
@@ -218,22 +234,83 @@ pub fn sinsemilla_lookup_var(
     let u = one_hot_bits_var(&chunk_bits[0..5])?; // 32 entries, 30 constraints
     let v = one_hot_bits_var(&chunk_bits[5..10])?; // 32 entries, 30 constraints
 
+    let u_vals: Option<Vec<Bn254Fr>> = u.iter().map(|x| x.value().ok()).collect();
+    let v_vals: Option<Vec<Bn254Fr>> = v.iter().map(|x| x.value().ok()).collect();
+
     let select_coord =
         |coord_limbs: &[Vec<Bn254Fr>]| -> Result<Vec<FpVar<Bn254Fr>>, SynthesisError> {
             let mut out_limbs = Vec::with_capacity(coord_limbs.len());
             for limb_col in coord_limbs {
-                let mut acc = FpVar::zero();
+                let mut acc_terms: Vec<(Bn254Fr, Variable)> = Vec::with_capacity(32);
+                let mut acc_val = Bn254Fr::zero();
+                let mut has_acc_val = true;
+
                 for (h, vh) in v.iter().enumerate() {
                     let row = &limb_col[h * 32..(h + 1) * 32];
-                    let mut row_lc = FpVar::zero();
+                    let mut row_terms: Vec<(Bn254Fr, Variable)> = Vec::with_capacity(32);
                     for (ul, &c) in u.iter().zip(row.iter()) {
                         if !c.is_zero() {
-                            row_lc += ul * c;
+                            match ul {
+                                FpVar::Constant(val) => {
+                                    let prod = c * *val;
+                                    if !prod.is_zero() {
+                                        row_terms.push((prod, Variable::One));
+                                    }
+                                }
+                                FpVar::Var(a) => {
+                                    row_terms.push((c, a.variable));
+                                }
+                            }
                         }
                     }
-                    acc += vh * row_lc;
+                    let row_val = u_vals.as_ref().map(|uv| {
+                        let mut s = Bn254Fr::zero();
+                        for (&u_i, &c) in uv.iter().zip(row.iter()) {
+                            if !c.is_zero() {
+                                s += u_i * c;
+                            }
+                        }
+                        s
+                    });
+                    let row_fp = if row_terms.is_empty() {
+                        FpVar::Constant(Bn254Fr::zero())
+                    } else {
+                        let lc_var = cs.new_lc(LinearCombination(row_terms))?;
+                        FpVar::Var(AllocatedFp::new(row_val, lc_var, cs.clone()))
+                    };
+                    let prod = vh * &row_fp;
+                    match prod {
+                        FpVar::Constant(val) => {
+                            if !val.is_zero() {
+                                acc_terms.push((val, Variable::One));
+                                if has_acc_val {
+                                    acc_val += val;
+                                }
+                            }
+                        }
+                        FpVar::Var(a) => {
+                            acc_terms.push((Bn254Fr::one(), a.variable));
+                            if has_acc_val {
+                                if let (Some(vv), Some(rv)) = (v_vals.as_ref(), row_val) {
+                                    acc_val += vv[h] * rv;
+                                } else {
+                                    has_acc_val = false;
+                                }
+                            }
+                        }
+                    }
                 }
-                out_limbs.push(acc);
+                let out_fp = if acc_terms.is_empty() {
+                    FpVar::Constant(Bn254Fr::zero())
+                } else {
+                    let lc_var = cs.new_lc(LinearCombination(acc_terms))?;
+                    FpVar::Var(AllocatedFp::new(
+                        has_acc_val.then_some(acc_val),
+                        lc_var,
+                        cs.clone(),
+                    ))
+                };
+                out_limbs.push(out_fp);
             }
             Ok(out_limbs)
         };
@@ -374,21 +451,62 @@ pub fn pallas_fixed_base_mul_add_4bit(
 
     for (w, win) in tables.iter().enumerate() {
         let sel = one_hot_bits_var(&padded[4 * w..4 * w + 4])?; // 16 entries, 14 constraints
+        let sel_vals: Option<Vec<Bn254Fr>> = sel.iter().map(|s| s.value().ok()).collect();
         let mut xl = Vec::with_capacity(num_limbs);
         let mut yl = Vec::with_capacity(num_limbs);
         for k in 0..num_limbs {
-            let mut x_acc = FpVar::zero();
-            let mut y_acc = FpVar::zero();
+            let mut x_terms: Vec<(Bn254Fr, Variable)> = Vec::with_capacity(16);
+            let mut y_terms: Vec<(Bn254Fr, Variable)> = Vec::with_capacity(16);
             for (d, sd) in sel.iter().enumerate() {
-                if !win[d].0[k].is_zero() {
-                    x_acc += sd * win[d].0[k];
+                let cx = win[d].0[k];
+                if !cx.is_zero() {
+                    match sd {
+                        FpVar::Constant(val) => {
+                            let prod = cx * *val;
+                            if !prod.is_zero() {
+                                x_terms.push((prod, Variable::One));
+                            }
+                        }
+                        FpVar::Var(a) => x_terms.push((cx, a.variable)),
+                    }
                 }
-                if !win[d].1[k].is_zero() {
-                    y_acc += sd * win[d].1[k];
+                let cy = win[d].1[k];
+                if !cy.is_zero() {
+                    match sd {
+                        FpVar::Constant(val) => {
+                            let prod = cy * *val;
+                            if !prod.is_zero() {
+                                y_terms.push((prod, Variable::One));
+                            }
+                        }
+                        FpVar::Var(a) => y_terms.push((cy, a.variable)),
+                    }
                 }
             }
-            xl.push(x_acc);
-            yl.push(y_acc);
+            let x_val = sel_vals.as_ref().map(|sv| {
+                sv.iter()
+                    .enumerate()
+                    .fold(Bn254Fr::zero(), |acc, (d, &s)| acc + s * win[d].0[k])
+            });
+            let y_val = sel_vals.as_ref().map(|sv| {
+                sv.iter()
+                    .enumerate()
+                    .fold(Bn254Fr::zero(), |acc, (d, &s)| acc + s * win[d].1[k])
+            });
+            let x_fp = if x_terms.is_empty() {
+                FpVar::Constant(Bn254Fr::zero())
+            } else {
+                let lc_var = cs.new_lc(LinearCombination(x_terms))?;
+                FpVar::Var(AllocatedFp::new(x_val, lc_var, cs.clone()))
+            };
+            let y_fp = if y_terms.is_empty() {
+                FpVar::Constant(Bn254Fr::zero())
+            } else {
+                let lc_var = cs.new_lc(LinearCombination(y_terms))?;
+                FpVar::Var(AllocatedFp::new(y_val, lc_var, cs.clone()))
+            };
+            xl.push(x_fp);
+            yl.push(y_fp);
         }
         let pt_var = PallasPointVar {
             x: normal_form_pallas_from_limbs(cs.clone(), xl),
@@ -473,6 +591,26 @@ pub fn ironwood_derive_nullifier_fast_var(
     Ok(nf_pt.x)
 }
 
+/// Exact in-circuit Zcash Ironwood / Orchard `MerkleCRH(level_bits, left, right)` taking
+/// explicit 10-bit `level_bits` so folding steps at every tree height share identical R1CS matrices.
+pub fn ironwood_merkle_crh_var_with_level_bits(
+    cs: ConstraintSystemRef<Bn254Fr>,
+    level_bits: &[Boolean<Bn254Fr>; 10],
+    left: &PallasFpVar,
+    right: &PallasFpVar,
+) -> Result<PallasFpVar, SynthesisError> {
+    let left_bits = normalize_pallas_var(left)?.to_bits_le()?;
+    let right_bits = normalize_pallas_var(right)?.to_bits_le()?;
+
+    let mut msg = Vec::with_capacity(520);
+    msg.extend_from_slice(level_bits);
+    msg.extend_from_slice(&left_bits[..255]);
+    msg.extend_from_slice(&right_bits[..255]);
+
+    let pt = sinsemilla_hash_to_point_var(cs, merkle_q(), &msg, 52)?;
+    Ok(pt.x)
+}
+
 /// Exact in-circuit Zcash Ironwood / Orchard `MerkleCRH(level, left, right)`:
 /// `SinsemillaHash(merkle_q, level[10] || left[255] || right[255])` (52 private Sinsemilla chunks).
 pub fn ironwood_merkle_crh_var(
@@ -482,18 +620,9 @@ pub fn ironwood_merkle_crh_var(
     right: &PallasFpVar,
 ) -> Result<PallasFpVar, SynthesisError> {
     assert!(level < 1024, "Merkle level must fit in 10 bits");
-    let left_bits = normalize_pallas_var(left)?.to_bits_le()?;
-    let right_bits = normalize_pallas_var(right)?.to_bits_le()?;
-
-    let mut msg = Vec::with_capacity(520);
-    for b in 0..10 {
-        msg.push(Boolean::constant(((level >> b) & 1) == 1));
-    }
-    msg.extend_from_slice(&left_bits[..255]);
-    msg.extend_from_slice(&right_bits[..255]);
-
-    let pt = sinsemilla_hash_to_point_var(cs, merkle_q(), &msg, 52)?;
-    Ok(pt.x)
+    let level_bits: [Boolean<Bn254Fr>; 10] =
+        std::array::from_fn(|b| Boolean::constant(((level >> b) & 1) == 1));
+    ironwood_merkle_crh_var_with_level_bits(cs, &level_bits, left, right)
 }
 
 /// Exact in-circuit Zcash Ironwood / Orchard Sinsemilla Merkle root for arbitrary `depth`
@@ -878,13 +1007,1181 @@ pub fn prove_full_ironwood_pallas_action_groth16<R: RngCore + CryptoRng>(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Folded Depth-32 Ironwood Action BN254 LegoGroth16 Circuit + Slot Decider (M6)
+// ---------------------------------------------------------------------------
+
+/// Number of clear public `Bn254Fr` inputs in [`FoldedDepth32ActionGroth16Circuit`]
+/// (`ivk`: 2, `nf_old`: 2, `cm_x_new`: 2, `anchor`: 2, `enable_spends`: 1,
+/// `enable_outputs`: 1, `disable_cross_address`: 1, `comm_cm_old`: 1, `comm_root`: 1,
+/// `x_norm`: 4).
+pub const FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS: usize = 17;
+
+/// Complete **Depth-32 Folded Zcash Ironwood (NU6.3) Action BN254 LegoGroth16 Circuit**:
+/// binds `CommitIvk`, `NoteCommit_old`, `DeriveNullifier`, `NoteCommit_new` (`rho_new == nf_old`),
+/// dummy-spend anchor check `v_old * (root - anchor) == 0`, spend/output enable flags,
+/// optional NU6.3 cross-address equality `disable_cross_address * (addr_old - addr_new) == 0`,
+/// private salted Poseidon bindings `(comm_cm_old, comm_root)`, and the LegoGroth16
+/// Committed-Witness Slot Decider (`A Z_norm ∘ B Z_norm == C Z_norm + E_norm`, where `W_norm`
+/// and `E_norm` are allocated as committed-slot input variables `W_slot` and `E_slot`).
+#[derive(Clone, Debug)]
+pub struct FoldedDepth32ActionGroth16Circuit {
+    pub levels_per_step: usize,
+    // Clear public inputs (17 Bn254Fr elements)
+    pub ivk_halves: Option<(Bn254Fr, Bn254Fr)>,
+    pub nf_old_halves: Option<(Bn254Fr, Bn254Fr)>,
+    pub cm_x_new_halves: Option<(Bn254Fr, Bn254Fr)>,
+    pub anchor_halves: Option<(Bn254Fr, Bn254Fr)>,
+    pub enable_spends: Option<bool>,
+    pub enable_outputs: Option<bool>,
+    pub disable_cross_address: Option<bool>,
+    pub comm_cm_old: Option<Bn254Fr>,
+    pub comm_root: Option<Bn254Fr>,
+    pub x_norm: Option<[Bn254Fr; 4]>,
+    // Committed-slot Decider inputs (W_slot and E_slot)
+    pub w_norm: Option<Vec<Bn254Fr>>,
+    pub e_norm: Option<Vec<Bn254Fr>>,
+    // Private Action witnesses
+    pub ak_x: Option<PallasFpArk>,
+    pub nk: Option<PallasFpArk>,
+    pub rivk: Option<pallas::Scalar>,
+    pub gd_old: Option<(PallasFpArk, PallasFpArk)>,
+    pub pkd_old: Option<(PallasFpArk, PallasFpArk)>,
+    pub v_old: Option<u64>,
+    pub rho_old: Option<PallasFpArk>,
+    pub psi_old: Option<PallasFpArk>,
+    pub rcm_old: Option<pallas::Scalar>,
+    pub gd_new: Option<(PallasFpArk, PallasFpArk)>,
+    pub pkd_new: Option<(PallasFpArk, PallasFpArk)>,
+    pub v_new: Option<u64>,
+    pub psi_new: Option<PallasFpArk>,
+    pub rcm_new: Option<pallas::Scalar>,
+    pub root_pallas: Option<PallasFpArk>,
+    pub blind_0: Option<Bn254Fr>,
+    pub blind_n: Option<Bn254Fr>,
+}
+
+impl FoldedDepth32ActionGroth16Circuit {
+    /// Empty circuit instance for deterministic Groth16 setup (`levels_per_step ∈ {1, 2, 4}`).
+    pub fn empty_for_setup(levels_per_step: usize) -> Self {
+        assert!(
+            matches!(levels_per_step, 1 | 2 | 4),
+            "levels_per_step must be 1, 2, or 4"
+        );
+        Self {
+            levels_per_step,
+            ivk_halves: None,
+            nf_old_halves: None,
+            cm_x_new_halves: None,
+            anchor_halves: None,
+            enable_spends: None,
+            enable_outputs: None,
+            disable_cross_address: None,
+            comm_cm_old: None,
+            comm_root: None,
+            x_norm: None,
+            w_norm: None,
+            e_norm: None,
+            ak_x: None,
+            nk: None,
+            rivk: None,
+            gd_old: None,
+            pkd_old: None,
+            v_old: None,
+            rho_old: None,
+            psi_old: None,
+            rcm_old: None,
+            gd_new: None,
+            pkd_new: None,
+            v_new: None,
+            psi_new: None,
+            rcm_new: None,
+            root_pallas: None,
+            blind_0: None,
+            blind_n: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_action_and_folding(
+        action_public: &IronwoodActionPublic,
+        wit: &FullIronwoodActionWitness,
+        levels_per_step: usize,
+        disable_cross_address: bool,
+        comm_cm_old: Bn254Fr,
+        comm_root: Bn254Fr,
+        blind_0: Bn254Fr,
+        blind_n: Bn254Fr,
+        root_pallas: pallas::Base,
+        decider: FoldedMerkleDeciderWitness,
+    ) -> Result<(Self, Vec<Bn254Fr>, pallas::Base), SynthesisError> {
+        let (ak_x_p, _) = affine_coords(&wit.ak).ok_or(SynthesisError::Unsatisfiable)?;
+        let (gd_old_x, gd_old_y) =
+            affine_coords(&wit.gd_old).ok_or(SynthesisError::Unsatisfiable)?;
+        let (pkd_old_x, pkd_old_y) =
+            affine_coords(&wit.pkd_old).ok_or(SynthesisError::Unsatisfiable)?;
+        let (gd_new_x, gd_new_y) =
+            affine_coords(&wit.gd_new).ok_or(SynthesisError::Unsatisfiable)?;
+        let (pkd_new_x, pkd_new_y) =
+            affine_coords(&wit.pkd_new).ok_or(SynthesisError::Unsatisfiable)?;
+
+        let ivk = commit_ivk(ak_x_p, wit.nk, wit.rivk).ok_or(SynthesisError::Unsatisfiable)?;
+        let ivk_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(ivk));
+        let nf_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(action_public.nf_old));
+        let cmx_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(action_public.cm_x));
+        let anchor_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(action_public.rt));
+
+        let public_inputs = vec![
+            ivk_h.0,
+            ivk_h.1,
+            nf_h.0,
+            nf_h.1,
+            cmx_h.0,
+            cmx_h.1,
+            anchor_h.0,
+            anchor_h.1,
+            Bn254Fr::from(u64::from(action_public.enable_spends)),
+            Bn254Fr::from(u64::from(action_public.enable_outputs)),
+            Bn254Fr::from(u64::from(disable_cross_address)),
+            comm_cm_old,
+            comm_root,
+            decider.x_norm[0],
+            decider.x_norm[1],
+            decider.x_norm[2],
+            decider.x_norm[3],
+        ];
+        debug_assert_eq!(public_inputs.len(), FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS);
+
+        let circuit = Self {
+            levels_per_step,
+            ivk_halves: Some(ivk_h),
+            nf_old_halves: Some(nf_h),
+            cm_x_new_halves: Some(cmx_h),
+            anchor_halves: Some(anchor_h),
+            enable_spends: Some(action_public.enable_spends),
+            enable_outputs: Some(action_public.enable_outputs),
+            disable_cross_address: Some(disable_cross_address),
+            comm_cm_old: Some(comm_cm_old),
+            comm_root: Some(comm_root),
+            x_norm: Some(decider.x_norm),
+            w_norm: Some(decider.w_norm),
+            e_norm: Some(decider.e_norm),
+            ak_x: Some(pasta_to_pallas_ark(ak_x_p)),
+            nk: Some(pasta_to_pallas_ark(wit.nk)),
+            rivk: Some(wit.rivk),
+            gd_old: Some((pasta_to_pallas_ark(gd_old_x), pasta_to_pallas_ark(gd_old_y))),
+            pkd_old: Some((
+                pasta_to_pallas_ark(pkd_old_x),
+                pasta_to_pallas_ark(pkd_old_y),
+            )),
+            v_old: Some(wit.v_old),
+            rho_old: Some(pasta_to_pallas_ark(wit.rho_old)),
+            psi_old: Some(pasta_to_pallas_ark(wit.psi_old)),
+            rcm_old: Some(wit.rcm_old),
+            gd_new: Some((pasta_to_pallas_ark(gd_new_x), pasta_to_pallas_ark(gd_new_y))),
+            pkd_new: Some((
+                pasta_to_pallas_ark(pkd_new_x),
+                pasta_to_pallas_ark(pkd_new_y),
+            )),
+            v_new: Some(wit.v_new),
+            psi_new: Some(pasta_to_pallas_ark(wit.psi_new)),
+            rcm_new: Some(wit.rcm_new),
+            root_pallas: Some(pasta_to_pallas_ark(root_pallas)),
+            blind_0: Some(blind_0),
+            blind_n: Some(blind_n),
+        };
+        Ok((circuit, public_inputs, ivk))
+    }
+}
+
+impl ConstraintSynthesizer<Bn254Fr> for FoldedDepth32ActionGroth16Circuit {
+    fn generate_constraints(self, cs: ConstraintSystemRef<Bn254Fr>) -> Result<(), SynthesisError> {
+        let shape = merkle_step_matrices(self.levels_per_step)?;
+        let k = shape.matrices.num_witness_variables;
+        let m = shape.matrices.num_constraints;
+
+        let alloc_halves = |opt: Option<(Bn254Fr, Bn254Fr)>| -> Result<(FpVar<Bn254Fr>, FpVar<Bn254Fr>), SynthesisError> {
+            let lo = FpVar::new_input(cs.clone(), || {
+                opt.map(|h| h.0).ok_or(SynthesisError::AssignmentMissing)
+            })?;
+            let hi = FpVar::new_input(cs.clone(), || {
+                opt.map(|h| h.1).ok_or(SynthesisError::AssignmentMissing)
+            })?;
+            Ok((lo, hi))
+        };
+
+        // Clear public inputs 1..=13 via FpVar::new_input
+        let (ivk_lo, ivk_hi) = alloc_halves(self.ivk_halves)?;
+        let (nf_lo, nf_hi) = alloc_halves(self.nf_old_halves)?;
+        let (cmx_lo, cmx_hi) = alloc_halves(self.cm_x_new_halves)?;
+        let (anchor_lo, anchor_hi) = alloc_halves(self.anchor_halves)?;
+        let enable_spends = FpVar::new_input(cs.clone(), || {
+            self.enable_spends
+                .map(|b| Bn254Fr::from(u64::from(b)))
+                .ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let enable_outputs = FpVar::new_input(cs.clone(), || {
+            self.enable_outputs
+                .map(|b| Bn254Fr::from(u64::from(b)))
+                .ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let disable_cross_address = FpVar::new_input(cs.clone(), || {
+            self.disable_cross_address
+                .map(|b| Bn254Fr::from(u64::from(b)))
+                .ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let comm_cm_old = FpVar::new_input(cs.clone(), || {
+            self.comm_cm_old.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let comm_root = FpVar::new_input(cs.clone(), || {
+            self.comm_root.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+
+        // Clear public inputs 14..=17 via cs.new_input_variable for zero-overhead Decider LCs
+        let x_norm_vars: [Variable; 4] = [
+            cs.new_input_variable(|| {
+                self.x_norm
+                    .map(|x| x[0])
+                    .ok_or(SynthesisError::AssignmentMissing)
+            })?,
+            cs.new_input_variable(|| {
+                self.x_norm
+                    .map(|x| x[1])
+                    .ok_or(SynthesisError::AssignmentMissing)
+            })?,
+            cs.new_input_variable(|| {
+                self.x_norm
+                    .map(|x| x[2])
+                    .ok_or(SynthesisError::AssignmentMissing)
+            })?,
+            cs.new_input_variable(|| {
+                self.x_norm
+                    .map(|x| x[3])
+                    .ok_or(SynthesisError::AssignmentMissing)
+            })?,
+        ];
+
+        // Committed-slot Decider variables: W_slot[0..k] and E_slot[0..m] allocated as
+        // instance variables (`cs.new_input_variable`) so `circuit_specific_setup` generates
+        // their exact `(β u_j + α v_j + w_j) / γ` bases in `vk.gamma_abc_g1[18..]`.
+        let w_vals = self.w_norm.as_deref();
+        let e_vals = self.e_norm.as_deref();
+        if let Some(w) = w_vals
+            && w.len() != k
+        {
+            return Err(SynthesisError::Unsatisfiable);
+        }
+        if let Some(e) = e_vals
+            && e.len() != m
+        {
+            return Err(SynthesisError::Unsatisfiable);
+        }
+
+        let mut w_vars = Vec::with_capacity(k);
+        for j in 0..k {
+            w_vars.push(cs.new_input_variable(|| {
+                w_vals
+                    .map(|w| w[j])
+                    .ok_or(SynthesisError::AssignmentMissing)
+            })?);
+        }
+        let mut e_vars = Vec::with_capacity(m);
+        for i in 0..m {
+            e_vars.push(cs.new_input_variable(|| {
+                e_vals
+                    .map(|e| e[i])
+                    .ok_or(SynthesisError::AssignmentMissing)
+            })?);
+        }
+        assert_eq!(
+            cs.num_instance_variables(),
+            1 + FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS + k + m
+        );
+
+        // Private Action witnesses (under `δ`)
+        let alloc_pt =
+            |opt: Option<(PallasFpArk, PallasFpArk)>| -> Result<PallasPointVar, SynthesisError> {
+                let pt = PallasPointVar {
+                    x: PallasFpVar::new_witness(cs.clone(), || {
+                        opt.map(|p| p.0).ok_or(SynthesisError::AssignmentMissing)
+                    })?,
+                    y: PallasFpVar::new_witness(cs.clone(), || {
+                        opt.map(|p| p.1).ok_or(SynthesisError::AssignmentMissing)
+                    })?,
+                };
+                pt.enforce_on_pallas()?;
+                Ok(pt)
+            };
+
+        let ak_x = PallasFpVar::new_witness(cs.clone(), || {
+            self.ak_x.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let nk = PallasFpVar::new_witness(cs.clone(), || {
+            self.nk.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let rivk_bits = alloc_pallas_scalar_bits(cs.clone(), self.rivk)?;
+
+        let gd_old = alloc_pt(self.gd_old)?;
+        let pkd_old = alloc_pt(self.pkd_old)?;
+        let v_old_bits = alloc_u64_bits_le(cs.clone(), self.v_old)?;
+        let rho_old = PallasFpVar::new_witness(cs.clone(), || {
+            self.rho_old.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let psi_old = PallasFpVar::new_witness(cs.clone(), || {
+            self.psi_old.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let rcm_old_bits = alloc_pallas_scalar_bits(cs.clone(), self.rcm_old)?;
+
+        let gd_new = alloc_pt(self.gd_new)?;
+        let pkd_new = alloc_pt(self.pkd_new)?;
+        let v_new_bits = alloc_u64_bits_le(cs.clone(), self.v_new)?;
+        let psi_new = PallasFpVar::new_witness(cs.clone(), || {
+            self.psi_new.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let rcm_new_bits = alloc_pallas_scalar_bits(cs.clone(), self.rcm_new)?;
+
+        let root_var = PallasFpVar::new_witness(cs.clone(), || {
+            self.root_pallas.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let blind_0 = FpVar::new_witness(cs.clone(), || {
+            self.blind_0.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+        let blind_n = FpVar::new_witness(cs.clone(), || {
+            self.blind_n.ok_or(SynthesisError::AssignmentMissing)
+        })?;
+
+        // 1. CommitIvk(ak_x, nk, rivk)
+        let ivk_var = ironwood_commit_ivk_var(cs.clone(), &ak_x, &nk, &rivk_bits)?;
+        enforce_pallas_eq_bn254_halves(&ivk_var, &ivk_lo, &ivk_hi)?;
+
+        // 2. NoteCommit_old & private Poseidon binding comm_cm_old
+        let cm_old_var = ironwood_note_commit_var(
+            cs.clone(),
+            &gd_old,
+            &pkd_old,
+            &v_old_bits,
+            &rho_old,
+            &psi_old,
+            &rcm_old_bits,
+        )?;
+        let (cm_old_lo, cm_old_hi) = pallas_var_to_bn254_halves(&cm_old_var.x)?;
+        poseidon_bn254_hash_4_var(&cm_old_lo, &cm_old_hi, &blind_0, &FpVar::zero())?
+            .enforce_equal(&comm_cm_old)?;
+
+        // 3. DeriveNullifier(nk, rho_old, psi_old, cm_old)
+        let nf_old_var =
+            ironwood_derive_nullifier_fast_var(cs.clone(), &nk, &rho_old, &psi_old, &cm_old_var)?;
+        enforce_pallas_eq_bn254_halves(&nf_old_var, &nf_lo, &nf_hi)?;
+
+        // 4. NoteCommit_new(gd_new, pkd_new, v_new, rho_new = nf_old, psi_new, rcm_new)
+        let cm_new_var = ironwood_note_commit_var(
+            cs.clone(),
+            &gd_new,
+            &pkd_new,
+            &v_new_bits,
+            &nf_old_var,
+            &psi_new,
+            &rcm_new_bits,
+        )?;
+        enforce_pallas_eq_bn254_halves(&cm_new_var.x, &cmx_lo, &cmx_hi)?;
+
+        // 5. Private Poseidon binding comm_root & dummy-spend anchor check v_old * (root - anchor) == 0
+        let (root_lo, root_hi) = pallas_var_to_bn254_halves(&root_var)?;
+        poseidon_bn254_hash_4_var(&root_lo, &root_hi, &blind_n, &FpVar::zero())?
+            .enforce_equal(&comm_root)?;
+
+        let bits_to_u64_var = |bits: &[Boolean<Bn254Fr>; 64]| -> FpVar<Bn254Fr> {
+            let mut acc = FpVar::zero();
+            let mut pow = Bn254Fr::one();
+            for b in bits {
+                let b_fp: FpVar<Bn254Fr> = b.clone().into();
+                acc += b_fp * pow;
+                pow.double_in_place();
+            }
+            acc
+        };
+        let v_old_fr = bits_to_u64_var(&v_old_bits);
+        let v_new_fr = bits_to_u64_var(&v_new_bits);
+
+        (&v_old_fr * (&root_lo - &anchor_lo)).enforce_equal(&FpVar::zero())?;
+        (&v_old_fr * (&root_hi - &anchor_hi)).enforce_equal(&FpVar::zero())?;
+        (&v_old_fr * (FpVar::one() - &enable_spends)).enforce_equal(&FpVar::zero())?;
+        (&v_new_fr * (FpVar::one() - &enable_outputs)).enforce_equal(&FpVar::zero())?;
+
+        // 6. Optional NU6.3 cross-address binding
+        let enforce_cond_pallas_eq =
+            |a: &PallasFpVar, b: &PallasFpVar| -> Result<(), SynthesisError> {
+                let na = normalize_pallas_var(a)?;
+                let nb = normalize_pallas_var(b)?;
+                match (na, nb) {
+                    (EmulatedFpVar::Var(va), EmulatedFpVar::Var(vb)) => {
+                        for (la, lb) in va.limbs.iter().zip(vb.limbs.iter()) {
+                            (&disable_cross_address * (la - lb)).enforce_equal(&FpVar::zero())?;
+                        }
+                        Ok(())
+                    }
+                    _ => unreachable!("normalized Pallas variables are Var"),
+                }
+            };
+        enforce_cond_pallas_eq(&gd_old.x, &gd_new.x)?;
+        enforce_cond_pallas_eq(&gd_old.y, &gd_new.y)?;
+        enforce_cond_pallas_eq(&pkd_old.x, &pkd_new.x)?;
+        enforce_cond_pallas_eq(&pkd_old.y, &pkd_new.y)?;
+
+        // 7. LegoGroth16 Committed-Slot Decider: A Z_norm ∘ B Z_norm == C Z_norm + E_norm
+        let map_col = |col: usize| -> Variable {
+            if col == 0 {
+                Variable::One
+            } else if col < 5 {
+                x_norm_vars[col - 1]
+            } else {
+                w_vars[col - 5]
+            }
+        };
+
+        let matrices = &shape.matrices;
+        for (i, &e_var) in e_vars.iter().enumerate() {
+            let row_a = &matrices.a[i];
+            let mut terms_a = Vec::with_capacity(row_a.len());
+            for &(coeff, col) in row_a {
+                terms_a.push((coeff, map_col(col)));
+            }
+            let row_b = &matrices.b[i];
+            let mut terms_b = Vec::with_capacity(row_b.len());
+            for &(coeff, col) in row_b {
+                terms_b.push((coeff, map_col(col)));
+            }
+            let row_c = &matrices.c[i];
+            let mut terms_c = Vec::with_capacity(row_c.len() + 1);
+            for &(coeff, col) in row_c {
+                terms_c.push((coeff, map_col(col)));
+            }
+            terms_c.push((Bn254Fr::one(), e_var));
+
+            cs.enforce_constraint(
+                LinearCombination(terms_a),
+                LinearCombination(terms_b),
+                LinearCombination(terms_c),
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+/// LegoGroth16 verifying key with separated public input bases (`gamma_abc_pub`)
+/// and knowledge-checked committed-witness slot keys for `W_slot` and `E_slot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldedDepth32VerifyingKey {
+    pub alpha_g1: G1Affine,
+    pub beta_g2: G2Affine,
+    pub gamma_g2: G2Affine,
+    pub delta_g2: G2Affine,
+    pub gamma_abc_pub: Vec<G1Affine>,
+    pub gamma_w_g2: G2Affine,
+    pub eta_gamma_w_g2: G2Affine,
+    pub gamma_e_g2: G2Affine,
+    pub eta_gamma_e_g2: G2Affine,
+}
+
+fn check_g1_pt(pt: &G1Affine) -> Result<(), SerializationError> {
+    if !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err(SerializationError::InvalidData);
+    }
+    Ok(())
+}
+
+fn check_g2_pt(pt: &G2Affine) -> Result<(), SerializationError> {
+    if !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err(SerializationError::InvalidData);
+    }
+    Ok(())
+}
+
+impl Valid for FoldedDepth32VerifyingKey {
+    fn check(&self) -> Result<(), SerializationError> {
+        if self.gamma_abc_pub.len() != 1 + FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS {
+            return Err(SerializationError::InvalidData);
+        }
+        check_g1_pt(&self.alpha_g1)?;
+        check_g2_pt(&self.beta_g2)?;
+        check_g2_pt(&self.gamma_g2)?;
+        check_g2_pt(&self.delta_g2)?;
+        for pt in &self.gamma_abc_pub {
+            check_g1_pt(pt)?;
+        }
+        check_g2_pt(&self.gamma_w_g2)?;
+        check_g2_pt(&self.eta_gamma_w_g2)?;
+        check_g2_pt(&self.gamma_e_g2)?;
+        check_g2_pt(&self.eta_gamma_e_g2)?;
+        Ok(())
+    }
+}
+
+impl CanonicalSerialize for FoldedDepth32VerifyingKey {
+    fn serialize_with_mode<W: Write>(
+        &self,
+        mut writer: W,
+        compress: Compress,
+    ) -> Result<(), SerializationError> {
+        self.alpha_g1.serialize_with_mode(&mut writer, compress)?;
+        self.beta_g2.serialize_with_mode(&mut writer, compress)?;
+        self.gamma_g2.serialize_with_mode(&mut writer, compress)?;
+        self.delta_g2.serialize_with_mode(&mut writer, compress)?;
+        self.gamma_abc_pub
+            .serialize_with_mode(&mut writer, compress)?;
+        self.gamma_w_g2.serialize_with_mode(&mut writer, compress)?;
+        self.eta_gamma_w_g2
+            .serialize_with_mode(&mut writer, compress)?;
+        self.gamma_e_g2.serialize_with_mode(&mut writer, compress)?;
+        self.eta_gamma_e_g2
+            .serialize_with_mode(&mut writer, compress)?;
+        Ok(())
+    }
+
+    fn serialized_size(&self, compress: Compress) -> usize {
+        self.alpha_g1.serialized_size(compress)
+            + self.beta_g2.serialized_size(compress)
+            + self.gamma_g2.serialized_size(compress)
+            + self.delta_g2.serialized_size(compress)
+            + self.gamma_abc_pub.serialized_size(compress)
+            + self.gamma_w_g2.serialized_size(compress)
+            + self.eta_gamma_w_g2.serialized_size(compress)
+            + self.gamma_e_g2.serialized_size(compress)
+            + self.eta_gamma_e_g2.serialized_size(compress)
+    }
+}
+
+impl CanonicalDeserialize for FoldedDepth32VerifyingKey {
+    fn deserialize_with_mode<R: Read>(
+        mut reader: R,
+        compress: Compress,
+        validate: Validate,
+    ) -> Result<Self, SerializationError> {
+        let alpha_g1 = G1Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let beta_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let gamma_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let delta_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let gamma_abc_pub = crate::merkle_folding::deserialize_vec_bounded::<G1Affine, _>(
+            &mut reader,
+            compress,
+            validate,
+            256,
+        )?;
+        let gamma_w_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let eta_gamma_w_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let gamma_e_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+        let eta_gamma_e_g2 = G2Affine::deserialize_with_mode(&mut reader, compress, validate)?;
+
+        let out = Self {
+            alpha_g1,
+            beta_g2,
+            gamma_g2,
+            delta_g2,
+            gamma_abc_pub,
+            gamma_w_g2,
+            eta_gamma_w_g2,
+            gamma_e_g2,
+            eta_gamma_e_g2,
+        };
+        if validate == Validate::Yes {
+            out.check()?;
+        }
+        Ok(out)
+    }
+}
+
+/// Complete serialized proof package for a folded depth-32 Ironwood Action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldedDepth32ActionProof {
+    pub levels_per_step: u8,
+    pub action_public: IronwoodActionPublic,
+    pub ivk: pallas::Base,
+    pub disable_cross_address: bool,
+    pub comm_cm_old: Bn254Fr,
+    pub comm_root: Bn254Fr,
+    pub accumulator: FoldedMerkleAccumulator,
+    pub groth16_public_inputs: Vec<Bn254Fr>,
+    pub groth16_proof: Proof<Bn254>,
+    pub groth16_vk: FoldedDepth32VerifyingKey,
+}
+
+fn serialize_pallas_base<W: Write>(v: &pallas::Base, mut w: W) -> Result<(), SerializationError> {
+    let repr = v.to_repr();
+    w.write_all(repr.as_ref())
+        .map_err(|_| SerializationError::IoError(std::io::ErrorKind::WriteZero.into()))
+}
+
+fn deserialize_pallas_base<R: Read>(mut r: R) -> Result<pallas::Base, SerializationError> {
+    let mut bytes = [0u8; 32];
+    r.read_exact(&mut bytes)
+        .map_err(|_| SerializationError::IoError(std::io::ErrorKind::UnexpectedEof.into()))?;
+    Option::<pallas::Base>::from(pallas::Base::from_repr(bytes))
+        .ok_or(SerializationError::InvalidData)
+}
+
+fn serialize_pallas_point<W: Write>(v: &pallas::Point, mut w: W) -> Result<(), SerializationError> {
+    let bytes = v.to_bytes();
+    w.write_all(bytes.as_ref())
+        .map_err(|_| SerializationError::IoError(std::io::ErrorKind::WriteZero.into()))
+}
+
+fn deserialize_pallas_point<R: Read>(mut r: R) -> Result<pallas::Point, SerializationError> {
+    let mut bytes = [0u8; 32];
+    r.read_exact(&mut bytes)
+        .map_err(|_| SerializationError::IoError(std::io::ErrorKind::UnexpectedEof.into()))?;
+    Option::<pallas::Point>::from(pallas::Point::from_bytes(&bytes))
+        .ok_or(SerializationError::InvalidData)
+}
+
+impl Valid for FoldedDepth32ActionProof {
+    fn check(&self) -> Result<(), SerializationError> {
+        validate_levels_per_step(self.levels_per_step as usize)
+            .map_err(|_| SerializationError::InvalidData)?;
+        if self.accumulator.levels_per_step != self.levels_per_step {
+            return Err(SerializationError::InvalidData);
+        }
+        if self.groth16_public_inputs.len() != FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS {
+            return Err(SerializationError::InvalidData);
+        }
+        self.accumulator.check()?;
+        self.groth16_proof.check()?;
+        self.groth16_vk.check()?;
+        Ok(())
+    }
+}
+
+impl CanonicalSerialize for FoldedDepth32ActionProof {
+    fn serialize_with_mode<W: Write>(
+        &self,
+        mut writer: W,
+        compress: Compress,
+    ) -> Result<(), SerializationError> {
+        self.levels_per_step
+            .serialize_with_mode(&mut writer, compress)?;
+        serialize_pallas_base(&self.action_public.rt, &mut writer)?;
+        serialize_pallas_point(&self.action_public.cv_net, &mut writer)?;
+        serialize_pallas_base(&self.action_public.nf_old, &mut writer)?;
+        serialize_pallas_point(&self.action_public.rk, &mut writer)?;
+        serialize_pallas_base(&self.action_public.cm_x, &mut writer)?;
+        self.action_public
+            .enable_spends
+            .serialize_with_mode(&mut writer, compress)?;
+        self.action_public
+            .enable_outputs
+            .serialize_with_mode(&mut writer, compress)?;
+        serialize_pallas_base(&self.ivk, &mut writer)?;
+        self.disable_cross_address
+            .serialize_with_mode(&mut writer, compress)?;
+        self.comm_cm_old
+            .serialize_with_mode(&mut writer, compress)?;
+        self.comm_root.serialize_with_mode(&mut writer, compress)?;
+        self.accumulator
+            .serialize_with_mode(&mut writer, compress)?;
+        self.groth16_public_inputs
+            .serialize_with_mode(&mut writer, compress)?;
+        self.groth16_proof
+            .serialize_with_mode(&mut writer, compress)?;
+        self.groth16_vk.serialize_with_mode(&mut writer, compress)?;
+        Ok(())
+    }
+
+    fn serialized_size(&self, compress: Compress) -> usize {
+        self.levels_per_step.serialized_size(compress)
+            + 5 * 32
+            + self.action_public.enable_spends.serialized_size(compress)
+            + self.action_public.enable_outputs.serialized_size(compress)
+            + 32
+            + self.disable_cross_address.serialized_size(compress)
+            + self.comm_cm_old.serialized_size(compress)
+            + self.comm_root.serialized_size(compress)
+            + self.accumulator.serialized_size(compress)
+            + self.groth16_public_inputs.serialized_size(compress)
+            + self.groth16_proof.serialized_size(compress)
+            + self.groth16_vk.serialized_size(compress)
+    }
+}
+
+impl CanonicalDeserialize for FoldedDepth32ActionProof {
+    fn deserialize_with_mode<R: Read>(
+        mut reader: R,
+        compress: Compress,
+        validate: Validate,
+    ) -> Result<Self, SerializationError> {
+        let levels_per_step = u8::deserialize_with_mode(&mut reader, compress, validate)?;
+        let rt = deserialize_pallas_base(&mut reader)?;
+        let cv_net = deserialize_pallas_point(&mut reader)?;
+        let nf_old = deserialize_pallas_base(&mut reader)?;
+        let rk = deserialize_pallas_point(&mut reader)?;
+        let cm_x = deserialize_pallas_base(&mut reader)?;
+        let enable_spends = bool::deserialize_with_mode(&mut reader, compress, validate)?;
+        let enable_outputs = bool::deserialize_with_mode(&mut reader, compress, validate)?;
+        let ivk = deserialize_pallas_base(&mut reader)?;
+        let disable_cross_address = bool::deserialize_with_mode(&mut reader, compress, validate)?;
+        let comm_cm_old = Bn254Fr::deserialize_with_mode(&mut reader, compress, validate)?;
+        let comm_root = Bn254Fr::deserialize_with_mode(&mut reader, compress, validate)?;
+        let accumulator =
+            FoldedMerkleAccumulator::deserialize_with_mode(&mut reader, compress, validate)?;
+        let groth16_public_inputs = crate::merkle_folding::deserialize_vec_bounded::<Bn254Fr, _>(
+            &mut reader,
+            compress,
+            validate,
+            256,
+        )?;
+        let groth16_proof = Proof::<Bn254>::deserialize_with_mode(&mut reader, compress, validate)?;
+        let groth16_vk =
+            FoldedDepth32VerifyingKey::deserialize_with_mode(&mut reader, compress, validate)?;
+
+        let out = Self {
+            levels_per_step,
+            action_public: IronwoodActionPublic {
+                rt,
+                cv_net,
+                nf_old,
+                rk,
+                cm_x,
+                enable_spends,
+                enable_outputs,
+            },
+            ivk,
+            disable_cross_address,
+            comm_cm_old,
+            comm_root,
+            accumulator,
+            groth16_public_inputs,
+            groth16_proof,
+            groth16_vk,
+        };
+        if validate == Validate::Yes {
+            out.check()?;
+        }
+        Ok(out)
+    }
+}
+
+/// Performance and R1CS constraint metrics for folded depth-32 Orchard Action proving.
+#[derive(Clone, Debug)]
+pub struct FoldedDepth32ActionMetrics {
+    pub levels_per_step: usize,
+    pub num_steps: usize,
+    pub per_step_r1cs_constraints: usize,
+    pub per_step_witness_vars: usize,
+    pub folded_constraints: usize,
+    pub final_groth16_wrap_constraints: usize,
+    pub folding_time: Duration,
+    pub groth16_prove_time: Duration,
+    pub total_prove_time: Duration,
+    pub verify_time: Duration,
+}
+
+struct FoldedGroth16KeyBundle {
+    pk: ProvingKey<Bn254>,
+    vk: FoldedDepth32VerifyingKey,
+    bases: MerkleFoldingBases,
+}
+
+type Groth16KeyPair = Arc<FoldedGroth16KeyBundle>;
+
+fn sample_nonzero_fr<R: RngCore + CryptoRng>(rng: &mut R) -> Bn254Fr {
+    let mut x = Bn254Fr::zero();
+    while x.is_zero() {
+        x = Bn254Fr::rand(rng);
+    }
+    x
+}
+
+fn build_folded_groth16_keys(levels_per_step: usize) -> Result<Groth16KeyPair, SynthesisError> {
+    let shape = merkle_step_matrices(levels_per_step)?;
+    let k = shape.matrices.num_witness_variables;
+    let m = shape.matrices.num_constraints;
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"zcash-praxis/folded-depth32-action-legogroth16-setup/v2");
+    h.update(&(levels_per_step as u64).to_le_bytes());
+    let mut rng = StdRng::from_seed(*h.finalize().as_bytes());
+
+    let (mut pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
+        FoldedDepth32ActionGroth16Circuit::empty_for_setup(levels_per_step),
+        &mut rng,
+    )?;
+
+    let pub_len = 1 + FOLDED_ACTION_NUM_CLEAR_PUBLIC_INPUTS;
+    assert_eq!(
+        vk.gamma_abc_g1.len(),
+        pub_len + k + m,
+        "unexpected gamma_abc_g1 length"
+    );
+
+    // Sample slot separation & knowledge-check toxic waste, discarded immediately on return.
+    let gamma_w_ratio = sample_nonzero_fr(&mut rng);
+    let eta_w = sample_nonzero_fr(&mut rng);
+    let gamma_e_ratio = sample_nonzero_fr(&mut rng);
+    let eta_e = sample_nonzero_fr(&mut rng);
+
+    let gamma_abc_pub = vk.gamma_abc_g1[..pub_len].to_vec();
+
+    let g_w_proj: Vec<G1Projective> = vk.gamma_abc_g1[pub_len..pub_len + k]
+        .par_iter()
+        .map(|pt| pt.into_group() * gamma_w_ratio)
+        .collect();
+    let g_w_slot = G1Projective::normalize_batch(&g_w_proj);
+
+    let g_e_proj: Vec<G1Projective> = vk.gamma_abc_g1[pub_len + k..pub_len + k + m]
+        .par_iter()
+        .map(|pt| pt.into_group() * gamma_e_ratio)
+        .collect();
+    let g_e_slot = G1Projective::normalize_batch(&g_e_proj);
+
+    let g1_gen = G1Projective::from(G1Affine::generator());
+    let h_w_g1 = (g1_gen * eta_w).into_affine();
+    let h_e_g1 = (g1_gen * eta_e).into_affine();
+
+    let gamma_w_inv = gamma_w_ratio
+        .inverse()
+        .ok_or(SynthesisError::UnexpectedIdentity)?;
+    let gamma_e_inv = gamma_e_ratio
+        .inverse()
+        .ok_or(SynthesisError::UnexpectedIdentity)?;
+
+    let gamma_w_g2 = (vk.gamma_g2.into_group() * gamma_w_inv).into_affine();
+    let eta_gamma_w_g2 = (gamma_w_g2.into_group() * eta_w).into_affine();
+    let gamma_e_g2 = (vk.gamma_g2.into_group() * gamma_e_inv).into_affine();
+    let eta_gamma_e_g2 = (gamma_e_g2.into_group() * eta_e).into_affine();
+
+    // Strip raw slot bases from pk.vk so only separated bases exist in memory.
+    pk.vk.gamma_abc_g1 = gamma_abc_pub.clone();
+
+    let lego_vk = FoldedDepth32VerifyingKey {
+        alpha_g1: vk.alpha_g1,
+        beta_g2: vk.beta_g2,
+        gamma_g2: vk.gamma_g2,
+        delta_g2: vk.delta_g2,
+        gamma_abc_pub,
+        gamma_w_g2,
+        eta_gamma_w_g2,
+        gamma_e_g2,
+        eta_gamma_e_g2,
+    };
+
+    let bases = MerkleFoldingBases {
+        levels_per_step,
+        num_witness_vars: k,
+        num_constraints: m,
+        g_w_slot,
+        h_w_g1,
+        g_e_slot,
+        h_e_g1,
+    };
+
+    Ok(Arc::new(FoldedGroth16KeyBundle {
+        pk,
+        vk: lego_vk,
+        bases,
+    }))
+}
+
+fn folded_depth32_groth16_keys(levels_per_step: usize) -> Result<Groth16KeyPair, SynthesisError> {
+    static KEYS_1: OnceLock<Groth16KeyPair> = OnceLock::new();
+    static KEYS_2: OnceLock<Groth16KeyPair> = OnceLock::new();
+    static KEYS_4: OnceLock<Groth16KeyPair> = OnceLock::new();
+
+    match levels_per_step {
+        1 => Ok(Arc::clone(KEYS_1.get_or_init(|| {
+            build_folded_groth16_keys(1).expect("L=1 LegoGroth16 setup")
+        }))),
+        2 => Ok(Arc::clone(KEYS_2.get_or_init(|| {
+            build_folded_groth16_keys(2).expect("L=2 LegoGroth16 setup")
+        }))),
+        4 => Ok(Arc::clone(KEYS_4.get_or_init(|| {
+            build_folded_groth16_keys(4).expect("L=4 LegoGroth16 setup")
+        }))),
+        _ => Err(SynthesisError::Unsatisfiable),
+    }
+}
+
+/// Obtain the canonical [`FoldedDepth32VerifyingKey`] for `levels_per_step ∈ {1, 2, 4}`.
+pub fn folded_depth32_verifying_key(
+    levels_per_step: usize,
+) -> Result<FoldedDepth32VerifyingKey, SynthesisError> {
+    Ok(folded_depth32_groth16_keys(levels_per_step)?.vk.clone())
+}
+
+/// Synthesize and prove an arbitrary [`FoldedDepth32ActionGroth16Circuit`] using the canonical
+/// proving key for adversarial/negative slot-mismatch tests.
+#[doc(hidden)]
+pub fn prove_folded_depth32_raw_circuit_for_test<R: RngCore + CryptoRng>(
+    circuit: FoldedDepth32ActionGroth16Circuit,
+    rng: &mut R,
+) -> Result<Proof<Bn254>, SynthesisError> {
+    let keys = folded_depth32_groth16_keys(circuit.levels_per_step)?;
+    let cs = ConstraintSystem::<Bn254Fr>::new_ref();
+    cs.set_optimization_goal(OptimizationGoal::Constraints);
+    circuit.generate_constraints(cs.clone())?;
+    cs.finalize();
+    if !cs.is_satisfied()? {
+        return Err(SynthesisError::Unsatisfiable);
+    }
+    let matrices = cs.to_matrices().ok_or(SynthesisError::Unsatisfiable)?;
+    let full_assignment = {
+        let borrowed = cs.borrow().unwrap();
+        let mut full = Vec::with_capacity(
+            borrowed.instance_assignment.len() + borrowed.witness_assignment.len(),
+        );
+        full.extend_from_slice(&borrowed.instance_assignment);
+        full.extend_from_slice(&borrowed.witness_assignment);
+        full
+    };
+    drop(cs);
+
+    let r = Bn254Fr::rand(rng);
+    let s = Bn254Fr::rand(rng);
+    Groth16::<Bn254>::create_proof_with_reduction_and_matrices(
+        &keys.pk,
+        r,
+        s,
+        &matrices,
+        matrices.num_instance_variables,
+        matrices.num_constraints,
+        &full_assignment,
+    )
+}
+
+/// Prove a full depth-32 Zcash Ironwood (NU6.3) Action by folding the 32-level Sinsemilla
+/// `MerkleCRH` path (`levels_per_step ∈ {1, 2, 4}`) via Blinded-Chain NIFS + LegoGroth16
+/// committed-witness slots (`W_slot`, `E_slot`).
+pub fn prove_folded_depth32_action_groth16<R: RngCore + CryptoRng>(
+    action_public: &IronwoodActionPublic,
+    wit: &FullIronwoodActionWitness,
+    levels_per_step: usize,
+    disable_cross_address: bool,
+    rng: &mut R,
+) -> Result<(FoldedDepth32ActionProof, FoldedDepth32ActionMetrics), SynthesisError> {
+    let num_steps =
+        validate_levels_per_step(levels_per_step).map_err(|_| SynthesisError::Unsatisfiable)?;
+
+    // Ensure cached LegoGroth16 keys & Merkle step matrices are initialized before timing prove
+    let keys = folded_depth32_groth16_keys(levels_per_step)?;
+
+    let total_t0 = Instant::now();
+
+    // 1. Compute cm_old.x natively to feed Merkle folding
+    let cm_old = note_commit(
+        &wit.gd_old,
+        &wit.pkd_old,
+        wit.v_old,
+        wit.rho_old,
+        wit.psi_old,
+        wit.rcm_old,
+    )
+    .ok_or(SynthesisError::Unsatisfiable)?;
+    let (cm_old_x, _) = affine_coords(&cm_old).ok_or(SynthesisError::Unsatisfiable)?;
+
+    let fold_t0 = Instant::now();
+    let folded = prove_depth32_merkle_folding_with_bases(
+        cm_old_x,
+        &wit.merkle_siblings,
+        &wit.merkle_position_bits,
+        levels_per_step,
+        &keys.bases,
+        rng,
+    )?;
+    let folding_time = fold_t0.elapsed();
+
+    // 2. Synthesize final Action + Committed-Slot Decider circuit once, check satisfaction, and prove
+    let g16_t0 = Instant::now();
+    let (circuit, public_inputs, ivk) = FoldedDepth32ActionGroth16Circuit::from_action_and_folding(
+        action_public,
+        wit,
+        levels_per_step,
+        disable_cross_address,
+        folded.comm_cm_old,
+        folded.comm_root,
+        folded.blind_0,
+        folded.blind_n,
+        folded.root_pallas,
+        folded.decider_witness,
+    )?;
+
+    let cs = ConstraintSystem::<Bn254Fr>::new_ref();
+    cs.set_optimization_goal(OptimizationGoal::Constraints);
+    circuit.generate_constraints(cs.clone())?;
+    cs.finalize();
+    if !cs.is_satisfied()? {
+        return Err(SynthesisError::Unsatisfiable);
+    }
+    let final_groth16_wrap_constraints = cs.num_constraints();
+    let matrices = cs.to_matrices().ok_or(SynthesisError::Unsatisfiable)?;
+    let full_assignment = {
+        let borrowed = cs.borrow().unwrap();
+        let mut full = Vec::with_capacity(
+            borrowed.instance_assignment.len() + borrowed.witness_assignment.len(),
+        );
+        full.extend_from_slice(&borrowed.instance_assignment);
+        full.extend_from_slice(&borrowed.witness_assignment);
+        full
+    };
+    drop(cs);
+
+    let r = Bn254Fr::rand(rng);
+    let s = Bn254Fr::rand(rng);
+    let groth16_proof = Groth16::<Bn254>::create_proof_with_reduction_and_matrices(
+        &keys.pk,
+        r,
+        s,
+        &matrices,
+        matrices.num_instance_variables,
+        matrices.num_constraints,
+        &full_assignment,
+    )?;
+    let groth16_prove_time = g16_t0.elapsed();
+    let total_prove_time = total_t0.elapsed();
+
+    let proof = FoldedDepth32ActionProof {
+        levels_per_step: levels_per_step as u8,
+        action_public: action_public.clone(),
+        ivk,
+        disable_cross_address,
+        comm_cm_old: folded.comm_cm_old,
+        comm_root: folded.comm_root,
+        accumulator: folded.accumulator,
+        groth16_public_inputs: public_inputs,
+        groth16_proof,
+        groth16_vk: keys.vk.clone(),
+    };
+
+    let (verified, verify_time) = verify_folded_depth32_action_groth16_timed(&proof)
+        .map_err(|_| SynthesisError::Unsatisfiable)?;
+    if !verified {
+        return Err(SynthesisError::Unsatisfiable);
+    }
+
+    Ok((
+        proof,
+        FoldedDepth32ActionMetrics {
+            levels_per_step,
+            num_steps,
+            per_step_r1cs_constraints: folded.per_step_constraints,
+            per_step_witness_vars: folded.per_step_witness_vars,
+            folded_constraints: folded.folded_constraints,
+            final_groth16_wrap_constraints,
+            folding_time,
+            groth16_prove_time,
+            total_prove_time,
+            verify_time,
+        },
+    ))
+}
+
+/// Verify a [`FoldedDepth32ActionProof`] (structural/subgroup checks, IVC step chaining,
+/// exact BLAKE3 Fiat-Shamir replay, canonical VK check, and 8-term BN254 LegoGroth16
+/// committed-slot multi-pairing check), returning `(verified, elapsed)`.
+pub fn verify_folded_depth32_action_groth16_timed(
+    proof: &FoldedDepth32ActionProof,
+) -> Result<(bool, Duration), String> {
+    let levels_per_step = validate_levels_per_step(proof.levels_per_step as usize)
+        .map(|_| proof.levels_per_step as usize)?;
+    let keys = folded_depth32_groth16_keys(levels_per_step)
+        .map_err(|e| format!("LegoGroth16 key initialization failed: {e:?}"))?;
+    let expected_vk = &keys.vk;
+
+    let t0 = Instant::now();
+
+    if proof.check().is_err() {
+        return Ok((false, t0.elapsed()));
+    }
+
+    let Ok(verified_folding) =
+        verify_depth32_merkle_folding(&proof.accumulator, proof.comm_cm_old, proof.comm_root)
+    else {
+        return Ok((false, t0.elapsed()));
+    };
+
+    let ivk_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(proof.ivk));
+    let nf_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(proof.action_public.nf_old));
+    let cmx_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(proof.action_public.cm_x));
+    let anchor_h = pallas_ark_to_bn254_halves(pasta_to_pallas_ark(proof.action_public.rt));
+
+    let expected_public_inputs = vec![
+        ivk_h.0,
+        ivk_h.1,
+        nf_h.0,
+        nf_h.1,
+        cmx_h.0,
+        cmx_h.1,
+        anchor_h.0,
+        anchor_h.1,
+        Bn254Fr::from(u64::from(proof.action_public.enable_spends)),
+        Bn254Fr::from(u64::from(proof.action_public.enable_outputs)),
+        Bn254Fr::from(u64::from(proof.disable_cross_address)),
+        proof.comm_cm_old,
+        proof.comm_root,
+        verified_folding.x_norm[0],
+        verified_folding.x_norm[1],
+        verified_folding.x_norm[2],
+        verified_folding.x_norm[3],
+    ];
+    if proof.groth16_public_inputs != expected_public_inputs {
+        return Ok((false, t0.elapsed()));
+    }
+    if &proof.groth16_vk != expected_vk {
+        return Ok((false, t0.elapsed()));
+    }
+
+    let mut ic_pub = expected_vk.gamma_abc_pub[0].into_group();
+    for (val, base) in expected_public_inputs
+        .iter()
+        .zip(expected_vk.gamma_abc_pub.iter().skip(1))
+    {
+        ic_pub += base.mul_bigint(val.into_bigint());
+    }
+    let ic_pub_affine = ic_pub.into_affine();
+
+    let neg_alpha = (-expected_vk.alpha_g1.into_group()).into_affine();
+    let neg_ic_pub = (-ic_pub_affine.into_group()).into_affine();
+    let neg_comm_w = (-verified_folding.comm_w_norm.into_group()).into_affine();
+    let neg_comm_e = (-verified_folding.comm_e_norm.into_group()).into_affine();
+    let neg_c = (-proof.groth16_proof.c.into_group()).into_affine();
+
+    let pairing_out = Bn254::multi_pairing(
+        [
+            proof.groth16_proof.a,
+            neg_alpha,
+            neg_ic_pub,
+            neg_comm_w,
+            proof.accumulator.r_w_pt,
+            neg_comm_e,
+            proof.accumulator.r_e_pt,
+            neg_c,
+        ],
+        [
+            proof.groth16_proof.b,
+            expected_vk.beta_g2,
+            expected_vk.gamma_g2,
+            expected_vk.gamma_w_g2,
+            expected_vk.eta_gamma_w_g2,
+            expected_vk.gamma_e_g2,
+            expected_vk.eta_gamma_e_g2,
+            expected_vk.delta_g2,
+        ],
+    );
+    let ok = pairing_out.is_zero();
+
+    Ok((ok, t0.elapsed()))
+}
+
+/// Verify a [`FoldedDepth32ActionProof`] end-to-end.
+pub fn verify_folded_depth32_action_groth16(
+    proof: &FoldedDepth32ActionProof,
+) -> Result<bool, String> {
+    verify_folded_depth32_action_groth16_timed(proof).map(|(ok, _)| ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::groth16_fused::compile_fused_groth16_pairing_verifier;
     use crate::sinsemilla::compute_merkle_root;
     use crate::types::MERKLE_DEPTH;
-    use ark_ff::One;
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]

@@ -112,13 +112,25 @@ pub struct ZcashRpcOrchardBundle {
 
 fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
     let trimmed = s.strip_prefix("0x").unwrap_or(s);
-    if trimmed.len() != 64 {
-        return Err(format!("expected 64 hex chars, got {}", trimmed.len()));
+    if !trimmed.is_ascii() || trimmed.len() != 64 {
+        return Err(format!(
+            "expected 64 ASCII hex chars, got {} bytes",
+            trimmed.len()
+        ));
     }
     let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&trimmed[2 * i..2 * i + 2], 16)
-            .map_err(|e| format!("invalid hex byte at {i}: {e}"))?;
+    for (i, (slot, chunk)) in out
+        .iter_mut()
+        .zip(trimmed.as_bytes().chunks_exact(2))
+        .enumerate()
+    {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
+        if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex byte at {i}: '{pair}'"));
+        }
+        *slot =
+            u8::from_str_radix(pair, 16).map_err(|e| format!("invalid hex byte at {i}: {e}"))?;
     }
     Ok(out)
 }
@@ -203,5 +215,30 @@ mod tests {
         let parsed_bundle: ZcashRpcOrchardBundle = serde_json::from_str(&json).unwrap();
         let decoded = IronwoodActionPublic::from_zcash_rpc_bundle(&parsed_bundle, 0).unwrap();
         assert_eq!(decoded, orig);
+    }
+
+    #[test]
+    fn from_zcash_rpc_bundle_rejects_non_ascii_utf8_cleanly() {
+        let wit = FullIronwoodActionWitness::sample(4243, 120_000_000, 45_000_000, true);
+        let orig = wit.derive_public(true, true).unwrap();
+        let base_bundle = orig.to_zcash_rpc_bundle();
+        let bad64 = format!("0é{}", "0".repeat(61));
+        assert_eq!(bad64.len(), 64);
+
+        for field in ["anchor", "cv", "nullifier", "rk", "cmx"] {
+            let mut b = base_bundle.clone();
+            match field {
+                "anchor" => b.anchor = bad64.clone(),
+                "cv" => b.actions[0].cv = bad64.clone(),
+                "nullifier" => b.actions[0].nullifier = bad64.clone(),
+                "rk" => b.actions[0].rk = bad64.clone(),
+                "cmx" => b.actions[0].cmx = bad64.clone(),
+                _ => unreachable!(),
+            }
+            assert!(
+                IronwoodActionPublic::from_zcash_rpc_bundle(&b, 0).is_err(),
+                "expected Err for non-ASCII UTF-8 in {field}"
+            );
+        }
     }
 }

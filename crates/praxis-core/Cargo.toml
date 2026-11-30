@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Praxis practical witness encryption core algebra, QAP, and BN254 pairing backend aligned with psivesely/praxis-lean"
 
+[features]
+default = []
+gpu = ["dep:bytemuck", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
 [dependencies]
 ark-bn254.workspace = true
 ark-ec = { workspace = true, features = ["parallel"] }
@@ -13,10 +17,16 @@ ark-poly = { workspace = true, features = ["parallel"] }
 ark-serialize.workspace = true
 ark-std.workspace = true
 blake3 = { workspace = true, features = ["rayon"] }
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+objc2-metal = { version = "0.3.2", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

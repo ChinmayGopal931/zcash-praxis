@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::io::{self, Cursor, Write};
 
 use ark_bn254::{Bn254, Fq2, Fq12, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
-use ark_ec::{AffineRepr, CurveGroup, PrimeGroup, pairing::PairingOutput, short_weierstrass::SWCurveConfig};
+use ark_ec::{
+    AffineRepr, CurveGroup, PrimeGroup, pairing::PairingOutput, short_weierstrass::SWCurveConfig,
+};
 use ark_ff::{Field, One, PrimeField, UniformRand, Zero, batch_inversion};
 use ark_poly::{
     DenseUVPolynomial, EvaluationDomain, Polynomial, Radix2EvaluationDomain,
@@ -60,8 +62,7 @@ fn p_arch_a() -> Params {
 }
 
 fn p_large_d() -> Params {
-    Params::for_bn254_circuit(32768, 256, 512, 16, 4, 2, 4, 8, 8, 5)
-        .expect("large D params valid")
+    Params::for_bn254_circuit(32768, 256, 512, 16, 4, 2, 4, 8, 8, 5).expect("large D params valid")
 }
 
 fn p_high_n_stream() -> Params {
@@ -374,10 +375,12 @@ fn t1_f01_1_ark_ec_parallel_batch_encode_and_multi_pairing() {
 fn t1_f01_2_ark_ff_parallel_batch_inversion_and_asm_parity() {
     let mut rng = StdRng::seed_from_u64(0xF01_0002);
     let orig: Vec<Fr> = (0..10_000)
-        .map(|_| loop {
-            let v = Fr::rand(&mut rng);
-            if !v.is_zero() {
-                break v;
+        .map(|_| {
+            loop {
+                let v = Fr::rand(&mut rng);
+                if !v.is_zero() {
+                    break v;
+                }
             }
         })
         .collect();
@@ -401,12 +404,10 @@ fn t1_f01_2_ark_ff_parallel_batch_inversion_and_asm_parity() {
 #[test]
 fn t1_f01_3_ark_poly_parallel_fft_polynomial_multiply() {
     let mut rng = StdRng::seed_from_u64(0xF01_0003);
-    let a = DensePolynomial::from_coefficients_vec(
-        (0..=8192).map(|_| Fr::rand(&mut rng)).collect(),
-    );
-    let b = DensePolynomial::from_coefficients_vec(
-        (0..=8192).map(|_| Fr::rand(&mut rng)).collect(),
-    );
+    let a =
+        DensePolynomial::from_coefficients_vec((0..=8192).map(|_| Fr::rand(&mut rng)).collect());
+    let b =
+        DensePolynomial::from_coefficients_vec((0..=8192).map(|_| Fr::rand(&mut rng)).collect());
     let prod = &a * &b;
 
     let domain = Radix2EvaluationDomain::<Fr>::new(16384).unwrap();
@@ -414,7 +415,11 @@ fn t1_f01_3_ark_poly_parallel_fft_polynomial_multiply() {
     let mut eval_b = b.coeffs.clone();
     domain.fft_in_place(&mut eval_a);
     domain.fft_in_place(&mut eval_b);
-    let mut eval_p: Vec<Fr> = eval_a.iter().zip(eval_b.iter()).map(|(x, y)| *x * *y).collect();
+    let mut eval_p: Vec<Fr> = eval_a
+        .iter()
+        .zip(eval_b.iter())
+        .map(|(x, y)| *x * *y)
+        .collect();
     domain.ifft_in_place(&mut eval_p);
     // prod degree is 16384 so wrap-around at X^16384 adds prod.coeffs[16384] into eval_p[0]:
     assert_eq!(eval_p[0], prod.coeffs[0] + prod.coeffs[16384]);
@@ -425,7 +430,11 @@ fn t1_f01_3_ark_poly_parallel_fft_polynomial_multiply() {
     let mut full_b = b.coeffs.clone();
     domain_full.fft_in_place(&mut full_a);
     domain_full.fft_in_place(&mut full_b);
-    let mut full_p: Vec<Fr> = full_a.iter().zip(full_b.iter()).map(|(x, y)| *x * *y).collect();
+    let mut full_p: Vec<Fr> = full_a
+        .iter()
+        .zip(full_b.iter())
+        .map(|(x, y)| *x * *y)
+        .collect();
     domain_full.ifft_in_place(&mut full_p);
     assert_eq!(full_p[..prod.coeffs.len()], prod.coeffs[..]);
     assert!(full_p[prod.coeffs.len()..].iter().all(|c| c.is_zero()));
@@ -582,8 +591,15 @@ fn t1_f02_5_end_to_end_decrypt_streaming_kangaroo_med() {
     let mut rng = StdRng::seed_from_u64(0xF02_5555);
     let msg: Msg = *b"kangaroo-med-streaming-decrypt!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -622,8 +638,8 @@ fn t1_f03_2_gt_u64_tag_serialization_roundtrip_invariance() {
         let s = Fr::rand(&mut rng);
         let elem = Bn254Groups::enc_t(s);
         let bytes = Bn254Groups::serialize_gt(&elem);
-        let fq12 = <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(&bytes[..])
-            .unwrap();
+        let fq12 =
+            <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(&bytes[..]).unwrap();
         let restored = ark_ec::pairing::PairingOutput::<Bn254>(fq12);
         assert_eq!(
             Bn254Groups::gt_u64_tag(&elem),
@@ -637,12 +653,19 @@ fn t1_f03_3_exp_groups_gt_u64_tag_distinctness_and_invariance() {
     let mut seen = HashSet::with_capacity(1024);
     for k in 0..1024u64 {
         let e1 = ExpGroups::enc_t(Fr::from(k));
-        let e2 = ExpGroups::gt_add(&ExpGroups::enc_t(Fr::from(k / 2)), &ExpGroups::enc_t(Fr::from(k - k / 2)));
+        let e2 = ExpGroups::gt_add(
+            &ExpGroups::enc_t(Fr::from(k / 2)),
+            &ExpGroups::enc_t(Fr::from(k - k / 2)),
+        );
         let t = ExpGroups::gt_u64_tag(&e1);
         assert_eq!(t, ExpGroups::gt_u64_tag(&e2));
         seen.insert(t);
     }
-    assert!(seen.len() >= 1020, "expected >= 1020 distinct tags, got {}", seen.len());
+    assert!(
+        seen.len() >= 1020,
+        "expected >= 1020 distinct tags, got {}",
+        seen.len()
+    );
 }
 
 #[test]
@@ -660,7 +683,11 @@ fn t1_f03_4_bn254_gt_u64_tag_low_bit_distribution() {
             any_nonzero = true;
         }
     }
-    assert!(buckets.len() >= 400, "low 10 bits span {} buckets", buckets.len());
+    assert!(
+        buckets.len() >= 400,
+        "low 10 bits span {} buckets",
+        buckets.len()
+    );
     assert!(any_zero_dp && any_nonzero);
 }
 
@@ -673,8 +700,14 @@ fn t1_f03_5_kangaroo_jump_consistency_both_backends() {
         let t = ((rng.next_u64() % 400_001) as i128) - 200_000;
         let tgt_e = ExpGroups::gt_scalar_mul(&base_e, i128_to_fr(t));
         let tgt_b = Bn254Groups::gt_scalar_mul(&base_b, i128_to_fr(t));
-        assert_eq!(find_t_kangaroo::<ExpGroups>(&tgt_e, &base_e, 200_000), Some(t));
-        assert_eq!(find_t_kangaroo::<Bn254Groups>(&tgt_b, &base_b, 200_000), Some(t));
+        assert_eq!(
+            find_t_kangaroo::<ExpGroups>(&tgt_e, &base_e, 200_000),
+            Some(t)
+        );
+        assert_eq!(
+            find_t_kangaroo::<Bn254Groups>(&tgt_b, &base_b, 200_000),
+            Some(t)
+        );
     }
 }
 
@@ -745,10 +778,7 @@ fn t1_f04_2_crafted_positive_tail_coins_triggers_stage2() {
     let mut coins = Coins::sample_valid_sparse(&pp, &mut rng);
     coins.search = SearchSample {
         w0: p.g - 1,
-        w: bits
-            .iter()
-            .map(|&b| if b { p.g - 1 } else { 0 })
-            .collect(),
+        w: bits.iter().map(|&b| if b { p.g - 1 } else { 0 }).collect(),
     };
     let r_int = coins.search.r_int(&p);
     let rx: i128 = r_int
@@ -797,10 +827,7 @@ fn t1_f04_3_crafted_negative_tail_coins_triggers_stage2_both_paths() {
     let mut coins = Coins::sample_valid_sparse(&pp_sparse, &mut rng);
     coins.search = SearchSample {
         w0: 0,
-        w: bits
-            .iter()
-            .map(|&b| if b { 0 } else { p.g - 1 })
-            .collect(),
+        w: bits.iter().map(|&b| if b { 0 } else { p.g - 1 }).collect(),
     };
     let r_int = coins.search.r_int(&p);
     let rx: i128 = r_int
@@ -821,10 +848,9 @@ fn t1_f04_3_crafted_negative_tail_coins_triggers_stage2_both_paths() {
         &coins,
     )
     .unwrap();
-    let rec_exp =
-        decrypt::<ExpGroups, _, _>(&pp_dense, &Blake3FormOracle, &Blake3Kdf, &ct_exp, &w)
-            .unwrap()
-            .unwrap();
+    let rec_exp = decrypt::<ExpGroups, _, _>(&pp_dense, &Blake3FormOracle, &Blake3Kdf, &ct_exp, &w)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec_exp, msg);
 
     let mut wire = Vec::new();
@@ -874,7 +900,13 @@ fn t1_f04_4_exact_zero_t_hit_in_stage1() {
 
     let base = Bn254Groups::enc_t(Fr::from(19u64));
     assert_eq!(
-        find_t_auto_windowed::<Bn254Groups>(&Bn254Groups::gt_zero(), &base, p.n_vars, p.g, p.t_bound),
+        find_t_auto_windowed::<Bn254Groups>(
+            &Bn254Groups::gt_zero(),
+            &base,
+            p.n_vars,
+            p.g,
+            p.t_bound
+        ),
         Some(0)
     );
 
@@ -919,8 +951,15 @@ fn t1_f04_5_stage1_and_stage2_miss_returns_none_cleanly() {
     let mut rng = StdRng::seed_from_u64(0xF04_5555);
     let msg: Msg = *b"tamper-gt-miss-cleanly-message!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let bad_gt = Bn254Groups::enc_t(Fr::from(9_999_999_999u64));
     let mut gt_bytes = Vec::new();
     bad_gt.0.serialize_compressed(&mut gt_bytes).unwrap();
@@ -1025,9 +1064,10 @@ fn t1_f05_2_blake3_streaming_z_of_matches_expand_form_vecs() {
         )
         .unwrap();
         let ct = read_ciphertext_bn254(&mut Cursor::new(&wire), &p).unwrap();
-        let dec_buf = decrypt::<Bn254Groups, _, _>(&pp_dense, &Blake3FormOracle, &Blake3Kdf, &ct, &w_bool)
-            .unwrap()
-            .unwrap();
+        let dec_buf =
+            decrypt::<Bn254Groups, _, _>(&pp_dense, &Blake3FormOracle, &Blake3Kdf, &ct, &w_bool)
+                .unwrap()
+                .unwrap();
         let dec_stream = decrypt_streaming_bn254(
             &mut Cursor::new(&wire),
             &pp_sparse,
@@ -1058,8 +1098,9 @@ fn t1_f05_3_custom_form_oracle_default_fallback_parity() {
     let coins = Coins::sample_valid_sparse(&pp_sparse, &mut rng);
     let msg: Msg = *b"custom-form-oracle-fallback-msg!";
 
-    let ct = encrypt_with_coins::<Bn254Groups, _, _>(&pp_dense, &oracle, &Blake3Kdf, &msg, seed, &coins)
-        .unwrap();
+    let ct =
+        encrypt_with_coins::<Bn254Groups, _, _>(&pp_dense, &oracle, &Blake3Kdf, &msg, seed, &coins)
+            .unwrap();
     let mut buf_wire = Vec::new();
     write_ciphertext_bn254(&mut buf_wire, &p, &ct).unwrap();
 
@@ -1076,9 +1117,15 @@ fn t1_f05_3_custom_form_oracle_default_fallback_parity() {
     .unwrap();
     assert_eq!(stream_wire, buf_wire);
 
-    let dec = decrypt_streaming_bn254(&mut Cursor::new(&stream_wire), &pp_sparse, &oracle, &Blake3Kdf, &w)
-        .unwrap()
-        .unwrap();
+    let dec = decrypt_streaming_bn254(
+        &mut Cursor::new(&stream_wire),
+        &pp_sparse,
+        &oracle,
+        &Blake3Kdf,
+        &w,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(dec, msg);
 }
 
@@ -1379,8 +1426,15 @@ fn t1_f08_1_streaming_decrypt_matches_buffered_read_ciphertext() {
     let mut rng = StdRng::seed_from_u64(0xF08_0001);
     let msg: Msg = *b"streaming-vs-buffered-decrypt-!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp_sparse, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp_sparse,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let dec_stream = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
@@ -1409,8 +1463,15 @@ fn t1_f08_2_arch_a_multi_chunk_msm_decrypt() {
     let mut rng = StdRng::seed_from_u64(0xF08_2222);
     let msg: Msg = *b"arch-a-multi-chunk-msm-decrypt!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -1440,8 +1501,15 @@ fn t1_f08_3_dense_vs_sparse_witness_hamming_weights() {
         let mut rng = StdRng::seed_from_u64(0xF08_3300 + idx);
         let msg: Msg = [0x10 + idx as u8; 32];
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         let rec = decrypt_streaming_bn254(
             &mut Cursor::new(&wire),
             &pp,
@@ -1484,8 +1552,15 @@ fn t1_f08_4_non_trivial_hk_ho_r_across_all_mq_wr_chunks() {
     let mut rng = StdRng::seed_from_u64(0xF08_4444);
     let msg: Msg = *b"multi-chunk-hk-ho-r-arch-a-test!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -1507,8 +1582,15 @@ fn t1_f08_5_multi_vs_single_thread_msm_decrypt_equivalence() {
     let mut rng = StdRng::seed_from_u64(0xF08_5555);
     let msg: Msg = *b"mt-vs-1t-msm-decrypt-equiv-test!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let dec_mt = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
@@ -1614,8 +1696,15 @@ fn t1_f09_3_zero_r_polynomial_skips_rp_multipliers() {
         let mut rng = StdRng::seed_from_u64(0xF09_0003);
         let msg: Msg = *b"zero-r-poly-skips-rp-cleanly-!!!";
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         let rec = decrypt_streaming_bn254(
             &mut Cursor::new(&wire),
             &pp,
@@ -1638,8 +1727,15 @@ fn t1_f09_4_exact_stream_consumption_cursor_position() {
         let mut rng = StdRng::seed_from_u64(0xF09_4444);
         let msg: Msg = *b"exact-cursor-position-check-msg!";
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         assert_eq!(wire.len(), wire_byte_len(&p));
 
         let mut cursor = Cursor::new(wire.as_slice());
@@ -1659,7 +1755,15 @@ fn t1_f09_5_trailing_bytes_after_gt_untouched() {
     let mut rng = StdRng::seed_from_u64(0xF09_0005);
     let msg: Msg = *b"trailing-bytes-after-gt-msg-1234";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let exact_len = wire.len();
     wire.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
 
@@ -1682,8 +1786,15 @@ fn t1_f10_1_valid_zcpx_passes_batched_g2_subgroup_checks() {
         let mut rng = StdRng::seed_from_u64(0xF10_1111);
         let msg: Msg = *b"valid-zcpx-g2-subgroup-check-ok!";
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         let rec = decrypt_streaming_bn254(
             &mut Cursor::new(&wire),
             &pp,
@@ -1708,12 +1819,20 @@ fn t1_f10_2_mixed_add_equivalence_streaming_vs_buffered() {
         let mut rng = StdRng::seed_from_u64(0xF10_2222);
         let msg: Msg = *b"mixed-add-streaming-vs-buffered!";
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp_sparse, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp_sparse,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         let ct = read_ciphertext_bn254(&mut Cursor::new(&wire), &p).unwrap();
-        let dec_buf = decrypt::<Bn254Groups, _, _>(&pp_dense, &Blake3FormOracle, &Blake3Kdf, &ct, &w)
-            .unwrap()
-            .unwrap();
+        let dec_buf =
+            decrypt::<Bn254Groups, _, _>(&pp_dense, &Blake3FormOracle, &Blake3Kdf, &ct, &w)
+                .unwrap()
+                .unwrap();
         let dec_str = decrypt_streaming_bn254(
             &mut Cursor::new(&wire),
             &pp_sparse,
@@ -1770,7 +1889,15 @@ fn t1_f10_4_alpha_sector_independent_g2_validation() {
     let mut rng = StdRng::seed_from_u64(0xF10_0004);
     let msg: Msg = *b"alpha-sector-g2-validation-test!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let bad_q = wrong_subgroup_g2_point();
     let leg0 = leg_list(&p)[0];
@@ -1918,14 +2045,24 @@ fn t1_f11_1_lam_psi_consistency_vs_eval_lambda_comb() {
         let mut rng = StdRng::seed_from_u64(0xF11_1111);
         let msg: Msg = *b"pre-normalized-g1-consistency-!!";
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp_sparse, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp_sparse,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         let ct = read_ciphertext_bn254(&mut Cursor::new(&wire), &p).unwrap();
 
         let beta = p.beta_fr().unwrap();
         let weights =
             HonestWeights::compute_streaming(&p, beta, &Blake3FormOracle, &ct.header.seed, &w);
-        let quot = pp_dense.qap.honest_quot(&p, &pp_dense.relation, &w).unwrap();
+        let quot = pp_dense
+            .qap
+            .honest_quot(&p, &pp_dense.relation, &w)
+            .unwrap();
         let (_, tie_quot) = honest_tie_scalars(&p, beta, &weights);
         let cross_scalars = honest_cross_scalars(&p, beta, &weights);
         let lam0 = eval_lambda_comb::<Bn254Groups>(
@@ -2002,8 +2139,14 @@ fn t1_f11_3_multi_pairing_g1_affine_empty_and_single() {
 
 #[test]
 fn t1_f11_4_multi_pairing_non_normalized_projective_inputs() {
-    let a1 = Bn254Groups::g1_add(&Bn254Groups::enc1(Fr::from(3u64)), &Bn254Groups::enc1(Fr::from(5u64)));
-    let b1 = Bn254Groups::g2_add(&Bn254Groups::enc2(Fr::from(7u64)), &Bn254Groups::enc2(Fr::from(11u64)));
+    let a1 = Bn254Groups::g1_add(
+        &Bn254Groups::enc1(Fr::from(3u64)),
+        &Bn254Groups::enc1(Fr::from(5u64)),
+    );
+    let b1 = Bn254Groups::g2_add(
+        &Bn254Groups::enc2(Fr::from(7u64)),
+        &Bn254Groups::enc2(Fr::from(11u64)),
+    );
     assert_eq!(
         Bn254Groups::multi_pairing(&[a1], &[b1]),
         Bn254Groups::enc_t(Fr::from(8u64 * 18u64))
@@ -2025,8 +2168,15 @@ fn t1_f11_5_repeated_streaming_decrypt_across_seeds_arch_a() {
         let mut rng = StdRng::seed_from_u64(0xF115_0000 + s);
         let msg: Msg = [0xA0 + s as u8; 32];
         let mut wire = Vec::new();
-        encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-            .unwrap();
+        encrypt_streaming_bn254(
+            &mut wire,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            &mut rng,
+        )
+        .unwrap();
         let rec = decrypt_streaming_bn254(
             &mut Cursor::new(&wire),
             &pp,
@@ -2242,7 +2392,15 @@ fn t1_f13_4_streaming_to_counting_sink_no_full_buffer() {
     let mut rng = StdRng::seed_from_u64(0xF13_4444);
     let msg: Msg = *b"counting-sink-arch-a-no-buffer!!";
     let mut sink = CountingSink::default();
-    encrypt_streaming_bn254(&mut sink, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut sink,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     assert_eq!(sink.bytes, wire_byte_len(&p));
     assert!(sink.chunks > 1);
 }
@@ -2257,7 +2415,15 @@ fn t1_f13_5_arch_a_streaming_encrypt_and_decrypt_roundtrip() {
     let mut rng = StdRng::seed_from_u64(0xF13_5555);
     let msg: Msg = *b"arch-a-8-76-mib-roundtrip-test!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     assert_eq!(wire.len(), wire_byte_len(&p));
 
     let rec = decrypt_streaming_bn254(
@@ -2354,13 +2520,13 @@ fn t1_f14_4_deterministic_replay_hash_invariance() {
 
     let mut h1 = blake3::Hasher::new();
     let mut r1 = StdRng::seed_from_u64(0xF14_4444);
-    let hdr1 =
-        encrypt_streaming_bn254(&mut h1, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut r1).unwrap();
+    let hdr1 = encrypt_streaming_bn254(&mut h1, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut r1)
+        .unwrap();
 
     let mut h2 = blake3::Hasher::new();
     let mut r2 = StdRng::seed_from_u64(0xF14_4444);
-    let hdr2 =
-        encrypt_streaming_bn254(&mut h2, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut r2).unwrap();
+    let hdr2 = encrypt_streaming_bn254(&mut h2, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut r2)
+        .unwrap();
 
     assert_eq!(hdr1, hdr2);
     assert_eq!(h1.finalize(), h2.finalize());
@@ -2442,8 +2608,15 @@ fn t2_f01_3_nested_rayon_pool_encrypt_decrypt_no_deadlock() {
             let mut rng = StdRng::seed_from_u64(0x2F01_0003 + idx);
             let msg: Msg = [0x30 + idx as u8; 32];
             let mut wire = Vec::new();
-            encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng)
-                .unwrap();
+            encrypt_streaming_bn254(
+                &mut wire,
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &msg,
+                &mut rng,
+            )
+            .unwrap();
             let rec = decrypt_streaming_bn254(
                 &mut Cursor::new(&wire),
                 &pp,
@@ -2604,7 +2777,11 @@ fn t2_f03_4_gt_u64_tag_distinct_for_x_and_neg_x() {
         assert_eq!(Bn254Groups::gt_u64_tag(&x), Bn254Groups::gt_u64_tag(&nx));
         tags.insert(Bn254Groups::gt_u64_tag(&x));
     }
-    assert_eq!(tags.len(), 256, "all 256 distinct enc_t(k) must have distinct tags");
+    assert_eq!(
+        tags.len(),
+        256,
+        "all 256 distinct enc_t(k) must have distinct tags"
+    );
 
     // Verify DpKey exact Eq distinguishes +k from -k during discrete-log search
     let base = Bn254Groups::enc_t(Fr::one());
@@ -2710,7 +2887,15 @@ fn t2_f04_3_minimal_odd_grid_width_g_equals_1() {
     let mut rng = StdRng::seed_from_u64(0x2F04_3333);
     let msg: Msg = *b"minimal-grid-width-g-equals-1-!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -2745,7 +2930,15 @@ fn t2_f04_5_tampered_gt_bit_flip_fails_cleanly() {
     let mut rng = StdRng::seed_from_u64(0x2F04_5555);
     let msg: Msg = *b"tampered-gt-bit-flip-clean-fail!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     // Flip 1 bit in GT (either invalid Fq12 bytes -> Err(DecryptionError) or wrong GT -> Ok(None))
     let gt_off = wire.len() - BN254_GT_COMPRESSED_BYTES;
@@ -2922,7 +3115,13 @@ fn t2_f05_4_non_boolean_witness_rejected_even_if_gate_satisfied() {
     // Gate 0: x1 = 2 (satisfied by x = [1, 2, 0, 0, 0], which is NOT Boolean!)
     let mut rel = Relation::new(p.n_vars, p.gates_max);
     rel.gates[0].linear = vec![(1, Fr::one()), (0, -Fr::from(2u64))];
-    let non_bool = vec![Fr::one(), Fr::from(2u64), Fr::zero(), Fr::zero(), Fr::zero()];
+    let non_bool = vec![
+        Fr::one(),
+        Fr::from(2u64),
+        Fr::zero(),
+        Fr::zero(),
+        Fr::zero(),
+    ];
     assert!(rel.gates[0].eval_residual(&non_bool).is_zero());
     assert!(!rel.is_witness(&non_bool));
 
@@ -3271,14 +3470,28 @@ fn t2_f08_2_corrupt_magic_version_params_fingerprint_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F08_0002);
     let msg: Msg = *b"corrupt-header-fields-rejected!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     // Corrupt magic
     let mut m_bad = wire.clone();
     m_bad[0] ^= 0xFF;
     assert!(matches!(
-        decrypt_streaming_bn254(&mut Cursor::new(&m_bad), &pp, &Blake3FormOracle, &Blake3Kdf, &w)
-            .unwrap_err(),
+        decrypt_streaming_bn254(
+            &mut Cursor::new(&m_bad),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &w
+        )
+        .unwrap_err(),
         PraxisError::DecryptionError(_)
     ));
 
@@ -3286,8 +3499,14 @@ fn t2_f08_2_corrupt_magic_version_params_fingerprint_rejected() {
     let mut v_bad = wire.clone();
     v_bad[4..6].copy_from_slice(&2u16.to_le_bytes());
     assert!(matches!(
-        decrypt_streaming_bn254(&mut Cursor::new(&v_bad), &pp, &Blake3FormOracle, &Blake3Kdf, &w)
-            .unwrap_err(),
+        decrypt_streaming_bn254(
+            &mut Cursor::new(&v_bad),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &w
+        )
+        .unwrap_err(),
         PraxisError::DecryptionError(_)
     ));
 
@@ -3295,8 +3514,14 @@ fn t2_f08_2_corrupt_magic_version_params_fingerprint_rejected() {
     let mut f_bad = wire;
     f_bad[6] ^= 0x01;
     assert!(matches!(
-        decrypt_streaming_bn254(&mut Cursor::new(&f_bad), &pp, &Blake3FormOracle, &Blake3Kdf, &w)
-            .unwrap_err(),
+        decrypt_streaming_bn254(
+            &mut Cursor::new(&f_bad),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &w
+        )
+        .unwrap_err(),
         PraxisError::DecryptionError(_)
     ));
 }
@@ -3309,7 +3534,15 @@ fn t2_f08_3_truncated_stream_at_5_offsets_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F08_0003);
     let msg: Msg = *b"truncated-stream-5-offsets-test!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let n_cols = p.n_vars + 1;
     let g1_start = WIRE_HEADER_BYTES;
@@ -3324,7 +3557,13 @@ fn t2_f08_3_truncated_stream_at_5_offsets_rejected() {
     );
     let gt_off = wire.len() - BN254_GT_COMPRESSED_BYTES;
 
-    for trunc in [50usize, g1_start + 16, qp_off + 10, qb_off + 32, gt_off + 100] {
+    for trunc in [
+        50usize,
+        g1_start + 16,
+        qp_off + 10,
+        qb_off + 32,
+        gt_off + 100,
+    ] {
         let err = decrypt_streaming_bn254(
             &mut Cursor::new(&wire[..trunc]),
             &pp,
@@ -3349,7 +3588,15 @@ fn t2_f08_4_bit_flip_in_qp_and_rp_never_recovers_msg() {
     let mut rng = StdRng::seed_from_u64(0x2F08_0004);
     let msg: Msg = *b"bit-flip-in-qp-and-rp-test-msg!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let n_cols = p.n_vars + 1;
     let qp_off = WIRE_HEADER_BYTES + (2 * p.k1 * n_cols + 2 * p.k1) * BN254_G1_COMPRESSED_BYTES;
@@ -3399,7 +3646,15 @@ fn t2_f08_5_corrupt_gt_all_ff_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F08_0005);
     let msg: Msg = *b"corrupt-gt-all-ff-rejected-test!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let gt_off = wire.len() - BN254_GT_COMPRESSED_BYTES;
     wire[gt_off..].fill(0xFF);
 
@@ -3424,7 +3679,15 @@ fn t2_f09_1_truncation_inside_skipped_tot_l1_and_tot_r1_fails() {
     let mut rng = StdRng::seed_from_u64(0x2F09_0001);
     let msg: Msg = *b"trunc-inside-skipped-tot-l1-r1!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let n_cols = p.n_vars + 1;
     let tot_l1_off = WIRE_HEADER_BYTES + 2 * p.k1 * n_cols * BN254_G1_COMPRESSED_BYTES;
@@ -3499,7 +3762,15 @@ fn t2_f09_3_garbage_in_discarded_tot_l1_r1_skipped_by_streaming_rejected_by_buff
     let mut rng = StdRng::seed_from_u64(0x2F09_0003);
     let msg: Msg = *b"garbage-in-discarded-tot-l1-r1!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let n_cols = p.n_vars + 1;
     let tot_l1_off = WIRE_HEADER_BYTES + 2 * p.k1 * n_cols * BN254_G1_COMPRESSED_BYTES;
@@ -3543,7 +3814,15 @@ fn t2_f09_4_all_zero_witness_tail_x1_to_xn() {
     let mut rng = StdRng::seed_from_u64(0x2F09_0004);
     let msg: Msg = *b"all-zero-witness-tail-test-msg!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -3565,7 +3844,15 @@ fn t2_f09_5_all_one_witness_tail_no_zero_skips() {
     let mut rng = StdRng::seed_from_u64(0x2F09_0005);
     let msg: Msg = *b"all-one-witness-tail-test-msg!!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -3588,7 +3875,15 @@ fn t2_f10_1_off_curve_g2_point_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F10_0001);
     let msg: Msg = *b"off-curve-g2-point-rejected-msg!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let leg0 = leg_list(&p)[0];
     let off = g2_byte_offset(
@@ -3620,7 +3915,15 @@ fn t2_f10_2_single_wrong_subgroup_g2_point_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F10_0002);
     let msg: Msg = *b"single-wrong-subgroup-g2-reject!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let q = wrong_subgroup_g2_point();
     let leg0 = leg_list(&p)[0];
@@ -3655,7 +3958,15 @@ fn t2_f10_3_cancelling_pair_wrong_subgroup_g2_points_rejected_by_rlc() {
     let mut rng = StdRng::seed_from_u64(0x2F10_0003);
     let msg: Msg = *b"cancelling-pair-wrong-subgroup!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let q = wrong_subgroup_g2_point();
     let neg_q = (-G2Projective::from(q)).into_affine();
@@ -3700,7 +4011,15 @@ fn t2_f10_4_non_canonical_fq2_and_fq_encodings_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F10_0004);
     let msg: Msg = *b"non-canonical-0xff-g1-g2-reject!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     // Non-canonical G2
     let mut bad_g2 = wire.clone();
@@ -3715,8 +4034,14 @@ fn t2_f10_4_non_canonical_fq2_and_fq_encodings_rejected() {
     );
     bad_g2[g2_off..g2_off + 64].fill(0xFF);
     assert!(matches!(
-        decrypt_streaming_bn254(&mut Cursor::new(&bad_g2), &pp, &Blake3FormOracle, &Blake3Kdf, &w)
-            .unwrap_err(),
+        decrypt_streaming_bn254(
+            &mut Cursor::new(&bad_g2),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &w
+        )
+        .unwrap_err(),
         PraxisError::DecryptionError(_)
     ));
 
@@ -3724,8 +4049,14 @@ fn t2_f10_4_non_canonical_fq2_and_fq_encodings_rejected() {
     let mut bad_g1 = wire;
     bad_g1[WIRE_HEADER_BYTES..WIRE_HEADER_BYTES + 32].fill(0xFF);
     assert!(matches!(
-        decrypt_streaming_bn254(&mut Cursor::new(&bad_g1), &pp, &Blake3FormOracle, &Blake3Kdf, &w)
-            .unwrap_err(),
+        decrypt_streaming_bn254(
+            &mut Cursor::new(&bad_g1),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &w
+        )
+        .unwrap_err(),
         PraxisError::DecryptionError(_)
     ));
 }
@@ -3738,7 +4069,15 @@ fn t2_f10_5_wrong_subgroup_in_active_sc_and_qb_rejected() {
     let mut rng = StdRng::seed_from_u64(0x2F10_0005);
     let msg: Msg = *b"wrong-subgroup-active-sc-and-qb!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let q = wrong_subgroup_g2_point();
     let leg0 = leg_list(&p)[0];
@@ -3759,8 +4098,14 @@ fn t2_f10_5_wrong_subgroup_in_active_sc_and_qb_rejected() {
         let mut bad = wire.clone();
         overwrite_g2_slot(&mut bad, &p, target, &q);
         assert!(matches!(
-            decrypt_streaming_bn254(&mut Cursor::new(&bad), &pp, &Blake3FormOracle, &Blake3Kdf, &w)
-                .unwrap_err(),
+            decrypt_streaming_bn254(
+                &mut Cursor::new(&bad),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &w
+            )
+            .unwrap_err(),
             PraxisError::DecryptionError(_)
         ));
     }
@@ -3781,7 +4126,15 @@ fn t2_f11_1_hk_zero_and_r_zero_simultaneously_normalizes_cleanly() {
     let mut rng = StdRng::seed_from_u64(0x2F11_0001);
     let msg: Msg = *b"hk-and-r-zero-normalizes-clean!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -3802,7 +4155,15 @@ fn t2_f11_2_mutated_l1_point_changes_lam_and_psi_consistently() {
     let mut rng = StdRng::seed_from_u64(0x2F11_0002);
     let msg: Msg = *b"mutated-l1-consistent-rejection!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     // Replace L1[0][0] (valid G1 point) with L1[0][0] + G1::generator()
     let off = WIRE_HEADER_BYTES;
@@ -3866,7 +4227,15 @@ fn t2_f11_4_minimum_k1_equals_1_multi_pairing() {
     let mut rng = StdRng::seed_from_u64(0x2F11_0004);
     let msg: Msg = *b"minimum-k1-equals-1-pairing-ok!!";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
     let rec = decrypt_streaming_bn254(
         &mut Cursor::new(&wire),
         &pp,
@@ -4672,7 +5041,15 @@ fn t3_06_zero_multiplier_skip_vs_batched_g2_subgroup_check_arch_a() {
     let mut rng = StdRng::seed_from_u64(0x3006_6666);
     let msg: Msg = *b"t3-06-skip-vs-g2-subgroup-arch-a";
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &msg, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
 
     let leg0 = leg_list(&p)[0];
     let q = wrong_subgroup_g2_point();
@@ -4779,8 +5156,15 @@ fn t3_08_sparse_qap_honest_quot_and_prenorm_g1_multisetor_arch_a() {
     let mut rng = StdRng::seed_from_u64(0x3008_1111);
     let msg1: Msg = *b"t3-08-arch-a-prenorm-g1-full-!!!";
     let mut wire1 = Vec::new();
-    encrypt_streaming_bn254(&mut wire1, &pp_full, &Blake3FormOracle, &Blake3Kdf, &msg1, &mut rng)
-        .unwrap();
+    encrypt_streaming_bn254(
+        &mut wire1,
+        &pp_full,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg1,
+        &mut rng,
+    )
+    .unwrap();
     assert_eq!(
         decrypt_streaming_bn254(
             &mut Cursor::new(&wire1),
@@ -4855,8 +5239,7 @@ fn t3_09_comb_tables_batch_encrypt_and_msm_decrypt_n64() {
     .unwrap();
 
     // Verify GY bytes on the wire match batch_enc1_affine
-    let gy_off = WIRE_HEADER_BYTES
-        + (count_g1(&p) - (p.n_vars + 1)) * BN254_G1_COMPRESSED_BYTES;
+    let gy_off = WIRE_HEADER_BYTES + (count_g1(&p) - (p.n_vars + 1)) * BN254_G1_COMPRESSED_BYTES;
     for (i, exp_pt) in expected_gy.iter().enumerate() {
         let off = gy_off + i * BN254_G1_COMPRESSED_BYTES;
         let got = G1Affine::deserialize_compressed(&wire[off..off + 32]).unwrap();
@@ -5003,7 +5386,10 @@ fn t4_01_full_512_var_boolean_circuit_we_plus_64kib_payload() {
     let mut bad_bits = bits.clone();
     bad_bits[0] = !bad_bits[0];
     let bad_w = Relation::<Fr>::witness_from_bits(&bad_bits);
-    assert!(!rel.is_witness(&bad_w), "flipped bit 0 must violate relation");
+    assert!(
+        !rel.is_witness(&bad_w),
+        "flipped bit 0 must violate relation"
+    );
     let pp = setup_sparse_pp(&p, rel);
 
     // Encrypt 64 KiB payload under random 256-bit DEK (`Msg`)
@@ -5017,7 +5403,15 @@ fn t4_01_full_512_var_boolean_circuit_we_plus_64kib_payload() {
     let tag = mac_64k(&dek, &nonce, &ct_payload);
 
     let mut wire = Vec::new();
-    encrypt_streaming_bn254(&mut wire, &pp, &Blake3FormOracle, &Blake3Kdf, &dek, &mut rng).unwrap();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &dek,
+        &mut rng,
+    )
+    .unwrap();
     assert_eq!(wire.len(), wire_byte_len(&p));
 
     // Decrypt DEK & recover 64 KiB payload
@@ -5404,7 +5798,10 @@ fn t1_f10_4_zero_fq12_gt_rejected_without_panic() {
     let read_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         read_ciphertext_bn254(&mut zero_wire.as_slice(), &p)
     }));
-    assert!(read_res.is_ok(), "read_ciphertext_bn254 panicked on zero GT");
+    assert!(
+        read_res.is_ok(),
+        "read_ciphertext_bn254 panicked on zero GT"
+    );
     assert!(matches!(
         read_res.unwrap(),
         Err(PraxisError::DecryptionError(_))

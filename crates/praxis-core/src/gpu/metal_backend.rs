@@ -1,0 +1,484 @@
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::OnceLock;
+
+use bytemuck::Pod;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLLibrary, MTLResourceOptions, MTLSize,
+};
+
+use super::fq_mont::{
+    GpuFq2, GpuG1Affine, GpuG1Proj, GpuG2Affine, GpuG2Proj, GpuKangarooDp, GpuKangarooJump,
+    GpuKangarooParams, GpuKangarooWalker, GpuU256,
+};
+use crate::groups::{g1_fixed_table_points, g2_fixed_table_points};
+
+const SHADER_SOURCE: &str = include_str!("shaders/bn254.metal");
+
+struct SharedReadOnlyBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
+
+// SAFETY: The wrapped `MTLBuffer` holds immutable precomputed `G1`/`G2` Booth tables in
+// `StorageModeShared` memory; it is never mutated after creation and Metal command encoders
+// read from it concurrently across threads safely.
+unsafe impl Send for SharedReadOnlyBuffer {}
+// SAFETY: See `Send` invariant above; concurrent read-only access to an immutable `MTLBuffer` is thread-safe.
+unsafe impl Sync for SharedReadOnlyBuffer {}
+
+pub(crate) struct MetalContext {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    device_name: String,
+    fq_add_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq_sub_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq_mul_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq_sqr_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq2_add_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq2_sub_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq2_mul_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq2_sqr_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    enc1_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    enc2_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    kangaroo_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_table_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
+    g2_table_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
+}
+
+impl std::fmt::Debug for MetalContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalContext")
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+pub(crate) struct KangarooGpuSession {
+    walkers_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    jumps_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    dps_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    dp_count_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    params_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    n_walkers: usize,
+    max_dps: usize,
+}
+
+fn compile_pso(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    name: &str,
+) -> Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
+    let fn_name = NSString::from_str(name);
+    let func = library.newFunctionWithName(&fn_name)?;
+    device.newComputePipelineStateWithFunction_error(&func).ok()
+}
+
+fn new_shared_buffer_from_slice<T: Pod>(
+    device: &ProtocolObject<dyn MTLDevice>,
+    slice: &[T],
+) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    let bytes: &[u8] = bytemuck::cast_slice(slice);
+    if bytes.is_empty() {
+        return None;
+    }
+    let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())?;
+    // SAFETY: `ptr` points to `bytes.len()` valid readable bytes for the duration of
+    // `newBufferWithBytes:length:options:`, which synchronously copies into shared Metal memory.
+    unsafe {
+        device.newBufferWithBytes_length_options(
+            ptr,
+            bytes.len(),
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+}
+
+fn new_shared_buffer_len(
+    device: &ProtocolObject<dyn MTLDevice>,
+    byte_len: usize,
+) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    if byte_len == 0 {
+        return None;
+    }
+    device.newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+}
+
+fn read_buffer_slice<T: Pod>(buf: &ProtocolObject<dyn MTLBuffer>, count: usize) -> Option<Vec<T>> {
+    let byte_len = count.checked_mul(std::mem::size_of::<T>())?;
+    if byte_len == 0 {
+        return Some(Vec::new());
+    }
+    if buf.length() < byte_len {
+        return None;
+    }
+    let mut out = vec![T::zeroed(); count];
+    let dst = bytemuck::cast_slice_mut::<T, u8>(&mut out);
+    let src_ptr = buf.contents().as_ptr().cast::<u8>();
+    // SAFETY: Caller guarantees the GPU command buffer has completed (`waitUntilCompleted`),
+    // `buf` uses `StorageModeShared`, and `buf.length() >= byte_len`.
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
+    dst.copy_from_slice(src);
+    Some(out)
+}
+
+fn write_buffer_slice<T: Pod>(buf: &ProtocolObject<dyn MTLBuffer>, slice: &[T]) -> bool {
+    let src: &[u8] = bytemuck::cast_slice(slice);
+    if src.is_empty() {
+        return true;
+    }
+    if buf.length() < src.len() {
+        return false;
+    }
+    let dst_ptr = buf.contents().as_ptr().cast::<u8>();
+    // SAFETY: Caller guarantees no GPU command buffer is currently executing on `buf`,
+    // `buf` uses `StorageModeShared`, and `buf.length() >= src.len()`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, src.len()) };
+    dst.copy_from_slice(src);
+    true
+}
+
+fn dispatch_1d(
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    pso: &ProtocolObject<dyn MTLComputePipelineState>,
+    count: usize,
+    buffers: &[(&ProtocolObject<dyn MTLBuffer>, usize)],
+) -> bool {
+    let Some(cmd) = queue.commandBuffer() else {
+        return false;
+    };
+    let Some(enc) = cmd.computeCommandEncoder() else {
+        return false;
+    };
+    enc.setComputePipelineState(pso);
+    for &(buf, idx) in buffers {
+        // SAFETY: `buf` remains retained by caller across `waitUntilCompleted`, `offset == 0`,
+        // and `idx` matches the kernel's `[[buffer(idx)]]` binding.
+        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, idx) };
+    }
+    let max_tg = pso.maxTotalThreadsPerThreadgroup().clamp(1, 256);
+    let tg_width = count.clamp(1, max_tg);
+    let grid = MTLSize {
+        width: count,
+        height: 1,
+        depth: 1,
+    };
+    let tg = MTLSize {
+        width: tg_width,
+        height: 1,
+        depth: 1,
+    };
+    enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
+    enc.endEncoding();
+    cmd.commit();
+    cmd.waitUntilCompleted();
+    cmd.status() == MTLCommandBufferStatus::Completed && cmd.error().is_none()
+}
+
+impl MetalContext {
+    pub(crate) fn try_init() -> Option<Self> {
+        let device = MTLCreateSystemDefaultDevice()?;
+        let queue = device.newCommandQueue()?;
+        let device_name = device.name().to_string();
+
+        let source = NSString::from_str(SHADER_SOURCE);
+        let library = device
+            .newLibraryWithSource_options_error(&source, None)
+            .ok()?;
+
+        let fq_add_pso = compile_pso(&device, &library, "fq_add_batch")?;
+        let fq_sub_pso = compile_pso(&device, &library, "fq_sub_batch")?;
+        let fq_mul_pso = compile_pso(&device, &library, "fq_mul_batch")?;
+        let fq_sqr_pso = compile_pso(&device, &library, "fq_sqr_batch")?;
+        let fq2_add_pso = compile_pso(&device, &library, "fq2_add_batch")?;
+        let fq2_sub_pso = compile_pso(&device, &library, "fq2_sub_batch")?;
+        let fq2_mul_pso = compile_pso(&device, &library, "fq2_mul_batch")?;
+        let fq2_sqr_pso = compile_pso(&device, &library, "fq2_sqr_batch")?;
+        let enc1_pso = compile_pso(&device, &library, "batch_enc1_proj")?;
+        let enc2_pso = compile_pso(&device, &library, "batch_enc2_proj")?;
+        let kangaroo_pso = compile_pso(&device, &library, "kangaroo_step")?;
+
+        Some(Self {
+            device,
+            queue,
+            device_name,
+            fq_add_pso,
+            fq_sub_pso,
+            fq_mul_pso,
+            fq_sqr_pso,
+            fq2_add_pso,
+            fq2_sub_pso,
+            fq2_mul_pso,
+            fq2_sqr_pso,
+            enc1_pso,
+            enc2_pso,
+            kangaroo_pso,
+            g1_table_buf: OnceLock::new(),
+            g2_table_buf: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn g1_table_buffer(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
+        self.g1_table_buf
+            .get_or_init(|| {
+                let pts: Vec<GpuG1Affine> = g1_fixed_table_points()
+                    .iter()
+                    .copied()
+                    .map(GpuG1Affine::from_affine)
+                    .collect();
+                new_shared_buffer_from_slice(&self.device, &pts).map(SharedReadOnlyBuffer)
+            })
+            .as_ref()
+            .map(|b| b.0.as_ref())
+    }
+
+    fn g2_table_buffer(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
+        self.g2_table_buf
+            .get_or_init(|| {
+                let pts: Vec<GpuG2Affine> = g2_fixed_table_points()
+                    .iter()
+                    .copied()
+                    .map(GpuG2Affine::from_affine)
+                    .collect();
+                new_shared_buffer_from_slice(&self.device, &pts).map(SharedReadOnlyBuffer)
+            })
+            .as_ref()
+            .map(|b| b.0.as_ref())
+    }
+
+    fn dispatch_binary<T: Pod>(
+        &self,
+        pso: &ProtocolObject<dyn MTLComputePipelineState>,
+        a: &[T],
+        b: &[T],
+    ) -> Option<Vec<T>> {
+        if a.len() != b.len() {
+            return None;
+        }
+        if a.is_empty() {
+            return Some(Vec::new());
+        }
+        let count_u32 = u32::try_from(a.len()).ok()?;
+        let buf_a = new_shared_buffer_from_slice(&self.device, a)?;
+        let buf_b = new_shared_buffer_from_slice(&self.device, b)?;
+        let out_bytes = a.len().checked_mul(std::mem::size_of::<T>())?;
+        let buf_out = new_shared_buffer_len(&self.device, out_bytes)?;
+        let buf_count = new_shared_buffer_from_slice(&self.device, &[count_u32])?;
+
+        let ok = dispatch_1d(
+            &self.queue,
+            pso,
+            a.len(),
+            &[
+                (buf_a.as_ref(), 0),
+                (buf_b.as_ref(), 1),
+                (buf_out.as_ref(), 2),
+                (buf_count.as_ref(), 3),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        read_buffer_slice(&buf_out, a.len())
+    }
+
+    fn dispatch_unary<T: Pod>(
+        &self,
+        pso: &ProtocolObject<dyn MTLComputePipelineState>,
+        a: &[T],
+    ) -> Option<Vec<T>> {
+        if a.is_empty() {
+            return Some(Vec::new());
+        }
+        let count_u32 = u32::try_from(a.len()).ok()?;
+        let buf_a = new_shared_buffer_from_slice(&self.device, a)?;
+        let out_bytes = a.len().checked_mul(std::mem::size_of::<T>())?;
+        let buf_out = new_shared_buffer_len(&self.device, out_bytes)?;
+        let buf_count = new_shared_buffer_from_slice(&self.device, &[count_u32])?;
+
+        let ok = dispatch_1d(
+            &self.queue,
+            pso,
+            a.len(),
+            &[
+                (buf_a.as_ref(), 0),
+                (buf_out.as_ref(), 1),
+                (buf_count.as_ref(), 2),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        read_buffer_slice(&buf_out, a.len())
+    }
+
+    pub(crate) fn fq_add_batch(&self, a: &[GpuU256], b: &[GpuU256]) -> Option<Vec<GpuU256>> {
+        self.dispatch_binary(&self.fq_add_pso, a, b)
+    }
+
+    pub(crate) fn fq_sub_batch(&self, a: &[GpuU256], b: &[GpuU256]) -> Option<Vec<GpuU256>> {
+        self.dispatch_binary(&self.fq_sub_pso, a, b)
+    }
+
+    pub(crate) fn fq_mul_batch(&self, a: &[GpuU256], b: &[GpuU256]) -> Option<Vec<GpuU256>> {
+        self.dispatch_binary(&self.fq_mul_pso, a, b)
+    }
+
+    pub(crate) fn fq_sqr_batch(&self, a: &[GpuU256]) -> Option<Vec<GpuU256>> {
+        self.dispatch_unary(&self.fq_sqr_pso, a)
+    }
+
+    pub(crate) fn fq2_add_batch(&self, a: &[GpuFq2], b: &[GpuFq2]) -> Option<Vec<GpuFq2>> {
+        self.dispatch_binary(&self.fq2_add_pso, a, b)
+    }
+
+    pub(crate) fn fq2_sub_batch(&self, a: &[GpuFq2], b: &[GpuFq2]) -> Option<Vec<GpuFq2>> {
+        self.dispatch_binary(&self.fq2_sub_pso, a, b)
+    }
+
+    pub(crate) fn fq2_mul_batch(&self, a: &[GpuFq2], b: &[GpuFq2]) -> Option<Vec<GpuFq2>> {
+        self.dispatch_binary(&self.fq2_mul_pso, a, b)
+    }
+
+    pub(crate) fn fq2_sqr_batch(&self, a: &[GpuFq2]) -> Option<Vec<GpuFq2>> {
+        self.dispatch_unary(&self.fq2_sqr_pso, a)
+    }
+
+    pub(crate) fn batch_enc1_proj(&self, scalars: &[GpuU256]) -> Option<Vec<GpuG1Proj>> {
+        if scalars.is_empty() {
+            return Some(Vec::new());
+        }
+        let count_u32 = u32::try_from(scalars.len()).ok()?;
+        let tbl_buf = self.g1_table_buffer()?;
+        let buf_scalars = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let out_bytes = scalars
+            .len()
+            .checked_mul(std::mem::size_of::<GpuG1Proj>())?;
+        let buf_out = new_shared_buffer_len(&self.device, out_bytes)?;
+        let buf_count = new_shared_buffer_from_slice(&self.device, &[count_u32])?;
+
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.enc1_pso,
+            scalars.len(),
+            &[
+                (buf_scalars.as_ref(), 0),
+                (tbl_buf, 1),
+                (buf_out.as_ref(), 2),
+                (buf_count.as_ref(), 3),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        read_buffer_slice(&buf_out, scalars.len())
+    }
+
+    pub(crate) fn batch_enc2_proj(&self, scalars: &[GpuU256]) -> Option<Vec<GpuG2Proj>> {
+        if scalars.is_empty() {
+            return Some(Vec::new());
+        }
+        let count_u32 = u32::try_from(scalars.len()).ok()?;
+        let tbl_buf = self.g2_table_buffer()?;
+        let buf_scalars = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let out_bytes = scalars
+            .len()
+            .checked_mul(std::mem::size_of::<GpuG2Proj>())?;
+        let buf_out = new_shared_buffer_len(&self.device, out_bytes)?;
+        let buf_count = new_shared_buffer_from_slice(&self.device, &[count_u32])?;
+
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.enc2_pso,
+            scalars.len(),
+            &[
+                (buf_scalars.as_ref(), 0),
+                (tbl_buf, 1),
+                (buf_out.as_ref(), 2),
+                (buf_count.as_ref(), 3),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        read_buffer_slice(&buf_out, scalars.len())
+    }
+
+    pub(crate) fn create_kangaroo_session(
+        &self,
+        walkers: &[GpuKangarooWalker],
+        jumps: &[GpuKangarooJump],
+        params: GpuKangarooParams,
+    ) -> Option<KangarooGpuSession> {
+        let max_dps = params.max_dps as usize;
+        if walkers.is_empty() || jumps.len() != 32 || max_dps == 0 {
+            return None;
+        }
+        let walkers_buf = new_shared_buffer_from_slice(&self.device, walkers)?;
+        let jumps_buf = new_shared_buffer_from_slice(&self.device, jumps)?;
+        let dps_bytes = max_dps.checked_mul(std::mem::size_of::<GpuKangarooDp>())?;
+        let dps_buf = new_shared_buffer_len(&self.device, dps_bytes)?;
+        let dp_count_buf = new_shared_buffer_from_slice(&self.device, &[0u32])?;
+        let params_buf = new_shared_buffer_from_slice(&self.device, &[params])?;
+        Some(KangarooGpuSession {
+            walkers_buf,
+            jumps_buf,
+            dps_buf,
+            dp_count_buf,
+            params_buf,
+            n_walkers: walkers.len(),
+            max_dps,
+        })
+    }
+
+    pub(crate) fn step_kangaroo_session(
+        &self,
+        session: &KangarooGpuSession,
+    ) -> Option<Vec<GpuKangarooDp>> {
+        if !write_buffer_slice(&session.dp_count_buf, &[0u32]) {
+            return None;
+        }
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.kangaroo_pso,
+            session.n_walkers,
+            &[
+                (session.walkers_buf.as_ref(), 0),
+                (session.jumps_buf.as_ref(), 1),
+                (session.dps_buf.as_ref(), 2),
+                (session.dp_count_buf.as_ref(), 3),
+                (session.params_buf.as_ref(), 4),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        let counts: Vec<u32> = read_buffer_slice(&session.dp_count_buf, 1)?;
+        let emitted = (counts[0] as usize).min(session.max_dps);
+        read_buffer_slice(&session.dps_buf, emitted)
+    }
+
+    pub(crate) fn read_walkers(
+        &self,
+        session: &KangarooGpuSession,
+    ) -> Option<Vec<GpuKangarooWalker>> {
+        read_buffer_slice(&session.walkers_buf, session.n_walkers)
+    }
+
+    pub(crate) fn write_walkers(
+        &self,
+        session: &KangarooGpuSession,
+        walkers: &[GpuKangarooWalker],
+    ) -> bool {
+        if walkers.len() != session.n_walkers {
+            return false;
+        }
+        write_buffer_slice(&session.walkers_buf, walkers)
+    }
+}

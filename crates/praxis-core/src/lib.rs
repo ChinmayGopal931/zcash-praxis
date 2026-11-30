@@ -5,6 +5,8 @@ pub mod dec;
 pub mod enc;
 pub mod error;
 pub mod forms;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod grid;
 pub mod groups;
 pub mod keys;
@@ -23,7 +25,7 @@ pub use error::{PraxisError, Result};
 pub use forms::{Blake3FormOracle, FormOracle, Seed};
 pub use groups::{BilinearGroups, Bn254Groups, ExpGroups};
 pub use keys::{Blake3Kdf, Header, Kdf, Msg};
-pub use params::Params;
+pub use params::{MAX_SAFE_D_DEG, MAX_SAFE_GATES, MAX_SAFE_N, MAX_SAFE_VARS, Params};
 pub use qap::{QapData, QapTauEval, RowPoints, SparseQap};
 pub use relation::{Gate, Relation, SparseForm};
 pub use search::{find_t_auto, find_t_bsgs, find_t_kangaroo, find_t_kangaroo_parallel};

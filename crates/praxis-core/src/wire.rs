@@ -34,6 +34,8 @@ pub const BN254_G2_COMPRESSED_BYTES: usize = 64;
 pub const BN254_GT_COMPRESSED_BYTES: usize = 384;
 /// Fixed framing header: magic (4) + version (2) + params_hash (32) + seed (32) + cm (32) = 102 bytes.
 pub const WIRE_HEADER_BYTES: usize = 4 + 2 + 32 + 32 + 32;
+/// Cap upfront Vec reservations on untrusted wire reads before reading elements from `r`.
+const INITIAL_WIRE_VEC_CAP: usize = 4096;
 
 /// Deterministic 256-bit fingerprint of a `Params` instance, embedded in every ciphertext header.
 pub fn params_fingerprint(params: &Params) -> [u8; 32] {
@@ -150,29 +152,29 @@ fn read_sector_g2<R: Read>(r: &mut R, params: &Params) -> Result<SectorG2<G2Proj
     let n_cols = params.n_vars + 1;
 
     let mut read_vec = |len: usize| -> Result<Vec<G2Projective>> {
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(len.min(INITIAL_WIRE_VEC_CAP));
         for _ in 0..len {
             out.push(read_g2(r)?);
         }
         Ok(out)
     };
 
-    let mut r1 = Vec::with_capacity(n_legs);
+    let mut r1 = Vec::with_capacity(n_legs.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..n_legs {
         r1.push(read_vec(n_cols)?);
     }
-    let mut r2 = Vec::with_capacity(n_legs);
+    let mut r2 = Vec::with_capacity(n_legs.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..n_legs {
         r2.push(read_vec(n_cols)?);
     }
     let tot_r1 = read_vec(n_legs)?;
     let tot_r2 = read_vec(n_legs)?;
 
-    let mut qb = Vec::with_capacity(n_cells);
+    let mut qb = Vec::with_capacity(n_cells.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..n_cells {
         qb.push(read_vec(params.mq)?);
     }
-    let mut rb = Vec::with_capacity(n_cells);
+    let mut rb = Vec::with_capacity(n_cells.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..n_cells {
         rb.push(read_vec(params.wr)?);
     }
@@ -209,6 +211,7 @@ pub fn write_ciphertext_bn254<W: Write>(
     params: &Params,
     ct: &Ciphertext<Bn254Groups>,
 ) -> Result<()> {
+    params.validate_bn254()?;
     if !ct.check_counts(params) {
         return Err(PraxisError::EncryptionError(
             "ciphertext element counts do not match Params".into(),
@@ -269,6 +272,7 @@ pub fn read_ciphertext_bn254<R: Read>(
     r: &mut R,
     params: &Params,
 ) -> Result<Ciphertext<Bn254Groups>> {
+    params.validate_bn254()?;
     let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
 
     let mut magic = [0u8; 4];
@@ -302,43 +306,44 @@ pub fn read_ciphertext_bn254<R: Read>(
     r.read_exact(&mut cm).map_err(io_err)?;
 
     let n_cols = params.n_vars + 1;
-    let mut l1 = Vec::with_capacity(params.k1);
+    let mut l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..params.k1 {
-        let mut row = Vec::with_capacity(n_cols);
+        let mut row = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
         for _ in 0..n_cols {
             row.push(read_g1(r)?);
         }
         l1.push(row);
     }
-    let mut l2 = Vec::with_capacity(params.k1);
+    let mut l2 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..params.k1 {
-        let mut row = Vec::with_capacity(n_cols);
+        let mut row = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
         for _ in 0..n_cols {
             row.push(read_g1(r)?);
         }
         l2.push(row);
     }
-    let mut tot_l1 = Vec::with_capacity(params.k1);
+    let mut tot_l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..params.k1 {
         tot_l1.push(read_g1(r)?);
     }
-    let mut tot_l2 = Vec::with_capacity(params.k1);
+    let mut tot_l2 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..params.k1 {
         tot_l2.push(read_g1(r)?);
     }
-    let mut qp = Vec::with_capacity(params.e1);
+    let mut qp = Vec::with_capacity(params.e1.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..params.e1 {
         qp.push(read_g1(r)?);
     }
-    let mut rp = Vec::with_capacity(params.u * params.e1p);
-    for s in 0..(params.u * params.e1p) {
+    let rp_len = params.u.saturating_mul(params.e1p);
+    let mut rp = Vec::with_capacity(rp_len.min(INITIAL_WIRE_VEC_CAP));
+    for s in 0..rp_len {
         if s % params.u == 0 {
             rp.push(None);
         } else {
             rp.push(Some(read_g1(r)?));
         }
     }
-    let mut gy = Vec::with_capacity(n_cols);
+    let mut gy = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
     for _ in 0..n_cols {
         gy.push(read_g1(r)?);
     }
@@ -658,8 +663,9 @@ fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
         return raw
             .chunks_exact(BN254_G1_COMPRESSED_BYTES)
             .map(|slot| {
-                G1Affine::deserialize_compressed(slot)
-                    .map_err(|e| PraxisError::DecryptionError(format!("G1 deserialize failed: {e}")))
+                G1Affine::deserialize_compressed(slot).map_err(|e| {
+                    PraxisError::DecryptionError(format!("G1 deserialize failed: {e}"))
+                })
             })
             .collect();
     }
@@ -954,6 +960,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     coins: &Coins,
 ) -> Result<Header> {
     let p = &pp.params;
+    p.validate_bounds()?;
     coins.check_valid_sparse(pp)?;
     let n_cols = p.n_vars + 1;
 
@@ -1040,7 +1047,11 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     let u = coins.s.u;
     let b_prime = -pp.beta;
     let [lam_neg_u, lam_bprime_u, lam_betam1_u]: [Vec<Fr>; 3] = form_oracle
-        .eval_lam_batch(p, &seed, &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u])
+        .eval_lam_batch(
+            p,
+            &seed,
+            &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u],
+        )
         .try_into()
         .expect("eval_lam_batch returns 3 vectors");
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
@@ -1119,14 +1130,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
             match leg.kind {
                 LegKind::V => {
                     tot_r1.push(s_a * sum_r_plus_a + s_b * sum_b_minus_y + s_m1 * sum_mask_v);
-                    g2_writer.push_r1_v_row(
-                        s_a,
-                        s_b,
-                        s_m1,
-                        &r_plus_a,
-                        &b_minus_y,
-                        &mask_v_base,
-                    )?;
+                    g2_writer.push_r1_v_row(s_a, s_b, s_m1, &r_plus_a, &b_minus_y, &mask_v_base)?;
                 }
                 LegKind::E | LegKind::O => {
                     let s_m2 = -(sector_scale * eps_inv * bp_ux);
@@ -1137,14 +1141,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
                             + s_m2 * sum_mask_eo2,
                     );
                     g2_writer.push_r1_eo_row(
-                        s_a,
-                        s_b,
-                        s_m1,
-                        s_m2,
-                        &r_plus_a,
-                        &b_minus_y,
-                        &mask_eo1,
-                        &mask_eo2,
+                        s_a, s_b, s_m1, s_m2, &r_plus_a, &b_minus_y, &mask_eo1, &mask_eo2,
                     )?;
                 }
             }
@@ -1244,6 +1241,7 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     x: &[Fr],
 ) -> Result<Option<Msg>> {
     let p = &pp.params;
+    p.validate_bounds()?;
     if !pp.relation.is_witness(x) {
         return Err(PraxisError::InvalidWitness(
             "x is not a valid witness for relation".into(),
@@ -1304,11 +1302,7 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     for _ in 0..p.k1 {
         l2_x.push(fold_g1_row(r, x_slice, &mut g1_chunk_buf)?);
     }
-    skip_exact(
-        r,
-        2 * p.k1 * BN254_G1_COMPRESSED_BYTES,
-        &mut skip_scratch,
-    )?;
+    skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
 
     // Stream QP[a] in bounded chunks and accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM
     let mut hk_qp = vec![G1Projective::zero(); p.mq];
@@ -2004,8 +1998,7 @@ mod tests {
         use ark_serialize::CanonicalSerializeWithFlags;
 
         let (params, pp, witness, _msg, _seed, _coins, mut bytes) = setup_toy_sparse_stream();
-        let g2_plain_offset =
-            WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
+        let g2_plain_offset = WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
 
         // 1. Wire-level off-curve compressed x (no sqrt for x^3 + b in Fq2)
         let bad_x = (1u64..10_000)
@@ -2039,8 +2032,7 @@ mod tests {
     #[test]
     fn decrypt_streaming_rejects_single_wrong_subgroup_g2_point() {
         let (params, pp, witness, _msg, _seed, _coins, mut bytes) = setup_toy_sparse_stream();
-        let g2_plain_offset =
-            WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
+        let g2_plain_offset = WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
         let q = find_wrong_subgroup_g2_point();
 
         let mut q_bytes = Vec::with_capacity(BN254_G2_COMPRESSED_BYTES);
@@ -2064,8 +2056,7 @@ mod tests {
     #[test]
     fn decrypt_streaming_rejects_cancelling_wrong_subgroup_g2_pair() {
         let (params, pp, witness, _msg, _seed, _coins, mut bytes) = setup_toy_sparse_stream();
-        let g2_plain_offset =
-            WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
+        let g2_plain_offset = WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
         // witness is [1, 1, 1, 1, 0], so R1[0][0] and R1[0][1] both have x[0] == x[1] == 1,
         // meaning Q + (-Q) = 0 in the folded R1 accumulator, defeated by random 128-bit RLC.
         assert!(witness[0].is_one() && witness[1].is_one());
@@ -2106,8 +2097,7 @@ mod tests {
         let n_cells = cell_list(&params).len();
 
         // 1. Truncate inside skipped totL1 / totL2 section
-        let tot_l1_start =
-            WIRE_HEADER_BYTES + (2 * params.k1 * n_cols) * BN254_G1_COMPRESSED_BYTES;
+        let tot_l1_start = WIRE_HEADER_BYTES + (2 * params.k1 * n_cols) * BN254_G1_COMPRESSED_BYTES;
         let trunc_tot_l = &bytes[..tot_l1_start + BN254_G1_COMPRESSED_BYTES / 2];
         assert!(
             decrypt_streaming_bn254(
@@ -2156,17 +2146,19 @@ mod tests {
         assert_eq!(recovered, msg);
 
         let g2_plain_start = WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
-        let qb_start = g2_plain_start
-            + (2 * n_legs * n_cols + 2 * n_legs) * BN254_G2_COMPRESSED_BYTES;
+        let qb_start =
+            g2_plain_start + (2 * n_legs * n_cols + 2 * n_legs) * BN254_G2_COMPRESSED_BYTES;
         let rb_start = qb_start + n_cells * params.mq * BN254_G2_COMPRESSED_BYTES;
-        let gb_start =
-            rb_start + (n_cells * params.wr + n_legs) * BN254_G2_COMPRESSED_BYTES;
+        let gb_start = rb_start + (n_cells * params.wr + n_legs) * BN254_G2_COMPRESSED_BYTES;
 
         // Truncate inside skipped QB (cell 1+), skipped RB (cell 1+), and skipped GB (tail)
         for (name, cut) in [
             ("QB", qb_start + params.mq * BN254_G2_COMPRESSED_BYTES + 16),
             ("RB", rb_start + params.wr * BN254_G2_COMPRESSED_BYTES + 16),
-            ("GB", gb_start + (5 * (2 * params.n - 1) - 1) * BN254_G2_COMPRESSED_BYTES + 16),
+            (
+                "GB",
+                gb_start + (5 * (2 * params.n - 1) - 1) * BN254_G2_COMPRESSED_BYTES + 16,
+            ),
         ] {
             let res = decrypt_streaming_bn254(
                 &mut &sparse_bytes[..cut],
@@ -2175,7 +2167,27 @@ mod tests {
                 &Blake3Kdf,
                 &witness,
             );
-            assert!(res.is_err(), "truncated stream inside skipped {name} must error");
+            assert!(
+                res.is_err(),
+                "truncated stream inside skipped {name} must error"
+            );
         }
+    }
+
+    #[test]
+    fn read_ciphertext_bn254_truncated_max_safe_params_fails_immediately_without_large_reserve() {
+        let max_safe_params =
+            Params::for_bn254_circuit(15_999_998, 115_447, 1024, 65_536, 64, 256, 128, 1, 1, 5)
+                .unwrap();
+        let mut header_only = Vec::with_capacity(WIRE_HEADER_BYTES);
+        header_only.extend_from_slice(&WIRE_MAGIC);
+        header_only.extend_from_slice(&WIRE_VERSION.to_le_bytes());
+        header_only.extend_from_slice(&params_fingerprint(&max_safe_params));
+        header_only.extend_from_slice(&[0u8; 32]); // seed
+        header_only.extend_from_slice(&[0u8; 32]); // cm
+        assert_eq!(header_only.len(), WIRE_HEADER_BYTES);
+
+        let res = read_ciphertext_bn254(&mut header_only.as_slice(), &max_safe_params);
+        assert!(matches!(res, Err(PraxisError::DecryptionError(_))));
     }
 }

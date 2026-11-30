@@ -28,7 +28,7 @@
 //! Thus the circuit only runs a 2-pairing Miller loop over `(A, B)` and `(-C, δ)`.
 
 use ark_bn254::{Bn254, Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G1Projective, G2Affine};
-use ark_ec::{CurveGroup, pairing::Pairing};
+use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
 use ark_ff::{AdditiveGroup, Field, One, PrimeField, Zero};
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
@@ -126,7 +126,25 @@ pub struct AffineLine {
 }
 
 pub(crate) fn affine_double_g2(t: G2Affine) -> (G2Affine, AffineLine) {
-    let lambda = (t.x.square() * Fq2::from(3u64)) * (t.y.double()).inverse().unwrap();
+    if t.is_zero() {
+        return (
+            G2Affine::zero(),
+            AffineLine {
+                lambda: Fq2::zero(),
+                mu: Fq2::zero(),
+            },
+        );
+    }
+    let Some(inv_2y) = t.y.double().inverse() else {
+        return (
+            G2Affine::zero(),
+            AffineLine {
+                lambda: Fq2::zero(),
+                mu: Fq2::zero(),
+            },
+        );
+    };
+    let lambda = (t.x.square() * Fq2::from(3u64)) * inv_2y;
     let mu = t.y - lambda * t.x;
     let x3 = lambda.square() - t.x.double();
     let y3 = lambda * (t.x - x3) - t.y;
@@ -134,7 +152,37 @@ pub(crate) fn affine_double_g2(t: G2Affine) -> (G2Affine, AffineLine) {
 }
 
 pub(crate) fn affine_add_g2(t: G2Affine, q: G2Affine) -> (G2Affine, AffineLine) {
-    let lambda = (q.y - t.y) * (q.x - t.x).inverse().unwrap();
+    if t.is_zero() {
+        return (
+            q,
+            AffineLine {
+                lambda: Fq2::zero(),
+                mu: Fq2::zero(),
+            },
+        );
+    }
+    if q.is_zero() {
+        return (
+            t,
+            AffineLine {
+                lambda: Fq2::zero(),
+                mu: Fq2::zero(),
+            },
+        );
+    }
+    let Some(inv_dx) = (q.x - t.x).inverse() else {
+        if t.y == q.y {
+            return affine_double_g2(t);
+        }
+        return (
+            G2Affine::zero(),
+            AffineLine {
+                lambda: Fq2::zero(),
+                mu: Fq2::zero(),
+            },
+        );
+    };
+    let lambda = (q.y - t.y) * inv_dx;
     let mu = t.y - lambda * t.x;
     let x3 = lambda.square() - t.x - q.x;
     let y3 = lambda * (t.x - x3) - t.y;
@@ -144,6 +192,9 @@ pub(crate) fn affine_add_g2(t: G2Affine, q: G2Affine) -> (G2Affine, AffineLine) 
 /// BN254 untwisted Frobenius endomorphism `pi_p` on `G2Affine`:
 /// `pi_p(x, y) = (conj(x) * xi^((p-1)/3), conj(y) * xi^((p-1)/2))` where `xi = 9 + u`.
 pub fn g2_frobenius_p(q: G2Affine) -> G2Affine {
+    if q.is_zero() {
+        return G2Affine::zero();
+    }
     // Use Fq12 Frobenius constants by embedding via the exact BN254 twist constants:
     // xi = 9 + u in Fq2.
     let xi = Fq2::new(Fq::from(9u64), Fq::one());
@@ -188,6 +239,9 @@ pub fn g2_neg_frobenius_p2(q: G2Affine) -> G2Affine {
 /// `ell(P) = (y_P - y_T w^3) - (lambda * w)(x_P - x_T w^2) = y_P + (-lambda * x_P) * w + (-mu) * w*v`,
 /// i.e. sparse `034` form `Fq12(Fq6(y_P, 0, 0), Fq6(-lambda * x_P, -mu, 0))`.
 pub fn eval_line_at_g1(line: &AffineLine, p: G1Affine) -> Fq12 {
+    if p.is_zero() {
+        return Fq12::one();
+    }
     let c0 = Fq2::new(p.y, Fq::zero());
     let d0 = -(line.lambda * Fq2::new(p.x, Fq::zero()));
     let d1 = -line.mu;
@@ -198,7 +252,11 @@ pub fn eval_line_at_g1(line: &AffineLine, p: G1Affine) -> Fq12 {
 }
 
 /// Precompute all affine Miller-loop lines for a constant `G2` point `Q` (e.g., `delta`, `gamma`, `beta`).
+/// Returns `Vec::new()` cleanly when `q.is_zero()`.
 pub fn precompute_g2_lines(q: G2Affine) -> Vec<AffineLine> {
+    if q.is_zero() {
+        return Vec::new();
+    }
     let naf = bn254_ate_naf();
     let neg_q = -q;
     let mut t = q;
@@ -230,8 +288,14 @@ pub fn precompute_g2_lines(q: G2Affine) -> Vec<AffineLine> {
 
 /// Evaluate our exact affine optimal Ate Miller loop for a single pair `(P, Q)` in `Fq12`.
 pub fn affine_miller_loop(p: G1Affine, q: G2Affine) -> Fq12 {
+    if p.is_zero() || q.is_zero() {
+        return Fq12::one();
+    }
     let naf = bn254_ate_naf();
     let lines = precompute_g2_lines(q);
+    if lines.is_empty() {
+        return Fq12::one();
+    }
     let mut idx = 0usize;
     let mut f = Fq12::one();
 
@@ -279,6 +343,36 @@ impl Groth16PairingWitness {
                 pkg.vk.gamma_abc_g1.len()
             )));
         }
+        let check_g1_nonzero = |pt: G1Affine, name: &str| -> Result<()> {
+            if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+                return Err(PraxisError::InvalidWitness(format!(
+                    "BN254 {name} is not a valid non-zero G1 subgroup point"
+                )));
+            }
+            Ok(())
+        };
+        let check_g2_nonzero = |pt: G2Affine, name: &str| -> Result<()> {
+            if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+                return Err(PraxisError::InvalidWitness(format!(
+                    "BN254 {name} is not a valid non-zero G2 subgroup point"
+                )));
+            }
+            Ok(())
+        };
+        check_g1_nonzero(pkg.vk.alpha_g1, "vk.alpha_g1")?;
+        check_g2_nonzero(pkg.vk.beta_g2, "vk.beta_g2")?;
+        check_g2_nonzero(pkg.vk.gamma_g2, "vk.gamma_g2")?;
+        check_g2_nonzero(pkg.vk.delta_g2, "vk.delta_g2")?;
+        for (i, &ic) in pkg.vk.gamma_abc_g1.iter().enumerate() {
+            if !ic.is_on_curve() || !ic.is_in_correct_subgroup_assuming_on_curve() {
+                return Err(PraxisError::InvalidWitness(format!(
+                    "BN254 vk.gamma_abc_g1[{i}] is not a valid G1 subgroup point"
+                )));
+            }
+        }
+        check_g1_nonzero(pkg.proof.a, "proof.a")?;
+        check_g2_nonzero(pkg.proof.b, "proof.b")?;
+        check_g1_nonzero(pkg.proof.c, "proof.c")?;
 
         // Compute public linear combination L = IC_0 + ∑ pub_i * IC_i
         let mut l_proj = G1Projective::from(pkg.vk.gamma_abc_g1[0]);
@@ -372,6 +466,17 @@ pub fn fused_two_pairing_miller_loop(
     c_inv: Fq12,
 ) -> Fq12 {
     let naf = bn254_ate_naf();
+    let eval_b = !a.is_zero() && !b.is_zero();
+    let eval_d = !neg_c.is_zero() && !delta_lines.is_empty();
+    let eval_delta = |idx: usize| -> Fq12 {
+        if eval_d {
+            delta_lines
+                .get(idx)
+                .map_or_else(Fq12::one, |line| eval_line_at_g1(line, neg_c))
+        } else {
+            Fq12::one()
+        }
+    };
     let neg_b = -b;
     let mut t = b;
     let mut d_idx = 0usize;
@@ -380,41 +485,60 @@ pub fn fused_two_pairing_miller_loop(
     let mut f = c_inv;
 
     for &digit in naf.iter().rev().skip(1) {
-        let (t2, dbl_b) = affine_double_g2(t);
-        t = t2;
-        let l_b = eval_line_at_g1(&dbl_b, a);
-        let l_d = eval_line_at_g1(&delta_lines[d_idx], neg_c);
+        let l_b = if eval_b {
+            let (t2, dbl_b) = affine_double_g2(t);
+            t = t2;
+            eval_line_at_g1(&dbl_b, a)
+        } else {
+            Fq12::one()
+        };
+        let l_d = eval_delta(d_idx);
         d_idx += 1;
         f = f.square() * l_b * l_d;
 
         if digit == 1 {
-            let (t3, add_b) = affine_add_g2(t, b);
-            t = t3;
-            let l_b = eval_line_at_g1(&add_b, a);
-            let l_d = eval_line_at_g1(&delta_lines[d_idx], neg_c);
+            let l_b = if eval_b {
+                let (t3, add_b) = affine_add_g2(t, b);
+                t = t3;
+                eval_line_at_g1(&add_b, a)
+            } else {
+                Fq12::one()
+            };
+            let l_d = eval_delta(d_idx);
             d_idx += 1;
             f = f * l_b * l_d * c_inv;
         } else if digit == -1 {
-            let (t3, sub_b) = affine_add_g2(t, neg_b);
-            t = t3;
-            let l_b = eval_line_at_g1(&sub_b, a);
-            let l_d = eval_line_at_g1(&delta_lines[d_idx], neg_c);
+            let l_b = if eval_b {
+                let (t3, sub_b) = affine_add_g2(t, neg_b);
+                t = t3;
+                eval_line_at_g1(&sub_b, a)
+            } else {
+                Fq12::one()
+            };
+            let l_d = eval_delta(d_idx);
             d_idx += 1;
             f = f * l_b * l_d * c;
         }
     }
 
     // Two Frobenius steps for B and delta
-    let q1 = g2_frobenius_p(b);
-    let q2 = g2_neg_frobenius_p2(b);
-    let (t_f1, l_b1) = affine_add_g2(t, q1);
-    let l_d1 = &delta_lines[d_idx];
-    d_idx += 1;
-    f *= eval_line_at_g1(&l_b1, a) * eval_line_at_g1(l_d1, neg_c);
+    if eval_b {
+        let q1 = g2_frobenius_p(b);
+        let q2 = g2_neg_frobenius_p2(b);
+        let (t_f1, l_b1) = affine_add_g2(t, q1);
+        let l_d1 = eval_delta(d_idx);
+        d_idx += 1;
+        f *= eval_line_at_g1(&l_b1, a) * l_d1;
 
-    let (_t_f2, l_b2) = affine_add_g2(t_f1, q2);
-    let l_d2 = &delta_lines[d_idx];
-    f *= eval_line_at_g1(&l_b2, a) * eval_line_at_g1(l_d2, neg_c);
+        let (_t_f2, l_b2) = affine_add_g2(t_f1, q2);
+        let l_d2 = eval_delta(d_idx);
+        f *= eval_line_at_g1(&l_b2, a) * l_d2;
+    } else {
+        let l_d1 = eval_delta(d_idx);
+        d_idx += 1;
+        let l_d2 = eval_delta(d_idx);
+        f *= l_d1 * l_d2;
+    }
 
     f
 }
@@ -1589,5 +1713,45 @@ mod tests {
             !rel.is_witness(&bad_wit),
             "tampered Groth16 proof bit must be rejected by the compiled Praxis relation"
         );
+    }
+
+    #[test]
+    fn precompute_g2_lines_and_affine_g2_ops_handle_identity_and_singular_points_cleanly() {
+        let id2 = G2Affine::identity();
+        let id1 = G1Affine::identity();
+        let g2 = G2Affine::generator();
+        let g1 = G1Affine::generator();
+
+        // 1. precompute_g2_lines on identity returns empty Vec without panicking
+        assert!(precompute_g2_lines(id2).is_empty());
+        assert!(g2_frobenius_p(id2).is_zero());
+        assert!(g2_neg_frobenius_p2(id2).is_zero());
+
+        // 2. affine_miller_loop with identity returns 1
+        assert_eq!(affine_miller_loop(id1, g2), Fq12::one());
+        assert_eq!(affine_miller_loop(g1, id2), Fq12::one());
+        assert_eq!(affine_miller_loop(id1, id2), Fq12::one());
+
+        // 3. affine_double_g2 / affine_add_g2 on identity and singular points (y == 0, P + (-P), P + P)
+        let (dbl_id, _) = affine_double_g2(id2);
+        assert!(dbl_id.is_zero());
+        let singular_y0 = G2Affine::new_unchecked(Fq2::from(1u64), Fq2::zero());
+        let (dbl_y0, _) = affine_double_g2(singular_y0);
+        assert!(dbl_y0.is_zero());
+
+        let (add_id_l, _) = affine_add_g2(id2, g2);
+        assert_eq!(add_id_l, g2);
+        let (add_id_r, _) = affine_add_g2(g2, id2);
+        assert_eq!(add_id_r, g2);
+        let (add_neg, _) = affine_add_g2(g2, -g2);
+        assert!(add_neg.is_zero());
+        let (add_self, _) = affine_add_g2(g2, g2);
+        assert_eq!(add_self, (g2 + g2).into_affine());
+
+        // 4. fused_two_pairing_miller_loop with empty delta_lines or identity points never panics
+        let empty_lines = precompute_g2_lines(id2);
+        let _ = fused_two_pairing_miller_loop(g1, g2, -g1, &empty_lines, Fq12::one(), Fq12::one());
+        let _ =
+            fused_two_pairing_miller_loop(id1, id2, id1, &empty_lines, Fq12::one(), Fq12::one());
     }
 }

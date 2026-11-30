@@ -303,7 +303,10 @@ mod tests {
 
     #[test]
     fn jacobian_incomplete_add_and_sinsemilla_step_match_affine_reference() {
-        fn affine_incomplete_add_ref(a: &pallas::Point, b: &pallas::Point) -> Option<pallas::Point> {
+        fn affine_incomplete_add_ref(
+            a: &pallas::Point,
+            b: &pallas::Point,
+        ) -> Option<pallas::Point> {
             let (ax, _) = affine_coords(a)?;
             let (bx, _) = affine_coords(b)?;
             if ax == bx {
