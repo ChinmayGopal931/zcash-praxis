@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Zcash Ironwood (NU6.3) witness encryption integration for Praxis WE"
 
+[features]
+default = []
+gpu = ["praxis-core/gpu"]
+
 [dependencies]
 praxis-core = { path = "../praxis-core" }
 ark-bls12-377.workspace = true

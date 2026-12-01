@@ -772,6 +772,13 @@ fn cmd_bench() -> Result<(), String> {
         .map(|n| n.get())
         .unwrap_or(1);
     println!("  CPU logical threads    : {threads}");
+    #[cfg(feature = "gpu")]
+    {
+        match praxis_core::gpu::GpuContext::global() {
+            Some(ctx) => println!("  Metal GPU backend      : ACTIVE ({})", ctx.device_name()),
+            None => println!("  Metal GPU backend      : unavailable (CPU fallback)"),
+        }
+    }
 
     let t0 = Instant::now();
     let (rel, wit, cm) = compile_native_2chain_groth16_in_params_main()
