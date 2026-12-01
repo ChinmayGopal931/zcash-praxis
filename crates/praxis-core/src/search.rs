@@ -590,11 +590,14 @@ pub fn honest_t_sigma(n_vars: usize, g: u64) -> f64 {
     (((n_vars as f64 + 4.0) / 48.0).sqrt() * (g as f64)).max(1.0)
 }
 
-/// Two-stage sub-Gaussian discrete-log search in `B::GT` over `[-t_bound, +t_bound]`:
+/// Progressive 3-stage sub-Gaussian discrete-log search in `B::GT` over `[-t_bound, +t_bound]`:
+/// - Stage 0 searches `[-2 * sigma_t, +2 * sigma_t]` (when strictly narrower than `t_bound`
+///   and above the BSGS threshold `2^20`), capturing `~95.45%` of honest witnesses in `sqrt(3)`
+///   (`1.73x`) fewer Kangaroo steps (`step_factor = 6.0`).
 /// - Stage 1 searches `[-6 * sigma_t, +6 * sigma_t]` (when strictly narrower than `t_bound`),
 ///   using BSGS if `<= 2^20` or parallel Kangaroo (`step_factor = 8.0`) otherwise.
-/// - Stage 2 falls back to `find_t_auto::<B>(target, base, t_bound)` on miss (or when Stage 1
-///   is skipped), preserving 100% worst-case completeness (`Praxis.correctness`).
+/// - Stage 2 falls back to `find_t_auto::<B>(target, base, t_bound)` on miss (or when earlier
+///   stages are skipped), preserving 100% worst-case completeness (`Praxis.correctness`).
 pub fn find_t_auto_windowed<B: BilinearGroups>(
     target: &B::GT,
     base: &B::GT,
@@ -613,6 +616,23 @@ where
     }
 
     let sigma_t = honest_t_sigma(n_vars, g);
+    let stage0_f = (2.0 * sigma_t).ceil();
+    if stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
+        let stage0_bound = (stage0_f as u128).max(1);
+        if stage0_bound > (1u128 << 20)
+            && stage0_bound < t_bound
+            && let Some(t) = find_t_kangaroo_parallel_with_budget::<B>(
+                target,
+                base,
+                stage0_bound,
+                rayon::current_num_threads(),
+                6.0,
+            )
+        {
+            return Some(t);
+        }
+    }
+
     let stage1_f = (6.0 * sigma_t).ceil();
     if stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
         let stage1_bound = (stage1_f as u128).max(1);
