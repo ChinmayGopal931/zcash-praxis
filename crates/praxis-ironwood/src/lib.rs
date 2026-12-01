@@ -169,15 +169,16 @@ pub use vwe_swap::{
 pub use zk_poce::{
     AdaptorCurve, AdaptorCurveId, FactoredExponents, MAX_ZKPOCE_BENCHMARK_ROUNDS,
     MAX_ZVP2_CT_BYTES, MAX_ZVP2_HEADER_BYTES, MAX_ZVP2_PROOF_BYTES, PallasSpendAuthCurve,
-    Secp256k1Affine, Secp256k1Curve, Secp256k1Fq, Secp256k1Fr, Secp256k1Projective,
+    PoseidonKdf, Secp256k1Affine, Secp256k1Curve, Secp256k1Fq, Secp256k1Fr, Secp256k1Projective,
     ZK_POCE_BUNDLE_KIND, ZVP2_MAGIC, ZVP2_VERSION, ZkPoceBenchmarkReport, ZkPoceBundle,
-    ZkPoceBundleHeader, ZkPoceCrsSummary, ZkPoceProof, ZkPoceSigmaProof, ZkPoceVerificationReport,
-    claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve,
+    ZkPoceBundleHeader, ZkPoceCrsSummary, ZkPoceKdfMode, ZkPoceProof, ZkPoceSigmaProof,
+    ZkPoceVerificationReport, claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve,
     compute_factored_exponents_native, create_zkpoce_bundle, create_zkpoce_bundle_with_curve,
-    read_zkpoce_bundle, secp256k1_from_evm_uncompressed, secp256k1_from_sec1_compressed,
-    secp256k1_to_evm_uncompressed, secp256k1_to_sec1_compressed, setup_zkpoce_params,
-    verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve, write_zkpoce_bundle,
-    zkpoce_benchmark_report,
+    create_zkpoce_bundle_with_curve_and_kdf, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
+    secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed, secp256k1_to_sec1_compressed,
+    setup_zkpoce_params, setup_zkpoce_params_with_kdf, verify_zkpoce_bundle,
+    verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve, write_zkpoce_bundle,
+    zkpoce_benchmark_report, zkpoce_benchmark_report_with_kdf,
 };
 
 #[cfg(test)]

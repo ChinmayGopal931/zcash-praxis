@@ -59,7 +59,7 @@ use praxis_ironwood::{
         create_zkpoce_bundle_with_curve, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
         secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
         secp256k1_to_sec1_compressed, verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve,
-        write_zkpoce_bundle, zkpoce_benchmark_report,
+        write_zkpoce_bundle,
     },
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
@@ -3288,6 +3288,7 @@ fn cmd_zkpoce_claim(args: &mut impl Iterator<Item = String>) -> Result<(), Strin
 fn cmd_zkpoce_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let mut rounds: usize = 40;
     let mut json_out = false;
+    let mut kdf_mode = praxis_ironwood::ZkPoceKdfMode::Blake3V1;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -3296,6 +3297,18 @@ fn cmd_zkpoce_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String
                 rounds = s
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --rounds: {e}"))?;
+            }
+            "--kdf" => {
+                let s = req_opt(args.next(), "--kdf")?;
+                kdf_mode = match s.as_str() {
+                    "blake3" | "blake3-v1" => praxis_ironwood::ZkPoceKdfMode::Blake3V1,
+                    "poseidon" | "poseidon-v2" => praxis_ironwood::ZkPoceKdfMode::PoseidonV2,
+                    other => {
+                        return Err(format!(
+                            "unknown --kdf '{other}' (expected blake3 or poseidon)"
+                        ));
+                    }
+                };
             }
             "--json" => json_out = true,
             other => return Err(format!("unknown option '{other}' for zkpoce-demo")),
@@ -3311,7 +3324,7 @@ fn cmd_zkpoce_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String
         ));
     }
 
-    let report = zkpoce_benchmark_report(rounds)?;
+    let report = praxis_ironwood::zkpoce_benchmark_report_with_kdf(rounds, kdf_mode)?;
 
     // Run 4 live adversarial seller-cheat checks on a freshly serialized/parsed ZVP2 bundle.
     let mut rng = StdRng::seed_from_u64(0x2702_D3A0);

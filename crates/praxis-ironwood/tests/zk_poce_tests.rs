@@ -414,3 +414,52 @@ fn zkpoce_vs_cut_and_choose_benchmark_shows_20x_wire_reduction_at_k40() {
     assert!(report.wire_compression_ratio > 19.0);
     assert!(report.zvp2_wire_bytes < 5 * 1024 * 1024);
 }
+
+#[test]
+fn zvp2_poseidon_v2_streaming_verify_and_constraint_reduction() {
+    use praxis_ironwood::zk_poce::{
+        PallasSpendAuthCurve, ZkPoceKdfMode, create_zkpoce_bundle_with_curve_and_kdf,
+        setup_zkpoce_params_with_kdf, verify_zkpoce_stream_with_curve,
+    };
+    let (manifest, pairing_wit) = make_statement(2027);
+    let blake3_crs =
+        setup_zkpoce_params_with_kdf(&manifest.praxis_params, ZkPoceKdfMode::Blake3V1).unwrap();
+    let poseidon_crs =
+        setup_zkpoce_params_with_kdf(&manifest.praxis_params, ZkPoceKdfMode::PoseidonV2).unwrap();
+    assert!(
+        poseidon_crs.num_constraints + 95_000 < blake3_crs.num_constraints,
+        "expected PoseidonV2 ({}) to save >95k R1CS constraints vs Blake3V1 ({})",
+        poseidon_crs.num_constraints,
+        blake3_crs.num_constraints
+    );
+    assert_ne!(blake3_crs.vk_digest_hex, poseidon_crs.vk_digest_hex);
+
+    let mut rng = StdRng::seed_from_u64(0x905E_1D04);
+    let secret = pallas::Scalar::from(0xCAFE_BABE_1234_5678u64);
+    let expected_y = spend_auth_g() * secret;
+
+    let bundle = create_zkpoce_bundle_with_curve_and_kdf::<PallasSpendAuthCurve, _>(
+        &manifest,
+        secret,
+        ZkPoceKdfMode::PoseidonV2,
+        &mut rng,
+    )
+    .expect("PoseidonV2 lock");
+    assert_eq!(bundle.header.kdf_mode, ZkPoceKdfMode::PoseidonV2);
+
+    let mut wire = Vec::new();
+    write_zkpoce_bundle(&mut wire, &bundle).expect("write ZVP2 PoseidonV2");
+
+    // Constant-RAM streaming verifier (Read + Seek)
+    let mut cur = Cursor::new(&wire);
+    let stream_rep =
+        verify_zkpoce_stream_with_curve::<PallasSpendAuthCurve, _>(&mut cur, Some(&expected_y))
+            .expect("streaming verify PoseidonV2");
+    assert_eq!(stream_rep.vk_digest_hex, poseidon_crs.vk_digest_hex);
+
+    // Buffered read + verify + claim
+    let parsed = read_zkpoce_bundle(&mut Cursor::new(&wire)).expect("read ZVP2 PoseidonV2");
+    verify_zkpoce_bundle(&parsed, Some(&expected_y)).expect("buffered verify PoseidonV2");
+    let claimed = claim_zkpoce_adaptor_secret(&parsed, &pairing_wit).expect("claim PoseidonV2");
+    assert_eq!(claimed, secret);
+}
