@@ -1304,14 +1304,13 @@ fn enforce_fq_bilinear_eq(
         neg: false,
         mag: k_bias_bigu.clone(),
     });
-    debug_assert!(!k_biased_max.neg);
+    assert!(!k_biased_max.neg, "k_biased_max must be non-negative");
     let k_total_bits = k_biased_max.mag.bit_len().max(1);
-    debug_assert!(
+    assert!(
         k_total_bits <= 3 * LIMB_BITS,
         "CRT bound exceeded: k_total_bits = {k_total_bits} > {}",
         3 * LIMB_BITS
     );
-    #[cfg(debug_assertions)]
     {
         let e_abs_max = if e_min.mag.cmp_mag(&e_max.mag) != std::cmp::Ordering::Less {
             e_min.mag.clone()
@@ -1330,7 +1329,7 @@ fn enforce_fq_bilinear_eq(
         let total_e_bound = e_abs_max.add(&k_abs_max.mul(&p_bigu));
         let q_bigu = BigU::from_limbs(&<Fr as PrimeField>::MODULUS.0);
         let crt_mod = BigU::one().shl_bits(3 * LIMB_BITS).mul(&q_bigu);
-        debug_assert!(
+        assert!(
             total_e_bound.cmp_mag(&crt_mod) == std::cmp::Ordering::Less,
             "CRT modulus 2^{} * q exceeded by total_e_bound",
             3 * LIMB_BITS
@@ -1464,7 +1463,7 @@ fn enforce_fq_bilinear_eq(
             s_t_max = s_t_max.add(&bp);
         }
 
-        debug_assert!(
+        assert!(
             s_t_min.mag.bit_len() <= 250 && s_t_max.mag.bit_len() <= 250,
             "s_t exceeded q/2 safety margin at limb {t}"
         );
@@ -1481,9 +1480,9 @@ fn enforce_fq_bilinear_eq(
         };
         let carry_bias_fr = Fr::from(carry_bias_u128);
         let carry_span = carry_max.add(&BigI::from_i128(carry_bias_u128 as i128));
-        debug_assert!(!carry_span.neg);
+        assert!(!carry_span.neg, "carry_span underflowed at limb {t}");
         let carry_total_bits = carry_span.mag.bit_len().max(1);
-        debug_assert!(
+        assert!(
             carry_total_bits <= 126,
             "carry_total_bits {carry_total_bits} exceeded 126 at limb {t}"
         );

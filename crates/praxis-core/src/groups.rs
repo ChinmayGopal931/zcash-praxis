@@ -35,6 +35,12 @@ pub trait BilinearGroups: Sized {
     fn g2_add(a: &Self::G2, b: &Self::G2) -> Self::G2;
     fn gt_add(a: &Self::GT, b: &Self::GT) -> Self::GT;
 
+    /// In-place `GT` group addition (`*a += *b`), avoiding 384B/576B value copies in tight loops.
+    #[inline(always)]
+    fn gt_add_assign(a: &mut Self::GT, b: &Self::GT) {
+        *a = Self::gt_add(a, b);
+    }
+
     fn gt_sub(a: &Self::GT, b: &Self::GT) -> Self::GT;
     fn gt_neg(a: &Self::GT) -> Self::GT;
     fn gt_is_zero(a: &Self::GT) -> bool;
@@ -134,6 +140,10 @@ impl<F: PrimeField + FftField> BilinearGroups for ExpGroupsFor<F> {
     }
     fn gt_add(a: &F, b: &F) -> F {
         *a + *b
+    }
+    #[inline(always)]
+    fn gt_add_assign(a: &mut F, b: &F) {
+        *a += *b;
     }
 
     fn gt_sub(a: &F, b: &F) -> F {
@@ -712,6 +722,11 @@ impl BilinearGroups for Bn254Groups {
         *a + *b
     }
 
+    #[inline(always)]
+    fn gt_add_assign(a: &mut Self::GT, b: &Self::GT) {
+        a.0 *= &b.0;
+    }
+
     fn gt_sub(a: &Self::GT, b: &Self::GT) -> Self::GT {
         *a - *b
     }
@@ -1256,6 +1271,11 @@ impl BilinearGroups for Bw6761Groups {
 
     fn gt_add(a: &Self::GT, b: &Self::GT) -> Self::GT {
         *a + *b
+    }
+
+    #[inline(always)]
+    fn gt_add_assign(a: &mut Self::GT, b: &Self::GT) {
+        a.0 *= &b.0;
     }
 
     fn gt_sub(a: &Self::GT, b: &Self::GT) -> Self::GT {

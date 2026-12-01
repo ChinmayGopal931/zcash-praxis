@@ -139,6 +139,48 @@ pub const fn wire_byte_len_v2(params: &Params, curve_id: CurveId) -> usize {
         + curve_id.gt_compressed_bytes()
 }
 
+/// Checked serialized byte size of a compressed `ZCPX` v2 ciphertext for untrusted `Params`.
+pub fn checked_wire_byte_len_v2(params: &Params, curve_id: CurveId) -> Option<usize> {
+    let g1_bytes = count_g1(params).checked_mul(curve_id.g1_compressed_bytes())?;
+    let g2_bytes = count_g2(params).checked_mul(curve_id.g2_compressed_bytes())?;
+    WIRE_HEADER_BYTES_V2
+        .checked_add(g1_bytes)?
+        .checked_add(g2_bytes)?
+        .checked_add(curve_id.gt_compressed_bytes())
+}
+
+fn read_gt_bn254<R: Read>(r: &mut R) -> Result<PairingOutput<Bn254>> {
+    let gt_fq12 = <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
+    if gt_fq12.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+    if gt_fq12.pow(Fr::MODULUS) != ark_bn254::Fq12::one() {
+        return Err(PraxisError::DecryptionError(
+            "GT element is not in the prime-order r subgroup".into(),
+        ));
+    }
+    Ok(PairingOutput::<Bn254>(gt_fq12))
+}
+
+fn read_gt_bw6_761<R: Read>(r: &mut R) -> Result<PairingOutput<BW6_761>> {
+    let gt_fq6 = <ark_bw6_761::Fq6 as CanonicalDeserialize>::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
+    if gt_fq6.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+    if gt_fq6.pow(Bw6Fr::MODULUS) != ark_bw6_761::Fq6::one() {
+        return Err(PraxisError::DecryptionError(
+            "GT element is not in the prime-order r subgroup".into(),
+        ));
+    }
+    Ok(PairingOutput::<BW6_761>(gt_fq6))
+}
+
 fn write_g1<W: Write>(w: &mut W, pt: &G1Projective) -> Result<()> {
     pt.into_affine()
         .serialize_compressed(w)
@@ -413,14 +455,7 @@ pub fn read_ciphertext_bn254<R: Read>(
     let g2_plain = read_sector_g2(r, params)?;
     let g2_alpha = read_sector_g2(r, params)?;
 
-    let gt_fq12 = <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(r)
-        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
-    if gt_fq12.is_zero() {
-        return Err(PraxisError::DecryptionError(
-            "GT element must be non-zero".into(),
-        ));
-    }
-    let gt = PairingOutput::<Bn254>(gt_fq12);
+    let gt = read_gt_bn254(r)?;
 
     Ok(Ciphertext {
         l1,
@@ -1939,14 +1974,7 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     let (lam0, psi0) = eval_sector(r)?;
     let (lam1, psi1) = eval_sector(r)?;
 
-    let gt_fq12 = <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(r)
-        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
-    if gt_fq12.is_zero() {
-        return Err(PraxisError::DecryptionError(
-            "GT element must be non-zero".into(),
-        ));
-    }
-    let gt = PairingOutput::<Bn254>(gt_fq12);
+    let gt = read_gt_bn254(r)?;
     if Bn254Groups::gt_is_invalid(&lam0)
         || Bn254Groups::gt_is_invalid(&lam1)
         || Bn254Groups::gt_is_invalid(&psi0)
@@ -2050,6 +2078,11 @@ pub fn write_ciphertext_bn254_v2<W: Write>(
     ct: &Ciphertext<Bn254Groups>,
 ) -> Result<()> {
     params.validate_bn254()?;
+    if params.curve_id()? != CurveId::Bn254 {
+        return Err(PraxisError::InvalidParams(
+            "write_ciphertext_bn254_v2 requires CurveId::Bn254 params".into(),
+        ));
+    }
     if !ct.check_counts(params) {
         return Err(PraxisError::EncryptionError(
             "ciphertext element counts do not match Params".into(),
@@ -2100,6 +2133,11 @@ pub fn read_ciphertext_bn254_v2<R: Read>(
     params: &Params,
 ) -> Result<Ciphertext<Bn254Groups>> {
     params.validate_bn254()?;
+    if params.curve_id()? != CurveId::Bn254 {
+        return Err(PraxisError::InvalidParams(
+            "read_ciphertext_bn254_v2 requires CurveId::Bn254 params".into(),
+        ));
+    }
     let header = read_header_v2(r, params, CurveId::Bn254)?;
 
     let n_cols = params.n_vars + 1;
@@ -2148,14 +2186,7 @@ pub fn read_ciphertext_bn254_v2<R: Read>(
     let g2_plain = read_sector_g2(r, params)?;
     let g2_alpha = read_sector_g2(r, params)?;
 
-    let gt_fq12 = <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(r)
-        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
-    if gt_fq12.is_zero() {
-        return Err(PraxisError::DecryptionError(
-            "GT element must be non-zero".into(),
-        ));
-    }
-    let gt = PairingOutput::<Bn254>(gt_fq12);
+    let gt = read_gt_bn254(r)?;
 
     Ok(Ciphertext {
         l1,
@@ -2457,14 +2488,7 @@ pub fn read_ciphertext_bw6_761<R: Read>(
     let g2_plain = read_sector_g2_bw6(r, params)?;
     let g2_alpha = read_sector_g2_bw6(r, params)?;
 
-    let gt_fq6 = <ark_bw6_761::Fq6 as CanonicalDeserialize>::deserialize_compressed(r)
-        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
-    if gt_fq6.is_zero() {
-        return Err(PraxisError::DecryptionError(
-            "GT element must be non-zero".into(),
-        ));
-    }
-    let gt = PairingOutput::<BW6_761>(gt_fq6);
+    let gt = read_gt_bw6_761(r)?;
 
     Ok(Ciphertext {
         l1,
@@ -3734,14 +3758,7 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
     let (lam0, psi0) = eval_sector(r)?;
     let (lam1, psi1) = eval_sector(r)?;
 
-    let gt_fq6 = <ark_bw6_761::Fq6 as CanonicalDeserialize>::deserialize_compressed(r)
-        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
-    if gt_fq6.is_zero() {
-        return Err(PraxisError::DecryptionError(
-            "GT element must be non-zero".into(),
-        ));
-    }
-    let gt = PairingOutput::<BW6_761>(gt_fq6);
+    let gt = read_gt_bw6_761(r)?;
     if Bw6761Groups::gt_is_invalid(&lam0)
         || Bw6761Groups::gt_is_invalid(&lam1)
         || Bw6761Groups::gt_is_invalid(&psi0)

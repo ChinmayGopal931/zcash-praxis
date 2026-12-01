@@ -167,11 +167,22 @@ pub fn overwrite_public_input_bits_in_witness(
 pub fn bls12_377_groth16_params(num_public_inputs: usize, mode: PublicInputMode) -> Result<Params> {
     let (n_vars, gates_max) = match mode {
         PublicInputMode::Pinned => {
-            let vars = 1_390_376usize
-                .checked_add(num_public_inputs * PUBLIC_INPUT_STRIDE)
+            let input_vars = num_public_inputs
+                .checked_mul(PUBLIC_INPUT_STRIDE)
                 .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
-            let gates = 3_686usize + 2 * num_public_inputs;
-            (vars.max(1_400_000), gates.next_multiple_of(11).max(3_740))
+            let vars = 1_390_376usize
+                .checked_add(input_vars)
+                .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
+            let input_gates = num_public_inputs
+                .checked_mul(2)
+                .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+            let gates = 3_686usize
+                .checked_add(input_gates)
+                .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+            let gates_rounded = gates
+                .checked_next_multiple_of(11)
+                .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+            (vars.max(1_400_000), gates_rounded.max(3_740))
         }
         PublicInputMode::Dynamic => {
             if num_public_inputs == 0 {
@@ -179,12 +190,24 @@ pub fn bls12_377_groth16_params(num_public_inputs: usize, mode: PublicInputMode)
             } else {
                 let per_input_vars = PUBLIC_INPUT_STRIDE + 63 * 2 + 382 * FQ_BITS; // 144_646
                 let per_input_gates = 1 + 63 * 8 + 4; // 509
+                let input_vars = num_public_inputs
+                    .checked_mul(per_input_vars)
+                    .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
                 let vars = 1_390_376usize
-                    .checked_add(num_public_inputs * per_input_vars)
+                    .checked_add(input_vars)
                     .and_then(|v| v.checked_add(2 * FQ_BITS + 828 * FQ_BITS + 8_192))
                     .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
-                let gates = 3_686usize + num_public_inputs * per_input_gates + 2 + 828 + 22;
-                (vars, gates.next_multiple_of(11))
+                let input_gates = num_public_inputs
+                    .checked_mul(per_input_gates)
+                    .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+                let gates = 3_686usize
+                    .checked_add(input_gates)
+                    .and_then(|g| g.checked_add(2 + 828 + 22))
+                    .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+                let gates_rounded = gates
+                    .checked_next_multiple_of(11)
+                    .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+                (vars, gates_rounded)
             }
         }
     };
@@ -1858,7 +1881,15 @@ fn synthesize_bls12_377_groth16(
                     | (usize::from(v1) << 1)
                     | (usize::from(v2) << 2)
                     | (usize::from(v3) << 3);
-                let (sel_x_val, sel_y_val) = table[d_val].xy().expect("table pt != O");
+                let mut table_xy = [(Bw6Fr::zero(), Bw6Fr::zero()); 16];
+                for (slot, pt) in table_xy.iter_mut().zip(table.iter()) {
+                    *slot = pt.xy().ok_or_else(|| {
+                        PraxisError::InvalidWitness(
+                            "Dynamic MSM window table collided with point at infinity".into(),
+                        )
+                    })?;
+                }
+                let (sel_x_val, sel_y_val) = table_xy[d_val];
 
                 let s_forms: [Vec<(usize, Bw6Fr)>; 4] = [
                     vec![
@@ -1872,11 +1903,11 @@ fn synthesize_bls12_377_groth16(
                     vec![(p_lo.0, Bw6Fr::one())],
                 ];
 
-                let build_t_form = |coord_fn: &dyn Fn(G1Affine) -> Bw6Fr, u_idx: usize| {
-                    let c0 = coord_fn(table[u_idx]);
-                    let c1 = coord_fn(table[u_idx + 4]);
-                    let c2 = coord_fn(table[u_idx + 8]);
-                    let c3 = coord_fn(table[u_idx + 12]);
+                let build_t_form = |coord_fn: &dyn Fn((Bw6Fr, Bw6Fr)) -> Bw6Fr, u_idx: usize| {
+                    let c0 = coord_fn(table_xy[u_idx]);
+                    let c1 = coord_fn(table_xy[u_idx + 4]);
+                    let c2 = coord_fn(table_xy[u_idx + 8]);
+                    let c3 = coord_fn(table_xy[u_idx + 12]);
                     // t0*c0 + t1*c1 + t2*c2 + t3*c3 where
                     // t0 = 1 - b2 - b3 + p_hi, t1 = b2 - p_hi, t2 = b3 - p_hi, t3 = p_hi
                     vec![
@@ -1890,7 +1921,7 @@ fn synthesize_bls12_377_groth16(
                 let sel_x = SymFq::alloc(&mut b, sel_x_val);
                 let mut gx = Gate::empty();
                 for (u_idx, sf) in s_forms.iter().enumerate() {
-                    let tf = build_t_form(&|pt| pt.xy().unwrap().0, u_idx);
+                    let tf = build_t_form(&|xy| xy.0, u_idx);
                     gx.add_product(sf.clone(), tf);
                 }
                 gx.linear = sel_x.to_sparse_form();
@@ -1899,7 +1930,7 @@ fn synthesize_bls12_377_groth16(
                 let sel_y = SymFq::alloc(&mut b, sel_y_val);
                 let mut gy = Gate::empty();
                 for (u_idx, sf) in s_forms.iter().enumerate() {
-                    let tf = build_t_form(&|pt| pt.xy().unwrap().1, u_idx);
+                    let tf = build_t_form(&|xy| xy.1, u_idx);
                     gy.add_product(sf.clone(), tf);
                 }
                 gy.linear = sel_y.to_sparse_form();
@@ -1912,8 +1943,14 @@ fn synthesize_bls12_377_groth16(
             let o_63 = msm_window_offset(i, 63);
             let p0 = o_63;
             let p1 = (o_63.into_group() + base_g).into_affine();
-            let (p0x, p0y) = p0.xy().expect("p0 != O");
-            let (p1x, p1y) = p1.xy().expect("p1 != O");
+            let (p0x, p0y) = p0.xy().ok_or_else(|| {
+                PraxisError::InvalidWitness("Dynamic MSM bit-252 offset p0 is infinity".into())
+            })?;
+            let (p1x, p1y) = p1.xy().ok_or_else(|| {
+                PraxisError::InvalidWitness(
+                    "Dynamic MSM bit-252 point p1 collided with point at infinity".into(),
+                )
+            })?;
             let b252 = b_vars[252];
             let v252 = input_bools[i][252];
 

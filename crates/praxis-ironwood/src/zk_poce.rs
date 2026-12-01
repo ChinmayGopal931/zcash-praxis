@@ -60,14 +60,15 @@ use ark_r1cs_std::{
 use ark_relations::r1cs::{
     ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, OptimizationGoal, SynthesisError,
 };
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Valid};
+use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress, Valid, Validate};
 use ark_snark::SNARK;
 use ff::{Field as FfField, PrimeField as FfPrimeField};
 use group::{Group, GroupEncoding};
 use pasta_curves::pallas;
 use praxis_core::{
-    BilinearGroups, Blake3FormOracle, Blake3Kdf, Coins, FormOracle, Kdf, Msg, Params, RowPoints,
-    Seed, SparsePublicParams, SparseQap, WIRE_HEADER_BYTES, WIRE_VERSION, decrypt_streaming_bn254,
+    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, Coins, FormOracle, Kdf, Msg, Params,
+    RowPoints, Seed, SparsePublicParams, SparseQap, WIRE_HEADER_BYTES, WIRE_VERSION,
+    decrypt_streaming_bn254,
     enc::ScalarCoins,
     encrypt_streaming_bn254_with_coins, params_fingerprint,
     published::{count_g1, count_g2},
@@ -617,14 +618,29 @@ struct RlcFoldResult {
     num_g2: usize,
 }
 
-fn validate_and_fold_zcpx_v1(
+#[derive(Clone, Debug)]
+struct RlcHeaderAndChallenges {
+    rho_1: Fr,
+    rho_2: Fr,
+    ct_gt: PairingOutput<Bn254>,
+    seed: Seed,
+    cm: Msg,
+    rlc_digest: [u8; 32],
+    num_g1: usize,
+    num_g2: usize,
+    g1_start: usize,
+    g2_start: usize,
+    gt_start: usize,
+}
+
+fn parse_and_hash_zcpx_v1_rlc(
     params: &Params,
     manifest_bytes: &[u8],
     adaptor_curve: AdaptorCurveId,
     adaptor_pub_y_bytes: &[u8],
     d_offset_bytes: &[u8; 32],
     ct_bytes: &[u8],
-) -> Result<RlcFoldResult, String> {
+) -> Result<RlcHeaderAndChallenges, String> {
     params
         .validate_bn254()
         .map_err(|e| format!("invalid BN254 params: {e}"))?;
@@ -698,8 +714,40 @@ fn validate_and_fold_zcpx_v1(
         return Err("degenerate zero Fiat-Shamir RLC challenge".into());
     }
 
+    Ok(RlcHeaderAndChallenges {
+        rho_1,
+        rho_2,
+        ct_gt,
+        seed,
+        cm,
+        rlc_digest,
+        num_g1,
+        num_g2,
+        g1_start,
+        g2_start,
+        gt_start,
+    })
+}
+
+fn validate_and_fold_zcpx_v1(
+    params: &Params,
+    manifest_bytes: &[u8],
+    adaptor_curve: AdaptorCurveId,
+    adaptor_pub_y_bytes: &[u8],
+    d_offset_bytes: &[u8; 32],
+    ct_bytes: &[u8],
+) -> Result<RlcFoldResult, String> {
+    let hdr = parse_and_hash_zcpx_v1_rlc(
+        params,
+        manifest_bytes,
+        adaptor_curve,
+        adaptor_pub_y_bytes,
+        d_offset_bytes,
+        ct_bytes,
+    )?;
+
     // 4. Chunked parallel Validate::Yes deserialization + Pippenger MSM for G1
-    let g1_slice = &ct_bytes[g1_start..g2_start];
+    let g1_slice = &ct_bytes[hdr.g1_start..hdr.g2_start];
     let mut c_1_proj = G1Projective::zero();
     let mut rho1_base = Fr::one();
     for chunk in g1_slice.chunks(G1_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES) {
@@ -717,15 +765,24 @@ fn validate_and_fold_zcpx_v1(
         let mut cur = rho1_base;
         for _ in 0..count {
             pows.push(cur);
-            cur *= rho_1;
+            cur *= hdr.rho_1;
         }
         rho1_base = cur;
         c_1_proj += G1Projective::msm_unchecked(&pts, &pows);
     }
 
-    // 5. Chunked parallel Validate::Yes (including G2 subgroup check!) + Pippenger MSM for G2
-    let g2_slice = &ct_bytes[g2_start..gt_start];
+    // 5. Chunked parallel on-curve G2 deserialization + Pippenger MSM for C_2 +
+    //    batched 10 x 14-bit RLC subgroup check (soundness error <= 10069^-10 < 2^-132.9
+    //    against every cofactor prime dividing BN254 h_2, including its smallest prime 10069).
+    const G2_SUBGROUP_TRIALS: usize = 10;
+    const BN254_H2_MIN_PRIME: u64 = 10_069;
+    let g2_slice = &ct_bytes[hdr.g2_start..hdr.gt_start];
     let mut c_2_proj = G2Projective::zero();
+    let mut g2_sg_accs = [G2Projective::zero(); G2_SUBGROUP_TRIALS];
+    let mut sg_xof = blake3::Hasher::new()
+        .update(b"zcash-praxis/zk-poce/g2-subgroup-rlc/v1")
+        .update(&hdr.rlc_digest)
+        .finalize_xof();
     let mut rho2_base = Fr::one();
     for chunk in g2_slice.chunks(G2_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES) {
         let count = chunk.len() / BN254_G2_COMPRESSED_BYTES;
@@ -733,8 +790,12 @@ fn validate_and_fold_zcpx_v1(
             .par_chunks_exact(BN254_G2_COMPRESSED_BYTES)
             .enumerate()
             .map(|(idx, slot)| {
-                G2Affine::deserialize_compressed(slot)
-                    .map_err(|e| format!("invalid G2 point (or bad subgroup) at offset {idx}: {e}"))
+                let pt = G2Affine::deserialize_with_mode(slot, Compress::Yes, Validate::No)
+                    .map_err(|e| format!("invalid G2 point at offset {idx}: {e}"))?;
+                if !pt.is_on_curve() {
+                    return Err(format!("off-curve G2 point at offset {idx}"));
+                }
+                Ok(pt)
             })
             .collect::<Result<Vec<_>, String>>()?;
 
@@ -742,23 +803,64 @@ fn validate_and_fold_zcpx_v1(
         let mut cur = rho2_base;
         for _ in 0..count {
             pows.push(cur);
-            cur *= rho_2;
+            cur *= hdr.rho_2;
         }
         rho2_base = cur;
-        c_2_proj += G2Projective::msm_unchecked(&pts, &pows);
+
+        let mut trial_bytes = vec![0u8; G2_SUBGROUP_TRIALS * count * 2];
+        sg_xof.fill(&mut trial_bytes);
+
+        let (c2_chunk, sg_chunks) = rayon::join(
+            || G2Projective::msm_unchecked(&pts, &pows),
+            || {
+                (0..G2_SUBGROUP_TRIALS)
+                    .into_par_iter()
+                    .map(|t| {
+                        let base_off = t * count * 2;
+                        let scalars: Vec<BigInt<4>> = (0..count)
+                            .map(|i| {
+                                let lo = trial_bytes[base_off + 2 * i];
+                                let hi = trial_bytes[base_off + 2 * i + 1];
+                                let w = 1
+                                    + (u64::from(u16::from_le_bytes([lo, hi]))
+                                        % (BN254_H2_MIN_PRIME - 1));
+                                BigInt([w, 0, 0, 0])
+                            })
+                            .collect();
+                        G2Projective::msm_bigint(&pts, &scalars)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        c_2_proj += c2_chunk;
+        for (acc, delta) in g2_sg_accs.iter_mut().zip(sg_chunks) {
+            *acc += delta;
+        }
+    }
+
+    let c_2_aff = c_2_proj.into_affine();
+    if !c_2_aff.is_in_correct_subgroup_assuming_on_curve() {
+        return Err("G2 folded point C_2 failed prime-order subgroup check".into());
+    }
+    let sg_affs = G2Projective::normalize_batch(&g2_sg_accs);
+    let bad_sg = sg_affs
+        .par_iter()
+        .any(|pt| !pt.is_in_correct_subgroup_assuming_on_curve());
+    if bad_sg {
+        return Err("G2 ciphertext contains wrong-subgroup element".into());
     }
 
     Ok(RlcFoldResult {
-        rho_1,
-        rho_2,
+        rho_1: hdr.rho_1,
+        rho_2: hdr.rho_2,
         c_1: c_1_proj.into_affine(),
-        c_2: c_2_proj.into_affine(),
-        ct_gt,
-        seed,
-        cm,
-        rlc_digest,
-        num_g1,
-        num_g2,
+        c_2: c_2_aff,
+        ct_gt: hdr.ct_gt,
+        seed: hdr.seed,
+        cm: hdr.cm,
+        rlc_digest: hdr.rlc_digest,
+        num_g1: hdr.num_g1,
+        num_g2: hdr.num_g2,
     })
 }
 
@@ -3329,7 +3431,7 @@ struct ZkPoceVerifyingKey {
 }
 
 impl ZkPoceVerifyingKey {
-    fn digest(&self) -> [u8; 32] {
+    fn digest(&self, h_slot_g1: &G1Affine, g_slot: &[G1Affine]) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(b"zcash-praxis/zk-poce/vk/v1");
         let mut buf = Vec::new();
@@ -3341,7 +3443,13 @@ impl ZkPoceVerifyingKey {
         self.eta_gamma_slot_g2
             .serialize_compressed(&mut buf)
             .unwrap();
+        buf.extend_from_slice(&(self.gamma_abc_pub.len() as u64).to_le_bytes());
         for pt in &self.gamma_abc_pub {
+            pt.serialize_compressed(&mut buf).unwrap();
+        }
+        h_slot_g1.serialize_compressed(&mut buf).unwrap();
+        buf.extend_from_slice(&(g_slot.len() as u64).to_le_bytes());
+        for pt in g_slot {
             pt.serialize_compressed(&mut buf).unwrap();
         }
         h.update(&buf);
@@ -3426,7 +3534,7 @@ fn build_zkpoce_crs(params: &Params) -> Result<Arc<ZkPoceCrs>, String> {
         gamma_slot_g2,
         eta_gamma_slot_g2,
     };
-    let vk_digest = lego_vk.digest();
+    let vk_digest = lego_vk.digest(&h_slot_g1, &g_slot);
 
     Ok(Arc::new(ZkPoceCrs {
         params_fp,
@@ -3786,12 +3894,8 @@ fn add_u256_prod_le(a: &[u8; 32], c: u128, s: u16) -> Option<[u8; 32]> {
 }
 
 fn check_z_si_range(z_bytes: &[u8; 32]) -> bool {
-    // Require 2^144 <= z_si < 2^252 (bytes[31] < 0x10 and at least one bit >= 144 set)
-    if z_bytes[31] >= 0x10 {
-        return false;
-    }
-    // 2^144 is bit 0 of byte 18 (18 * 8 = 144). Any non-zero byte in 18..32 means >= 2^144.
-    z_bytes[18..32].iter().any(|&b| b != 0)
+    // Require 2^144 <= z_si < 2^251 (bytes[31] < 0x08 and at least one bit >= 144 set)
+    check_z_si_in_u251_window(z_bytes)
 }
 
 fn check_z_si_in_u251_window(z_bytes: &[u8; 32]) -> bool {
@@ -3871,10 +3975,11 @@ pub fn create_zkpoce_bundle_with_curve<C: AdaptorCurve, R: RngCore + CryptoRng>(
     )
     .map_err(|e| format!("ZCPX streaming encrypt failed: {e}"))?;
 
-    // 2. Derive RLC challenges & fold C_1, C_2
+    // 2. Derive RLC challenges via streaming BLAKE3 (prover fast-path: skips redundant
+    //    G1/G2 deserialization and Pippenger MSMs since C_1 = enc1(e_1) and C_2 = enc2(e_2))
     let manifest_bytes =
         serde_json::to_vec(manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
-    let rlc = validate_and_fold_zcpx_v1(
+    let rlc_hdr = parse_and_hash_zcpx_v1_rlc(
         &pp.params,
         &manifest_bytes,
         C::CURVE_ID,
@@ -3884,7 +3989,20 @@ pub fn create_zkpoce_bundle_with_curve<C: AdaptorCurve, R: RngCore + CryptoRng>(
     )?;
 
     // 3. Compute exact factored exponents & committed-slot values
-    let exp = compute_factored_exponents_native(&pp, &coins, &form_seed, rlc.rho_1, rlc.rho_2)?;
+    let exp =
+        compute_factored_exponents_native(&pp, &coins, &form_seed, rlc_hdr.rho_1, rlc_hdr.rho_2)?;
+    let rlc = RlcFoldResult {
+        rho_1: rlc_hdr.rho_1,
+        rho_2: rlc_hdr.rho_2,
+        c_1: Bn254Groups::enc1(exp.e_1).into_affine(),
+        c_2: Bn254Groups::enc2(exp.e_2).into_affine(),
+        ct_gt: rlc_hdr.ct_gt,
+        seed: rlc_hdr.seed,
+        cm: rlc_hdr.cm,
+        rlc_digest: rlc_hdr.rlc_digest,
+        num_g1: rlc_hdr.num_g1,
+        num_g2: rlc_hdr.num_g2,
+    };
 
     let m_cols = pp.params.n_vars + 1;
     let ones_vec = vec![Fr::one(); m_cols];
@@ -3894,10 +4012,12 @@ pub fn create_zkpoce_bundle_with_curve<C: AdaptorCurve, R: RngCore + CryptoRng>(
         rho2_vec.push(r2_cur);
         r2_cur *= rlc.rho_2;
     }
-    let z_1_tail =
-        Blake3FormOracle.eval_z(&pp.params, &form_seed, &ones_vec)[pp.params.ring_d..].to_vec();
-    let z_rho2_tail =
-        Blake3FormOracle.eval_z(&pp.params, &form_seed, &rho2_vec)[pp.params.ring_d..].to_vec();
+    let (z_1_all, z_rho2_all) = rayon::join(
+        || Blake3FormOracle.eval_z(&pp.params, &form_seed, &ones_vec),
+        || Blake3FormOracle.eval_z(&pp.params, &form_seed, &rho2_vec),
+    );
+    let z_1_tail = z_1_all[pp.params.ring_d..].to_vec();
+    let z_rho2_tail = z_rho2_all[pp.params.ring_d..].to_vec();
     let (cm_lo, cm_hi) = cm_bytes_to_halves(&rlc.cm);
 
     let mut s_u16 = [0u16; 16];
@@ -4358,10 +4478,12 @@ pub fn verify_zkpoce_bundle_with_curve<C: AdaptorCurve>(
         rho2_vec.push(r2_cur);
         r2_cur *= rlc.rho_2;
     }
-    let z_1_tail = &Blake3FormOracle.eval_z(&h.manifest.praxis_params, &rlc.seed, &ones_vec)
-        [h.manifest.praxis_params.ring_d..];
-    let z_rho2_tail = &Blake3FormOracle.eval_z(&h.manifest.praxis_params, &rlc.seed, &rho2_vec)
-        [h.manifest.praxis_params.ring_d..];
+    let (z_1_all, z_rho2_all) = rayon::join(
+        || Blake3FormOracle.eval_z(&h.manifest.praxis_params, &rlc.seed, &ones_vec),
+        || Blake3FormOracle.eval_z(&h.manifest.praxis_params, &rlc.seed, &rho2_vec),
+    );
+    let z_1_tail = &z_1_all[h.manifest.praxis_params.ring_d..];
+    let z_rho2_tail = &z_rho2_all[h.manifest.praxis_params.ring_d..];
     let (cm_lo, cm_hi) = cm_bytes_to_halves(&rlc.cm);
 
     let mut public_inputs = Vec::with_capacity(crs.num_public_inputs);
@@ -4481,13 +4603,20 @@ pub fn claim_zkpoce_adaptor_secret_with_curve<C: AdaptorCurve>(
     Ok(s)
 }
 
+/// Maximum `k_total_cut_and_choose` rounds allowed in `zkpoce_benchmark_report` to prevent OOM.
+pub const MAX_ZKPOCE_BENCHMARK_ROUNDS: usize = 256;
+
 /// Run a live head-to-head benchmark comparing `k_total_cut_and_choose`-round `ZVWE`
 /// (with `k_open = k_total / 2`) against `k = 1` `ZVP2` single-ciphertext `zk-PoCE`.
 pub fn zkpoce_benchmark_report(
     k_total_cut_and_choose: usize,
 ) -> Result<ZkPoceBenchmarkReport, String> {
-    if k_total_cut_and_choose < 2 || !k_total_cut_and_choose.is_multiple_of(2) {
-        return Err("k_total_cut_and_choose must be an even integer >= 2".into());
+    if !(2..=MAX_ZKPOCE_BENCHMARK_ROUNDS).contains(&k_total_cut_and_choose)
+        || !k_total_cut_and_choose.is_multiple_of(2)
+    {
+        return Err(format!(
+            "k_total_cut_and_choose must be an even integer in 2..={MAX_ZKPOCE_BENCHMARK_ROUNDS}"
+        ));
     }
     let mut rng = StdRng::seed_from_u64(0x2702_2026);
     let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);

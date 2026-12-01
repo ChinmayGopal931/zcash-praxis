@@ -1,6 +1,6 @@
 use ark_bn254::Fr;
 use ark_bw6_761::Fr as Bw6Fr;
-use ark_ff::{BigInt, PrimeField};
+use ark_ff::PrimeField;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PraxisError, Result};
@@ -582,10 +582,11 @@ impl Params {
                 "Params.Valid.tBound_eq failed".into(),
             ));
         }
-        if self.label_bits < F::MODULUS_BIT_SIZE as usize {
+        if self.label_bits != F::MODULUS_BIT_SIZE as usize {
             return Err(PraxisError::InvalidParams(format!(
-                "Params.Valid.label_fit failed for {}-bit field",
-                F::MODULUS_BIT_SIZE
+                "Params.Valid.label_fit failed for {}-bit field (got label_bits={})",
+                F::MODULUS_BIT_SIZE,
+                self.label_bits
             )));
         }
         if self.label_bits.checked_mul(2) != Some(self.name_bits) {
@@ -761,7 +762,6 @@ pub fn i128_to_field<F: PrimeField>(v: i128) -> F {
 
 /// Helper to convert a `u128` into `Fr`.
 pub fn u128_to_fr(v: u128) -> Fr {
-    let _ = BigInt::<4>::default();
     u128_to_field::<Fr>(v)
 }
 

@@ -165,6 +165,7 @@ pub(crate) fn diff_u128_to_i128(s: u128, max_abs: u128) -> Option<i128> {
 }
 
 #[inline]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn parallel_kangaroo_layout(w: u128, num_threads: usize) -> (usize, u128, u128) {
     let sqrt_w = (w as f64).sqrt().max(4.0);
     let half_threads = ((num_threads / 2).max(1) as u128).min((w / 4).max(1)) as usize;
@@ -351,21 +352,43 @@ where
         atomic::{AtomicBool, Ordering},
     };
 
-    let w = 2u128.saturating_mul(max_abs);
-    let shift = B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(max_abs));
-    let shifted = B::gt_add(target, &shift);
+    // Galbraith-Pollard-Ruprai (2010) 3-Kangaroo:
+    // Searches `t in [-max_abs, +max_abs]` using three forward-drifting herds:
+    //   - `Tame`    starting across `[max_abs / 4, 3 * max_abs / 4)`
+    //   - `WildPos` starting at `+target + offset` (position `t + offset`)
+    //   - `WildNeg` starting at `-target + offset` (position `-t + offset`)
+    // Since `max(t, -t) = |t| in [0, max_abs]`, one of the two Wild herds is guaranteed
+    // to lie in `[0, max_abs]` (half the interval width `M` instead of `2M`), and
+    // `WildPos <-> WildNeg` collisions directly yield `2t = d_neg - d_pos`.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Herd {
+        Tame,
+        WildPos,
+        WildNeg,
+    }
 
     const NUM_JUMPS: usize = 32;
     const NUM_ESCAPES: usize = 32;
-    let sqrt_w = (w as f64).sqrt().max(4.0);
-    let (half_threads, mean_jump, stride) = parallel_kangaroo_layout(w, num_threads);
+
+    let n_threads = num_threads.max(3);
+    // Effective half-interval width M = max_abs (one of ±t lies in [0, M]).
+    let m_width = max_abs.max(2);
+    let sqrt_m = (m_width as f64).sqrt().max(4.0);
+    let per_herd = (n_threads / 3).max(1);
+    let total_walkers = 3 * per_herd;
+    // Optimal GPR 3-kangaroo mean jump ~ (total_walkers / 3) * sqrt(M) / 2, scaled by herd count.
+    let mean_jump =
+        (((total_walkers as f64) * sqrt_m / 4.0).round() as u128).clamp(4, (m_width / 4).max(4));
+    let stride = (m_width / (4 * (per_herd as u128)).max(1)).max(1);
     let upper = (2 * mean_jump).max(4);
+
+    let neg_target = B::gt_neg(target);
 
     let mut jump_sizes = [0u128; NUM_JUMPS];
     let mut jump_elems = Vec::with_capacity(NUM_JUMPS);
     let mut xof = blake3::Hasher::new()
-        .update(b"zcash-praxis/kangaroo-jumps/v1")
-        .update(&w.to_le_bytes())
+        .update(b"zcash-praxis/kangaroo-3herd-jumps/v1")
+        .update(&m_width.to_le_bytes())
         .finalize_xof();
     let mut buf = [0u8; 16];
     for (idx, slot) in jump_sizes.iter_mut().enumerate() {
@@ -392,8 +415,8 @@ where
         .max(esc_min.saturating_add(NUM_ESCAPES as u128));
     let esc_range = (esc_max - esc_min).saturating_add(1);
     let mut esc_xof = blake3::Hasher::new()
-        .update(b"praxis-kangaroo-escape")
-        .update(&w.to_le_bytes())
+        .update(b"praxis-kangaroo-3herd-escape")
+        .update(&m_width.to_le_bytes())
         .finalize_xof();
     for idx in 0..NUM_ESCAPES {
         let d = loop {
@@ -407,103 +430,139 @@ where
         escape_points.push(B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(d)));
     }
 
-    let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32).clamp(1, 20);
+    let dp_bits = ((sqrt_m.log2() / 2.0).floor() as u32).clamp(1, 20);
     let dp_mask: u64 = (1u64 << dp_bits) - 1;
-    let max_steps_per_thread = ((step_factor * sqrt_w / ((2 * half_threads) as f64)).ceil() as u64)
+    let sqrt_2m = ((2u128.saturating_mul(m_width)) as f64).sqrt().max(4.0);
+    let max_steps_per_thread = ((step_factor * sqrt_2m / (total_walkers as f64)).ceil() as u64)
         .saturating_add((1u64 << dp_bits) * 4 + 512);
 
-    let dps: Mutex<DpTable<B::GT>> = Mutex::new(HashMap::new());
+    type ThreeHerdDpTable<GT> = HashMap<DpKey<GT>, (Herd, u128)>;
+    let dps: Mutex<ThreeHerdDpTable<B::GT>> = Mutex::new(HashMap::new());
     let found_flag = AtomicBool::new(false);
     let answer: Mutex<Option<i128>> = Mutex::new(None);
 
+    let try_candidate = |t: i128| -> bool {
+        if t.unsigned_abs() <= max_abs
+            && B::gt_scalar_mul(base, i128_to_field::<B::Scalar>(t)) == *target
+        {
+            *answer.lock().unwrap() = Some(t);
+            found_flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+
     std::thread::scope(|s| {
-        for tid in 0..(2 * half_threads) {
-            let is_tame = tid % 2 == 0;
-            let k_idx_usize = tid / 2;
-            let k_idx = k_idx_usize as u128;
-            let thread_id = if is_tame {
-                k_idx_usize
-            } else {
-                half_threads + k_idx_usize
+        for tid in 0..total_walkers {
+            let herd = match tid % 3 {
+                0 => Herd::Tame,
+                1 => Herd::WildPos,
+                _ => Herd::WildNeg,
             };
+            let k_idx_usize = tid / 3;
+            let k_idx = k_idx_usize as u128;
             let dps = &dps;
             let found_flag = &found_flag;
-            let answer = &answer;
             let jump_elems = &jump_elems;
             let escape_dists = &escape_dists;
             let escape_points = &escape_points;
-            let shifted = &shifted;
+            let neg_target = &neg_target;
+            let try_candidate = &try_candidate;
 
             s.spawn(move || {
-                // Space initial walkers across [0, w/4) (and Tame across [w/2, 3w/4)) so
-                // same-herd walkers start well outside each other's jump stride.
                 let offset = k_idx.saturating_mul(stride);
-                let mut pos_or_dist = if is_tame {
-                    (w / 2).saturating_add(offset)
-                } else {
-                    offset
+                let mut pos_or_dist = match herd {
+                    Herd::Tame => (m_width / 2).saturating_add(offset),
+                    Herd::WildPos | Herd::WildNeg => offset,
                 };
-                let mut pt = if is_tame {
-                    B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(pos_or_dist))
-                } else {
-                    B::gt_add(
-                        shifted,
-                        &B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(offset)),
-                    )
+                let mut pt = match herd {
+                    Herd::Tame => B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(pos_or_dist)),
+                    Herd::WildPos => {
+                        let mut p = target.clone();
+                        if offset > 0 {
+                            let off_pt = B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(offset));
+                            B::gt_add_assign(&mut p, &off_pt);
+                        }
+                        p
+                    }
+                    Herd::WildNeg => {
+                        let mut p = neg_target.clone();
+                        if offset > 0 {
+                            let off_pt = B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(offset));
+                            B::gt_add_assign(&mut p, &off_pt);
+                        }
+                        p
+                    }
                 };
                 let mut escapes_taken: usize = 0;
 
-                for _ in 0..max_steps_per_thread {
-                    if found_flag.load(Ordering::Relaxed) {
+                for step in 0..max_steps_per_thread {
+                    if (step & 63) == 0 && found_flag.load(Ordering::Relaxed) {
                         return;
                     }
                     let fp = B::gt_u64_tag(&pt);
                     if (fp & dp_mask) == 0 {
+                        if found_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let dp_hit = {
                             let key = DpKey(fp, pt.clone());
                             let mut guard = dps.lock().unwrap();
                             if let Some(&entry) = guard.get(&key) {
                                 Some(entry)
                             } else {
-                                guard.insert(key, (is_tame, pos_or_dist));
+                                guard.insert(key, (herd, pos_or_dist));
                                 None
                             }
                         };
-                        if let Some((other_tame, other_val)) = dp_hit {
-                            if other_tame != is_tame {
-                                let (tame_pos, wild_dist) = if is_tame {
-                                    (pos_or_dist, other_val)
-                                } else {
-                                    (other_val, pos_or_dist)
-                                };
-                                if tame_pos >= wild_dist {
-                                    let s_val = tame_pos - wild_dist;
-                                    if s_val <= w
-                                        && let Some(t) = diff_u128_to_i128(s_val, max_abs)
-                                        && B::gt_scalar_mul(base, i128_to_field::<B::Scalar>(t))
-                                            == *target
-                                    {
-                                        *answer.lock().unwrap() = Some(t);
-                                        found_flag.store(true, Ordering::Relaxed);
-                                        return;
+                        if let Some((other_herd, other_val)) = dp_hit {
+                            if other_herd != herd {
+                                let cand_t: Option<i128> = match (herd, other_herd) {
+                                    (Herd::Tame, Herd::WildPos) => {
+                                        diff_u128_to_i128(pos_or_dist, other_val)
                                     }
+                                    (Herd::WildPos, Herd::Tame) => {
+                                        diff_u128_to_i128(other_val, pos_or_dist)
+                                    }
+                                    (Herd::Tame, Herd::WildNeg) => {
+                                        diff_u128_to_i128(other_val, pos_or_dist)
+                                    }
+                                    (Herd::WildNeg, Herd::Tame) => {
+                                        diff_u128_to_i128(pos_or_dist, other_val)
+                                    }
+                                    (Herd::WildPos, Herd::WildNeg) => {
+                                        diff_u128_to_i128(other_val, pos_or_dist)
+                                            .filter(|d| (d & 1) == 0)
+                                            .map(|d| d >> 1)
+                                    }
+                                    (Herd::WildNeg, Herd::WildPos) => {
+                                        diff_u128_to_i128(pos_or_dist, other_val)
+                                            .filter(|d| (d & 1) == 0)
+                                            .map(|d| d >> 1)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(t) = cand_t
+                                    && try_candidate(t)
+                                {
+                                    return;
                                 }
                             } else {
                                 // Same-herd DP hit means this walker merged onto an existing
                                 // same-herd trail; take a deterministic escape jump off-trail.
-                                let esc_idx =
-                                    (thread_id.wrapping_mul(13).wrapping_add(escapes_taken))
-                                        & (NUM_ESCAPES - 1);
+                                let esc_idx = (tid.wrapping_mul(13).wrapping_add(escapes_taken))
+                                    & (NUM_ESCAPES - 1);
                                 escapes_taken = escapes_taken.wrapping_add(1);
                                 pos_or_dist = pos_or_dist.saturating_add(escape_dists[esc_idx]);
-                                pt = B::gt_add(&pt, &escape_points[esc_idx]);
+                                B::gt_add_assign(&mut pt, &escape_points[esc_idx]);
                                 continue;
                             }
                         }
                     }
                     let j = ((fp >> 32) as usize) & (NUM_JUMPS - 1);
                     pos_or_dist = pos_or_dist.saturating_add(jump_sizes[j]);
-                    pt = B::gt_add(&pt, &jump_elems[j]);
+                    B::gt_add_assign(&mut pt, &jump_elems[j]);
                 }
             });
         }

@@ -388,7 +388,7 @@ fn bw6_demo_and_groth16_bls12_377_alias_pinned_dynamic_and_zcpx_v2() {
         "BLS12-377 Groth16 verify : PASS",
         "Native Fr_BW6_761 compile: PASS (0 CRT overhead, 1390882 vars, 3688 gates, max 12 prod/gate",
         "Strict witness assign    : PASS (assign_bls12_377_groth16_witness_for_vk)",
-        "ZCPX v2 streaming WE     : PASS (G1=96B, G2=96B, GT=576B, CurveId=Bw6761",
+        "ZCPX v2 streaming WE     : PASS (compact 3-gate relation, G1=96B, G2=96B, GT=576B, CurveId=Bw6761",
         "Tamper & bad-witness chk : PASS (3/3 rejected",
     ] {
         assert!(

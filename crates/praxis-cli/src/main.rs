@@ -71,7 +71,7 @@ fn print_usage() {
 zcash-praxis — Practical Witness Encryption (Praxis) for Zcash Ironwood (NU6.3)
 
 USAGE:
-    zcash-praxis [--rpc-url <URL>] [--rpc-user <USER>] [--rpc-pass <PASS>] <COMMAND> [OPTIONS]
+    zcash-praxis [--rpc-url <URL>] [--rpc-user <USER>] [--rpc-pass <PASS>] [--min-confirmations <N>] <COMMAND> [OPTIONS]
 
 CORE COMMANDS:
     params-info [--curve <all|bn254|bw6-761>] [--json]
@@ -2654,8 +2654,13 @@ impl TryFrom<&ArchAWitnessJson> for ArchAPairingWitness {
 }
 
 fn cmd_vwe_demo(rounds: usize) -> Result<(), String> {
-    if rounds < 2 || !rounds.is_multiple_of(2) {
-        return Err("--rounds must be an even integer >= 2".into());
+    if !(2..=praxis_ironwood::zk_poce::MAX_ZKPOCE_BENCHMARK_ROUNDS).contains(&rounds)
+        || !rounds.is_multiple_of(2)
+    {
+        return Err(format!(
+            "--rounds must be an even integer in 2..={}",
+            praxis_ironwood::zk_poce::MAX_ZKPOCE_BENCHMARK_ROUNDS
+        ));
     }
     let k_open = rounds / 2;
     let mut rng = StdRng::seed_from_u64(0x70E0_2026);
@@ -2773,8 +2778,13 @@ fn cmd_vwe_lock(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
 
-    if rounds < 2 || !rounds.is_multiple_of(2) {
-        return Err("--rounds must be an even integer >= 2".into());
+    if !(2..=praxis_ironwood::zk_poce::MAX_ZKPOCE_BENCHMARK_ROUNDS).contains(&rounds)
+        || !rounds.is_multiple_of(2)
+    {
+        return Err(format!(
+            "--rounds must be an even integer in 2..={}",
+            praxis_ironwood::zk_poce::MAX_ZKPOCE_BENCHMARK_ROUNDS
+        ));
     }
     let out_path = req_opt(out_path, "--out")?;
     let out_wit = req_opt(out_wit, "--out-witness")?;
@@ -3292,8 +3302,13 @@ fn cmd_zkpoce_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String
         }
     }
 
-    if rounds < 2 || !rounds.is_multiple_of(2) {
-        return Err("--rounds must be an even integer >= 2".into());
+    if !(2..=praxis_ironwood::zk_poce::MAX_ZKPOCE_BENCHMARK_ROUNDS).contains(&rounds)
+        || !rounds.is_multiple_of(2)
+    {
+        return Err(format!(
+            "--rounds must be an even integer in 2..={}",
+            praxis_ironwood::zk_poce::MAX_ZKPOCE_BENCHMARK_ROUNDS
+        ));
     }
 
     let report = zkpoce_benchmark_report(rounds)?;
@@ -3771,7 +3786,7 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             groth16_params.d_deg, full_wire_bytes_v2
         );
         println!(
-            "  ZCPX v2 streaming WE     : PASS (G1=96B, G2=96B, GT=576B, CurveId=Bw6761, {expected_compact_len} bytes, enc {dt_enc:.2?}, dec {dt_dec:.2?})"
+            "  ZCPX v2 streaming WE     : PASS (compact 3-gate relation, G1=96B, G2=96B, GT=576B, CurveId=Bw6761, {expected_compact_len} bytes, enc {dt_enc:.2?}, dec {dt_dec:.2?})"
         );
         if let Some(p) = out_file_str {
             println!("  Output ZCPX v2 file      : {p} ({expected_compact_len} bytes)");
