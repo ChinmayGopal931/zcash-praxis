@@ -746,114 +746,120 @@ fn validate_and_fold_zcpx_v1(
         ct_bytes,
     )?;
 
-    // 4. Chunked parallel Validate::Yes deserialization + Pippenger MSM for G1
+    // 4 & 5. Run G1 fold and G2 fold + batched 10x14-bit subgroup RLC concurrently via rayon::join
     let g1_slice = &ct_bytes[hdr.g1_start..hdr.g2_start];
-    let mut c_1_proj = G1Projective::zero();
-    let mut rho1_base = Fr::one();
-    for chunk in g1_slice.chunks(G1_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES) {
-        let count = chunk.len() / BN254_G1_COMPRESSED_BYTES;
-        let pts: Vec<G1Affine> = chunk
-            .par_chunks_exact(BN254_G1_COMPRESSED_BYTES)
-            .enumerate()
-            .map(|(idx, slot)| {
-                G1Affine::deserialize_compressed(slot)
-                    .map_err(|e| format!("invalid G1 point at chunk offset {idx}: {e}"))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-
-        let mut pows = Vec::with_capacity(count);
-        let mut cur = rho1_base;
-        for _ in 0..count {
-            pows.push(cur);
-            cur *= hdr.rho_1;
-        }
-        rho1_base = cur;
-        c_1_proj += G1Projective::msm_unchecked(&pts, &pows);
-    }
-
-    // 5. Chunked parallel on-curve G2 deserialization + Pippenger MSM for C_2 +
-    //    batched 10 x 14-bit RLC subgroup check (soundness error <= 10069^-10 < 2^-132.9
-    //    against every cofactor prime dividing BN254 h_2, including its smallest prime 10069).
-    const G2_SUBGROUP_TRIALS: usize = 10;
-    const BN254_H2_MIN_PRIME: u64 = 10_069;
     let g2_slice = &ct_bytes[hdr.g2_start..hdr.gt_start];
-    let mut c_2_proj = G2Projective::zero();
-    let mut g2_sg_accs = [G2Projective::zero(); G2_SUBGROUP_TRIALS];
-    let mut sg_xof = blake3::Hasher::new()
-        .update(b"zcash-praxis/zk-poce/g2-subgroup-rlc/v1")
-        .update(&hdr.rlc_digest)
-        .finalize_xof();
-    let mut rho2_base = Fr::one();
-    for chunk in g2_slice.chunks(G2_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES) {
-        let count = chunk.len() / BN254_G2_COMPRESSED_BYTES;
-        let pts: Vec<G2Affine> = chunk
-            .par_chunks_exact(BN254_G2_COMPRESSED_BYTES)
-            .enumerate()
-            .map(|(idx, slot)| {
-                let pt = G2Affine::deserialize_with_mode(slot, Compress::Yes, Validate::No)
-                    .map_err(|e| format!("invalid G2 point at offset {idx}: {e}"))?;
-                if !pt.is_on_curve() {
-                    return Err(format!("off-curve G2 point at offset {idx}"));
-                }
-                Ok(pt)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-
-        let mut pows = Vec::with_capacity(count);
-        let mut cur = rho2_base;
-        for _ in 0..count {
-            pows.push(cur);
-            cur *= hdr.rho_2;
-        }
-        rho2_base = cur;
-
-        let mut trial_bytes = vec![0u8; G2_SUBGROUP_TRIALS * count * 2];
-        sg_xof.fill(&mut trial_bytes);
-
-        let (c2_chunk, sg_chunks) = rayon::join(
-            || G2Projective::msm_unchecked(&pts, &pows),
-            || {
-                (0..G2_SUBGROUP_TRIALS)
-                    .into_par_iter()
-                    .map(|t| {
-                        let base_off = t * count * 2;
-                        let scalars: Vec<BigInt<4>> = (0..count)
-                            .map(|i| {
-                                let lo = trial_bytes[base_off + 2 * i];
-                                let hi = trial_bytes[base_off + 2 * i + 1];
-                                let w = 1
-                                    + (u64::from(u16::from_le_bytes([lo, hi]))
-                                        % (BN254_H2_MIN_PRIME - 1));
-                                BigInt([w, 0, 0, 0])
-                            })
-                            .collect();
-                        G2Projective::msm_bigint(&pts, &scalars)
+    let (c1_res, c2_res) = rayon::join(
+        || -> Result<G1Affine, String> {
+            let mut c_1_proj = G1Projective::zero();
+            let mut rho1_base = Fr::one();
+            for chunk in g1_slice.chunks(G1_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES) {
+                let count = chunk.len() / BN254_G1_COMPRESSED_BYTES;
+                let pts: Vec<G1Affine> = chunk
+                    .par_chunks_exact(BN254_G1_COMPRESSED_BYTES)
+                    .enumerate()
+                    .map(|(idx, slot)| {
+                        G1Affine::deserialize_compressed(slot)
+                            .map_err(|e| format!("invalid G1 point at chunk offset {idx}: {e}"))
                     })
-                    .collect::<Vec<_>>()
-            },
-        );
-        c_2_proj += c2_chunk;
-        for (acc, delta) in g2_sg_accs.iter_mut().zip(sg_chunks) {
-            *acc += delta;
-        }
-    }
+                    .collect::<Result<Vec<_>, String>>()?;
 
-    let c_2_aff = c_2_proj.into_affine();
-    if !c_2_aff.is_in_correct_subgroup_assuming_on_curve() {
-        return Err("G2 folded point C_2 failed prime-order subgroup check".into());
-    }
-    let sg_affs = G2Projective::normalize_batch(&g2_sg_accs);
-    let bad_sg = sg_affs
-        .par_iter()
-        .any(|pt| !pt.is_in_correct_subgroup_assuming_on_curve());
-    if bad_sg {
-        return Err("G2 ciphertext contains wrong-subgroup element".into());
-    }
+                let mut pows = Vec::with_capacity(count);
+                let mut cur = rho1_base;
+                for _ in 0..count {
+                    pows.push(cur);
+                    cur *= hdr.rho_1;
+                }
+                rho1_base = cur;
+                c_1_proj += G1Projective::msm_unchecked(&pts, &pows);
+            }
+            Ok(c_1_proj.into_affine())
+        },
+        || -> Result<G2Affine, String> {
+            const G2_SUBGROUP_TRIALS: usize = 10;
+            const BN254_H2_MIN_PRIME: u64 = 10_069;
+            let mut c_2_proj = G2Projective::zero();
+            let mut g2_sg_accs = [G2Projective::zero(); G2_SUBGROUP_TRIALS];
+            let mut sg_xof = blake3::Hasher::new()
+                .update(b"zcash-praxis/zk-poce/g2-subgroup-rlc/v1")
+                .update(&hdr.rlc_digest)
+                .finalize_xof();
+            let mut rho2_base = Fr::one();
+            for chunk in g2_slice.chunks(G2_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES) {
+                let count = chunk.len() / BN254_G2_COMPRESSED_BYTES;
+                let pts: Vec<G2Affine> = chunk
+                    .par_chunks_exact(BN254_G2_COMPRESSED_BYTES)
+                    .enumerate()
+                    .map(|(idx, slot)| {
+                        let pt = G2Affine::deserialize_with_mode(slot, Compress::Yes, Validate::No)
+                            .map_err(|e| format!("invalid G2 point at offset {idx}: {e}"))?;
+                        if !pt.is_on_curve() {
+                            return Err(format!("off-curve G2 point at offset {idx}"));
+                        }
+                        Ok(pt)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+
+                let mut pows = Vec::with_capacity(count);
+                let mut cur = rho2_base;
+                for _ in 0..count {
+                    pows.push(cur);
+                    cur *= hdr.rho_2;
+                }
+                rho2_base = cur;
+
+                let mut trial_bytes = vec![0u8; G2_SUBGROUP_TRIALS * count * 2];
+                sg_xof.fill(&mut trial_bytes);
+
+                let (c2_chunk, sg_chunks) = rayon::join(
+                    || G2Projective::msm_unchecked(&pts, &pows),
+                    || {
+                        (0..G2_SUBGROUP_TRIALS)
+                            .into_par_iter()
+                            .map(|t| {
+                                let base_off = t * count * 2;
+                                let scalars: Vec<BigInt<4>> = (0..count)
+                                    .map(|i| {
+                                        let lo = trial_bytes[base_off + 2 * i];
+                                        let hi = trial_bytes[base_off + 2 * i + 1];
+                                        let w = 1
+                                            + (u64::from(u16::from_le_bytes([lo, hi]))
+                                                % (BN254_H2_MIN_PRIME - 1));
+                                        BigInt([w, 0, 0, 0])
+                                    })
+                                    .collect();
+                                G2Projective::msm_bigint(&pts, &scalars)
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                );
+                c_2_proj += c2_chunk;
+                for (acc, delta) in g2_sg_accs.iter_mut().zip(sg_chunks) {
+                    *acc += delta;
+                }
+            }
+
+            let c_2_aff = c_2_proj.into_affine();
+            if !c_2_aff.is_in_correct_subgroup_assuming_on_curve() {
+                return Err("G2 folded point C_2 failed prime-order subgroup check".into());
+            }
+            let sg_affs = G2Projective::normalize_batch(&g2_sg_accs);
+            let bad_sg = sg_affs
+                .par_iter()
+                .any(|pt| !pt.is_in_correct_subgroup_assuming_on_curve());
+            if bad_sg {
+                return Err("G2 ciphertext contains wrong-subgroup element".into());
+            }
+            Ok(c_2_aff)
+        },
+    );
+    let c_1_aff = c1_res?;
+    let c_2_aff = c2_res?;
 
     Ok(RlcFoldResult {
         rho_1: hdr.rho_1,
         rho_2: hdr.rho_2,
-        c_1: c_1_proj.into_affine(),
+        c_1: c_1_aff,
         c_2: c_2_aff,
         ct_gt: hdr.ct_gt,
         seed: hdr.seed,

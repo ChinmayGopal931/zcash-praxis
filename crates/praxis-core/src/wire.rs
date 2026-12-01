@@ -1563,12 +1563,17 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     r.read_exact(&mut cm).map_err(io_err)?;
 
     // Compute witness-side scalars up front before streaming group elements without materializing v
-    let weights = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
+    let (weights, quot_res) = std::thread::scope(|s| {
+        let q_handle = s.spawn(|| pp.qap.honest_quot(p, &pp.relation, x));
+        let w = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
+        let q = q_handle.join().expect("honest_quot thread panicked");
+        (w, q)
+    });
     let wk = weights.w_key();
     if wk.is_zero() {
         return Ok(None);
     }
-    let quot = pp.qap.honest_quot(p, &pp.relation, x)?;
+    let quot = quot_res?;
     let (_tp, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
     let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
 
@@ -3324,12 +3329,17 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
     let seed = header.seed;
     let cm = header.cm;
 
-    let weights = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
+    let (weights, quot_res) = std::thread::scope(|s| {
+        let q_handle = s.spawn(|| pp.qap.honest_quot(p, &pp.relation, x));
+        let w = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
+        let q = q_handle.join().expect("honest_quot thread panicked");
+        (w, q)
+    });
     let wk = weights.w_key();
     if wk.is_zero() {
         return Ok(None);
     }
-    let quot = pp.qap.honest_quot(p, &pp.relation, x)?;
+    let quot = quot_res?;
     let (_tp, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
     let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
 
@@ -3374,43 +3384,56 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
     let mut hk_qp = vec![Bw6G1Projective::zero(); p.mq];
     let mut ho_qp = vec![Bw6G1Projective::zero(); p.mq];
     let mut g1_raw_buf = vec![0u8; p.e1.min(DEC_G1_CHUNK_PTS) * BW6_761_G1_COMPRESSED_BYTES];
-    let mut g1_scalars = Vec::with_capacity(p.e1.min(DEC_G1_CHUNK_PTS));
     for start in (0..p.e1).step_by(DEC_G1_CHUNK_PTS) {
         let len = (p.e1 - start).min(DEC_G1_CHUNK_PTS);
         let byte_len = len * BW6_761_G1_COMPRESSED_BYTES;
         r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
         let pts = deser_g1_chunk_unchecked_bw6(&g1_raw_buf[..byte_len])?;
-        g1_checker.record_slice(&pts);
-        for j in 0..p.mq {
-            g1_scalars.clear();
-            let mut any_nz = false;
-            for a in start..start + len {
-                let ck = poly_coeff(&quot.hk, a + p.e1 * j);
-                if !ck.is_zero() {
-                    any_nz = true;
-                }
-                g1_scalars.push(-ck);
-            }
-            if any_nz {
-                hk_qp[j] += msm_g1_bw6(&pts, &g1_scalars);
-            }
-
-            g1_scalars.clear();
-            let mut any_nz_ho = false;
-            for a in start..start + len {
-                let co = poly_coeff(&quot.ho, a + p.e1 * j);
-                if !co.is_zero() {
-                    any_nz_ho = true;
-                }
-                g1_scalars.push(-co);
-            }
-            if any_nz_ho {
-                ho_qp[j] += msm_g1_bw6(&pts, &g1_scalars);
-            }
+        let (_, deltas) = rayon::join(
+            || g1_checker.record_slice(&pts),
+            || {
+                (0..p.mq)
+                    .into_par_iter()
+                    .map(|j| {
+                        let mut hk_s = Vec::with_capacity(len);
+                        let mut ho_s = Vec::with_capacity(len);
+                        let mut any_hk = false;
+                        let mut any_ho = false;
+                        for a in start..start + len {
+                            let ck = poly_coeff(&quot.hk, a + p.e1 * j);
+                            if !ck.is_zero() {
+                                any_hk = true;
+                            }
+                            hk_s.push(-ck);
+                            let co = poly_coeff(&quot.ho, a + p.e1 * j);
+                            if !co.is_zero() {
+                                any_ho = true;
+                            }
+                            ho_s.push(-co);
+                        }
+                        let d_hk = if any_hk {
+                            msm_g1_bw6(&pts, &hk_s)
+                        } else {
+                            Bw6G1Projective::zero()
+                        };
+                        let d_ho = if any_ho {
+                            msm_g1_bw6(&pts, &ho_s)
+                        } else {
+                            Bw6G1Projective::zero()
+                        };
+                        (d_hk, d_ho)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        for (j, (d_hk, d_ho)) in deltas.into_iter().enumerate() {
+            hk_qp[j] += d_hk;
+            ho_qp[j] += d_ho;
         }
     }
 
     let mut r_rp = vec![Bw6G1Projective::zero(); p.wr];
+    let mut g1_scalars = Vec::with_capacity(p.e1.min(DEC_G1_CHUNK_PTS));
     let mut a_cursor = 0usize;
     let mut remaining_rp = (p.u - 1) * p.e1p;
     let mut a_indices = Vec::with_capacity(remaining_rp.min(DEC_G1_CHUNK_PTS));

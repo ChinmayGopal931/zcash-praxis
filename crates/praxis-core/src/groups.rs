@@ -183,6 +183,14 @@ impl<F: PrimeField + FftField> BilinearGroups for ExpGroupsFor<F> {
     }
 }
 
+const BOOTH_G1_W: usize = 11;
+const BOOTH_G1_NUM_WINDOWS: usize = 255_usize.div_ceil(BOOTH_G1_W); // 24
+const BOOTH_G1_HALF: usize = 1 << (BOOTH_G1_W - 1); // 1024
+const BOOTH_G1_RADIX: usize = 1 << BOOTH_G1_W; // 2048
+const BOOTH_G1_MASK: u64 = (BOOTH_G1_RADIX as u64) - 1; // 2047
+const BOOTH_G1_TOP_BITS: usize = 254 - (BOOTH_G1_NUM_WINDOWS - 1) * BOOTH_G1_W; // 1
+const BOOTH_G1_TOP_MAX: usize = 1 << BOOTH_G1_TOP_BITS; // 2
+
 const BOOTH_W: usize = 10;
 const BOOTH_NUM_WINDOWS: usize = 255_usize.div_ceil(BOOTH_W); // 26
 const BOOTH_HALF: usize = 1 << (BOOTH_W - 1); // 512
@@ -216,10 +224,10 @@ pub(crate) fn batch_inversion_serial<F: Field>(v: &mut [F]) {
     }
 }
 
-/// Precomputed 10-bit signed Booth fixed-base comb table (`26` windows, `12,816` affine points,
-/// ~901 KiB, L2-cache resident) for BN254 `G1Projective`.
+/// Precomputed 11-bit signed Booth fixed-base comb table (`24` windows, `23,554` affine points,
+/// ~1.66 MiB, L2-cache resident) for BN254 `G1Projective`.
 ///
-/// Replaces 254 doublings + ~127 projective adds (~381 ops) with at most **26 mixed
+/// Replaces 254 doublings + ~127 projective adds (~381 ops) with at most **24 mixed
 /// projective-affine additions/subtractions** and zero heap allocations per scalar.
 struct G1FixedTable {
     table: Vec<G1Affine>,
@@ -231,11 +239,11 @@ impl G1FixedTable {
     }
 
     fn from_base(base: G1Projective) -> Self {
-        let mut bases = Vec::with_capacity(BOOTH_NUM_WINDOWS);
+        let mut bases = Vec::with_capacity(BOOTH_G1_NUM_WINDOWS);
         let mut cur = base;
-        for _ in 0..BOOTH_NUM_WINDOWS {
+        for _ in 0..BOOTH_G1_NUM_WINDOWS {
             bases.push(cur);
-            for _ in 0..BOOTH_W {
+            for _ in 0..BOOTH_G1_W {
                 cur.double_in_place();
             }
         }
@@ -243,10 +251,10 @@ impl G1FixedTable {
             .into_par_iter()
             .enumerate()
             .map(|(i, win_base)| {
-                let count = if i + 1 == BOOTH_NUM_WINDOWS {
-                    BOOTH_TOP_MAX
+                let count = if i + 1 == BOOTH_G1_NUM_WINDOWS {
+                    BOOTH_G1_TOP_MAX
                 } else {
-                    BOOTH_HALF
+                    BOOTH_G1_HALF
                 };
                 let mut proj = Vec::with_capacity(count);
                 let mut acc = win_base;
@@ -257,7 +265,8 @@ impl G1FixedTable {
                 G1Projective::normalize_batch(&proj)
             })
             .collect();
-        let mut table = Vec::with_capacity((BOOTH_NUM_WINDOWS - 1) * BOOTH_HALF + BOOTH_TOP_MAX);
+        let mut table =
+            Vec::with_capacity((BOOTH_G1_NUM_WINDOWS - 1) * BOOTH_G1_HALF + BOOTH_G1_TOP_MAX);
         for chunk in chunks {
             table.extend(chunk);
         }
@@ -269,28 +278,28 @@ impl G1FixedTable {
         let limbs = s.into_bigint().0;
         let mut acc = G1Projective::zero();
         let mut carry = 0u32;
-        for i in 0..BOOTH_NUM_WINDOWS {
-            let bit = i * BOOTH_W;
+        for i in 0..BOOTH_G1_NUM_WINDOWS {
+            let bit = i * BOOTH_G1_W;
             let limb_idx = bit / 64;
             let bit_in_limb = bit % 64;
             let lo = limbs[limb_idx] >> bit_in_limb;
-            let hi = if bit_in_limb + BOOTH_W > 64 && limb_idx < 3 {
+            let hi = if bit_in_limb + BOOTH_G1_W > 64 && limb_idx < 3 {
                 limbs[limb_idx + 1] << (64 - bit_in_limb)
             } else {
                 0
             };
-            let u_i = ((lo | hi) & BOOTH_MASK) as u32;
+            let u_i = ((lo | hi) & BOOTH_G1_MASK) as u32;
             let val = u_i + carry;
-            if val > BOOTH_HALF as u32 {
-                let mag = (BOOTH_RADIX as u32 - val) as usize;
+            if val > BOOTH_G1_HALF as u32 {
+                let mag = (BOOTH_G1_RADIX as u32 - val) as usize;
                 carry = 1;
                 if mag != 0 {
-                    acc -= &self.table[i * BOOTH_HALF + (mag - 1)];
+                    acc -= &self.table[i * BOOTH_G1_HALF + (mag - 1)];
                 }
             } else {
                 carry = 0;
                 if val != 0 {
-                    acc += &self.table[i * BOOTH_HALF + (val as usize - 1)];
+                    acc += &self.table[i * BOOTH_G1_HALF + (val as usize - 1)];
                 }
             }
         }
@@ -800,11 +809,15 @@ impl BilinearGroups for Bn254Groups {
     }
 }
 
-const BW6_BOOTH_NUM_WINDOWS: usize = 378_usize.div_ceil(BOOTH_W); // 38
-const BW6_BOOTH_TOP_BITS: usize = 377 - (BW6_BOOTH_NUM_WINDOWS - 1) * BOOTH_W; // 7
-const BW6_BOOTH_TOP_MAX: usize = 1 << BW6_BOOTH_TOP_BITS; // 128
+const BW6_BOOTH_W: usize = 11;
+const BW6_BOOTH_HALF: usize = 1 << (BW6_BOOTH_W - 1); // 1024
+const BW6_BOOTH_RADIX: usize = 1 << BW6_BOOTH_W; // 2048
+const BW6_BOOTH_MASK: u64 = (BW6_BOOTH_RADIX as u64) - 1; // 2047
+const BW6_BOOTH_NUM_WINDOWS: usize = 378_usize.div_ceil(BW6_BOOTH_W); // 35
+const BW6_BOOTH_TOP_BITS: usize = 377 - (BW6_BOOTH_NUM_WINDOWS - 1) * BW6_BOOTH_W; // 3
+const BW6_BOOTH_TOP_MAX: usize = 1 << BW6_BOOTH_TOP_BITS; // 8
 
-/// Precomputed 10-bit signed Booth fixed-base comb table (`38` windows, `19,072` affine points)
+/// Precomputed 11-bit signed Booth fixed-base comb table (`35` windows, `34,824` affine points)
 /// for BW6-761 `G1Projective` (377-bit scalar field).
 struct Bw6G1FixedTable {
     table: Vec<Bw6G1Affine>,
@@ -820,7 +833,7 @@ impl Bw6G1FixedTable {
         let mut cur = base;
         for _ in 0..BW6_BOOTH_NUM_WINDOWS {
             bases.push(cur);
-            for _ in 0..BOOTH_W {
+            for _ in 0..BW6_BOOTH_W {
                 cur.double_in_place();
             }
         }
@@ -831,7 +844,7 @@ impl Bw6G1FixedTable {
                 let count = if i + 1 == BW6_BOOTH_NUM_WINDOWS {
                     BW6_BOOTH_TOP_MAX
                 } else {
-                    BOOTH_HALF
+                    BW6_BOOTH_HALF
                 };
                 let mut proj = Vec::with_capacity(count);
                 let mut acc = win_base;
@@ -843,7 +856,7 @@ impl Bw6G1FixedTable {
             })
             .collect();
         let mut table =
-            Vec::with_capacity((BW6_BOOTH_NUM_WINDOWS - 1) * BOOTH_HALF + BW6_BOOTH_TOP_MAX);
+            Vec::with_capacity((BW6_BOOTH_NUM_WINDOWS - 1) * BW6_BOOTH_HALF + BW6_BOOTH_TOP_MAX);
         for chunk in chunks {
             table.extend(chunk);
         }
@@ -856,27 +869,27 @@ impl Bw6G1FixedTable {
         let mut acc = Bw6G1Projective::zero();
         let mut carry = 0u32;
         for i in 0..BW6_BOOTH_NUM_WINDOWS {
-            let bit = i * BOOTH_W;
+            let bit = i * BW6_BOOTH_W;
             let limb_idx = bit / 64;
             let bit_in_limb = bit % 64;
             let lo = limbs[limb_idx] >> bit_in_limb;
-            let hi = if bit_in_limb + BOOTH_W > 64 && limb_idx < 5 {
+            let hi = if bit_in_limb + BW6_BOOTH_W > 64 && limb_idx < 5 {
                 limbs[limb_idx + 1] << (64 - bit_in_limb)
             } else {
                 0
             };
-            let u_i = ((lo | hi) & BOOTH_MASK) as u32;
+            let u_i = ((lo | hi) & BW6_BOOTH_MASK) as u32;
             let val = u_i + carry;
-            if val > BOOTH_HALF as u32 {
-                let mag = (BOOTH_RADIX as u32 - val) as usize;
+            if val > BW6_BOOTH_HALF as u32 {
+                let mag = (BW6_BOOTH_RADIX as u32 - val) as usize;
                 carry = 1;
                 if mag != 0 {
-                    acc -= &self.table[i * BOOTH_HALF + (mag - 1)];
+                    acc -= &self.table[i * BW6_BOOTH_HALF + (mag - 1)];
                 }
             } else {
                 carry = 0;
                 if val != 0 {
-                    acc += &self.table[i * BOOTH_HALF + (val as usize - 1)];
+                    acc += &self.table[i * BW6_BOOTH_HALF + (val as usize - 1)];
                 }
             }
         }
@@ -885,7 +898,7 @@ impl Bw6G1FixedTable {
     }
 }
 
-/// Precomputed 10-bit signed Booth fixed-base comb table (`38` windows, `19,072` affine points)
+/// Precomputed 11-bit signed Booth fixed-base comb table (`35` windows, `34,824` affine points)
 /// for BW6-761 `G2Projective` (377-bit scalar field).
 struct Bw6G2FixedTable {
     table: Vec<Bw6G2Affine>,
@@ -901,7 +914,7 @@ impl Bw6G2FixedTable {
         let mut cur = base;
         for _ in 0..BW6_BOOTH_NUM_WINDOWS {
             bases.push(cur);
-            for _ in 0..BOOTH_W {
+            for _ in 0..BW6_BOOTH_W {
                 cur.double_in_place();
             }
         }
@@ -912,7 +925,7 @@ impl Bw6G2FixedTable {
                 let count = if i + 1 == BW6_BOOTH_NUM_WINDOWS {
                     BW6_BOOTH_TOP_MAX
                 } else {
-                    BOOTH_HALF
+                    BW6_BOOTH_HALF
                 };
                 let mut proj = Vec::with_capacity(count);
                 let mut acc = win_base;
@@ -924,7 +937,7 @@ impl Bw6G2FixedTable {
             })
             .collect();
         let mut table =
-            Vec::with_capacity((BW6_BOOTH_NUM_WINDOWS - 1) * BOOTH_HALF + BW6_BOOTH_TOP_MAX);
+            Vec::with_capacity((BW6_BOOTH_NUM_WINDOWS - 1) * BW6_BOOTH_HALF + BW6_BOOTH_TOP_MAX);
         for chunk in chunks {
             table.extend(chunk);
         }
@@ -937,27 +950,27 @@ impl Bw6G2FixedTable {
         let mut acc = Bw6G2Projective::zero();
         let mut carry = 0u32;
         for i in 0..BW6_BOOTH_NUM_WINDOWS {
-            let bit = i * BOOTH_W;
+            let bit = i * BW6_BOOTH_W;
             let limb_idx = bit / 64;
             let bit_in_limb = bit % 64;
             let lo = limbs[limb_idx] >> bit_in_limb;
-            let hi = if bit_in_limb + BOOTH_W > 64 && limb_idx < 5 {
+            let hi = if bit_in_limb + BW6_BOOTH_W > 64 && limb_idx < 5 {
                 limbs[limb_idx + 1] << (64 - bit_in_limb)
             } else {
                 0
             };
-            let u_i = ((lo | hi) & BOOTH_MASK) as u32;
+            let u_i = ((lo | hi) & BW6_BOOTH_MASK) as u32;
             let val = u_i + carry;
-            if val > BOOTH_HALF as u32 {
-                let mag = (BOOTH_RADIX as u32 - val) as usize;
+            if val > BW6_BOOTH_HALF as u32 {
+                let mag = (BW6_BOOTH_RADIX as u32 - val) as usize;
                 carry = 1;
                 if mag != 0 {
-                    acc -= &self.table[i * BOOTH_HALF + (mag - 1)];
+                    acc -= &self.table[i * BW6_BOOTH_HALF + (mag - 1)];
                 }
             } else {
                 carry = 0;
                 if val != 0 {
-                    acc += &self.table[i * BOOTH_HALF + (val as usize - 1)];
+                    acc += &self.table[i * BW6_BOOTH_HALF + (val as usize - 1)];
                 }
             }
         }
