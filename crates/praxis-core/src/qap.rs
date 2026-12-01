@@ -1,5 +1,5 @@
 use ark_bn254::Fr;
-use ark_ff::{FftField, Field, One, Zero, batch_inversion};
+use ark_ff::{FftField, Field, PrimeField, Zero, batch_inversion};
 use ark_poly::{
     DenseUVPolynomial, EvaluationDomain, GeneralEvaluationDomain, Polynomial,
     Radix2EvaluationDomain, univariate::DensePolynomial,
@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::error::{PraxisError, Result};
-use crate::params::{Params, compute_bn254_primitive_root, prime_factors};
+use crate::params::{Params, compute_field_primitive_root, prime_factors};
 use crate::relation::{Relation, dot_sparse, form_coeff};
 
 /// Evaluation points for the QAP domain, mirroring `Praxis.RowPoints` (`Praxis/Domain.lean`).
@@ -18,50 +18,58 @@ use crate::relation::{Relation, dot_sparse, form_coeff};
 /// - `j = 0 => None` (linear term slot)
 /// - `j > 0 => Some(j - 1)` (product term slot `f = j - 1`).
 #[derive(Clone, Debug)]
-pub struct RowPoints {
-    pub col_pt: Vec<Fr>,
-    pub rho: Fr,
-    pub delta: Vec<Fr>,
-    pub mu: Fr,
+pub struct RowPoints<F: PrimeField + FftField = Fr> {
+    pub col_pt: Vec<F>,
+    pub rho: F,
+    pub delta: Vec<F>,
+    pub mu: F,
     pub u: usize,
 }
 
-impl RowPoints {
+impl RowPoints<Fr> {
     /// Deterministic construction of an admissible `RowPoints` over BN254 `Fr`
     /// satisfying `RowPoints.Admissible` (`Praxis/Domain.lean`).
     pub fn construct_bn254(params: &Params) -> Result<Self> {
-        params.validate_bn254()?;
-        let mu = compute_bn254_primitive_root(params.c0, params.u)?;
+        Self::construct(params)
+    }
+}
+
+impl<F: PrimeField + FftField> RowPoints<F> {
+    /// Deterministic construction of an admissible `RowPoints` over prime field `F`
+    /// satisfying `RowPoints.Admissible` (`Praxis/Domain.lean`).
+    pub fn construct(params: &Params) -> Result<Self> {
+        params.validate_for_field::<F>()?;
+        let mu = compute_field_primitive_root::<F>(params.c0, params.u)?;
         let n_cols = params.n_vars + 1;
 
         // Pick col_pt = 1, 2, ..., N + 1, rho = N + 2.
-        let mut used: HashSet<Fr> = HashSet::with_capacity(params.d_deg);
+        let mut used: HashSet<F> = HashSet::with_capacity(params.d_deg);
         let mut col_pt = Vec::with_capacity(n_cols);
         let mut cursor: u64 = 1;
         for _ in 0..n_cols {
-            let pt = Fr::from(cursor);
+            let pt = F::from(cursor);
             used.insert(pt);
             col_pt.push(pt);
             cursor += 1;
         }
-        let rho = Fr::from(cursor);
+        let rho = F::from(cursor);
         used.insert(rho);
         cursor += 1;
 
         // Pick delta_t such that:
         // 1. delta_t^U are pairwise distinct (cosets_distinct),
         // 2. all gate points delta_t * mu^j are disjoint from col_pt, rho, and prior gate points.
-        let mut used_cosets: HashSet<Fr> = HashSet::with_capacity(params.gates_max);
+        let mut used_cosets: HashSet<F> = HashSet::with_capacity(params.gates_max);
         let mut delta = Vec::with_capacity(params.gates_max);
         let mut mu_pows = Vec::with_capacity(params.u);
-        let mut cur_mu = Fr::one();
+        let mut cur_mu = F::one();
         for _ in 0..params.u {
             mu_pows.push(cur_mu);
             cur_mu *= mu;
         }
 
         while delta.len() < params.gates_max {
-            let cand = Fr::from(cursor);
+            let cand = F::from(cursor);
             cursor += 1;
             if cand.is_zero() {
                 continue;
@@ -99,13 +107,13 @@ impl RowPoints {
     }
 
     /// Gate evaluation point `delta[t] * mu^j`.
-    pub fn gate_point(&self, t: usize, j: usize) -> Fr {
+    pub fn gate_point(&self, t: usize, j: usize) -> F {
         self.delta[t] * self.mu.pow([j as u64])
     }
 
     /// All `D = N + 2 + U * gates_max` points in deterministic order:
     /// `[col_pt[0..=N], rho, gate_point(0, 0..U), ...]`.
-    pub fn all_points(&self) -> Vec<Fr> {
+    pub fn all_points(&self) -> Vec<F> {
         let mut pts = Vec::with_capacity(self.col_pt.len() + 1 + self.delta.len() * self.u);
         pts.extend_from_slice(&self.col_pt);
         pts.push(self.rho);
@@ -134,17 +142,17 @@ impl RowPoints {
                 "RowPoints dimensions do not match Params".into(),
             ));
         }
-        if self.mu.pow([params.u as u64]) != Fr::one() {
+        if self.mu.pow([params.u as u64]) != F::one() {
             return Err(PraxisError::InvalidDomain("mu^U != 1".into()));
         }
         for l in prime_factors(params.u as u64) {
-            if self.mu.pow([params.u as u64 / l]) == Fr::one() {
+            if self.mu.pow([params.u as u64 / l]) == F::one() {
                 return Err(PraxisError::InvalidDomain(format!(
                     "mu does not have exact order U (failed at prime factor {l})"
                 )));
             }
         }
-        let mut cosets: Vec<Fr> = self
+        let mut cosets: Vec<F> = self
             .delta
             .par_iter()
             .map(|d| d.pow([params.u as u64]))
@@ -169,31 +177,31 @@ impl RowPoints {
 /// Complete QAP polynomials for a relation `S` on an admissible domain,
 /// mirroring `Praxis.QAPData` (`Praxis/QAP.lean`).
 #[derive(Clone, Debug)]
-pub struct QapData {
-    pub points: RowPoints,
-    pub a_polys: Vec<DensePolynomial<Fr>>,
-    pub b_polys: Vec<DensePolynomial<Fr>>,
-    pub z0: DensePolynomial<Fr>,
-    pub z: DensePolynomial<Fr>,
-    pub l_rho: DensePolynomial<Fr>,
+pub struct QapData<F: PrimeField + FftField = Fr> {
+    pub points: RowPoints<F>,
+    pub a_polys: Vec<DensePolynomial<F>>,
+    pub b_polys: Vec<DensePolynomial<F>>,
+    pub z0: DensePolynomial<F>,
+    pub z: DensePolynomial<F>,
+    pub l_rho: DensePolynomial<F>,
 }
 
 /// Honest decryption quotient triple `(hk, ho, R)` satisfying `Praxis.HonestQuotient`.
 #[derive(Clone, Debug)]
-pub struct HonestQuotient {
-    pub hk: DensePolynomial<Fr>,
-    pub ho: DensePolynomial<Fr>,
-    pub r: DensePolynomial<Fr>,
+pub struct HonestQuotient<F: PrimeField + FftField = Fr> {
+    pub hk: DensePolynomial<F>,
+    pub ho: DensePolynomial<F>,
+    pub r: DensePolynomial<F>,
 }
 
-impl QapData {
+impl<F: PrimeField + FftField> QapData<F> {
     /// Build `QapData` via exact Lagrange interpolation (matching `RowPoints.toQAP`).
     ///
     /// Suitable for small/medium circuits and KATs; for full `Params.main` (`D = 3.86M`),
     /// an evaluation-domain / streaming FFT builder should be used instead of dense `O(D^2)`
     /// Lagrange interpolation.
-    pub fn from_relation(params: &Params, points: RowPoints, rel: &Relation<Fr>) -> Result<Self> {
-        params.validate_bn254()?;
+    pub fn from_relation(params: &Params, points: RowPoints<F>, rel: &Relation<F>) -> Result<Self> {
+        params.validate_for_field::<F>()?;
         rel.check_in_shape(params)?;
         points.check_admissible(params)?;
 
@@ -233,7 +241,7 @@ impl QapData {
         let l_rho = basis[rho_idx].clone();
 
         // Precompute Z0(gate_point(t, j))
-        let mut z0_gate = vec![vec![Fr::zero(); params.u]; params.gates_max];
+        let mut z0_gate = vec![vec![F::zero(); params.u]; params.gates_max];
         for (t, row) in z0_gate.iter_mut().enumerate().take(params.gates_max) {
             for (j, slot) in row.iter_mut().enumerate().take(params.u) {
                 *slot = z0.evaluate(&points.gate_point(t, j));
@@ -246,25 +254,25 @@ impl QapData {
         let mut b_polys = Vec::with_capacity(n_cols);
 
         for i in 0..n_cols {
-            let mut a_vals = vec![Fr::zero(); d_deg];
-            let mut b_vals = vec![Fr::zero(); d_deg];
+            let mut a_vals = vec![F::zero(); d_deg];
+            let mut b_vals = vec![F::zero(); d_deg];
 
             // Column points (indices 0..=N)
             for j in 0..n_cols {
                 a_vals[j] = if j == 0 {
-                    Fr::zero()
+                    F::zero()
                 } else if i == j {
-                    Fr::one()
+                    F::one()
                 } else if i == 0 {
-                    -Fr::one()
+                    -F::one()
                 } else {
-                    Fr::zero()
+                    F::zero()
                 };
-                b_vals[j] = if i == j { Fr::one() } else { Fr::zero() };
+                b_vals[j] = if i == j { F::one() } else { F::zero() };
             }
 
             // rho (index N + 1)
-            let e0_i = if i == 0 { Fr::one() } else { Fr::zero() };
+            let e0_i = if i == 0 { F::one() } else { F::zero() };
             a_vals[rho_idx] = e0_i;
             b_vals[rho_idx] = e0_i;
 
@@ -302,7 +310,7 @@ impl QapData {
     }
 
     /// Evaluate `zCell(is_key_cell)` at `tau`: `Z(tau) * (tau - rho)` if key cell, else `Z(tau)`.
-    pub fn eval_z_cell(&self, is_key_cell: bool, tau: Fr) -> Fr {
+    pub fn eval_z_cell(&self, is_key_cell: bool, tau: F) -> F {
         let z_tau = self.z.evaluate(&tau);
         if is_key_cell {
             z_tau * (tau - self.points.rho)
@@ -312,12 +320,12 @@ impl QapData {
     }
 
     /// Compute `Ax(X) = ∑ x_i A_i(X)`.
-    pub fn ax(&self, x: &[Fr]) -> DensePolynomial<Fr> {
+    pub fn ax(&self, x: &[F]) -> DensePolynomial<F> {
         linear_comb_polys(&self.a_polys, x)
     }
 
     /// Compute `Bx(X) = ∑ x_i B_i(X)`.
-    pub fn bx(&self, x: &[Fr]) -> DensePolynomial<Fr> {
+    pub fn bx(&self, x: &[F]) -> DensePolynomial<F> {
         linear_comb_polys(&self.b_polys, x)
     }
 
@@ -328,9 +336,9 @@ impl QapData {
     pub fn honest_quot(
         &self,
         params: &Params,
-        rel: &Relation<Fr>,
-        x: &[Fr],
-    ) -> Result<HonestQuotient> {
+        rel: &Relation<F>,
+        x: &[F],
+    ) -> Result<HonestQuotient<F>> {
         if !rel.is_witness(x) {
             return Err(PraxisError::InvalidWitness(
                 "x does not satisfy relation Sat".into(),
@@ -353,7 +361,7 @@ impl QapData {
                     if f < gate.products() {
                         dot_sparse(&gate.left[f], x) * dot_sparse(&gate.right[f], x)
                     } else {
-                        Fr::zero()
+                        F::zero()
                     }
                 };
                 r_vals.push(val);
@@ -389,7 +397,7 @@ impl QapData {
             ));
         }
 
-        let x_minus_rho = DensePolynomial::from_coefficients_vec(vec![-self.points.rho, Fr::one()]);
+        let x_minus_rho = DensePolynomial::from_coefficients_vec(vec![-self.points.rho, F::one()]);
         let z_key = &self.z * &x_minus_rho;
         let num_k = &num_o - &self.l_rho;
         let (hk, rem_k) = poly_div_rem(&num_k, &z_key);
@@ -406,17 +414,17 @@ impl QapData {
 /// Evaluations of all QAP polynomials at a single point `tau`, computed in `O(D + nnz(S))`
 /// without ever materializing dense `A_i(X)` / `B_i(X)` polynomials.
 #[derive(Clone, Debug)]
-pub struct QapTauEval {
-    pub a_tau: Vec<Fr>,
-    pub b_tau: Vec<Fr>,
-    pub z0_tau: Fr,
-    pub z_tau: Fr,
-    pub l_rho_tau: Fr,
-    pub tau_minus_rho: Fr,
+pub struct QapTauEval<F: PrimeField + FftField = Fr> {
+    pub a_tau: Vec<F>,
+    pub b_tau: Vec<F>,
+    pub z0_tau: F,
+    pub z_tau: F,
+    pub l_rho_tau: F,
+    pub tau_minus_rho: F,
 }
 
-impl QapTauEval {
-    pub fn z_cell(&self, is_key_cell: bool) -> Fr {
+impl<F: PrimeField + FftField> QapTauEval<F> {
+    pub fn z_cell(&self, is_key_cell: bool) -> F {
         if is_key_cell {
             self.z_tau * self.tau_minus_rho
         } else {
@@ -429,22 +437,22 @@ impl QapTauEval {
 /// supporting `O(D + nnz(S))` encryption evaluation at any `tau` and direct witness-only
 /// `honest_quot` computation for decryption.
 #[derive(Clone, Debug)]
-pub struct SparseQap {
-    pub points: RowPoints,
-    pub all_pts: Vec<Fr>,
+pub struct SparseQap<F: PrimeField + FftField = Fr> {
+    pub points: RowPoints<F>,
+    pub all_pts: Vec<F>,
     /// Barycentric weights `w_k = 1 / W'(x_k)` where `W(X) = prod_{m=0}^{D-1} (X - x_m)`.
-    pub bary_weights: Vec<Fr>,
+    pub bary_weights: Vec<F>,
     /// Precomputed `Z0(gate_point(t, j))` (`gates_max x U`).
-    pub z0_gate: Vec<Vec<Fr>>,
-    pub z0: DensePolynomial<Fr>,
-    pub z: DensePolynomial<Fr>,
-    pub w_all: DensePolynomial<Fr>,
+    pub z0_gate: Vec<Vec<F>>,
+    pub z0: DensePolynomial<F>,
+    pub z: DensePolynomial<F>,
+    pub w_all: DensePolynomial<F>,
 }
 
-impl SparseQap {
+impl<F: PrimeField + FftField> SparseQap<F> {
     /// Build a `SparseQap` for an admissible `RowPoints` domain (independent of the specific relation `S`).
-    pub fn new(params: &Params, points: RowPoints) -> Result<Self> {
-        params.validate_bn254()?;
+    pub fn new(params: &Params, points: RowPoints<F>) -> Result<Self> {
+        params.validate_for_field::<F>()?;
         points.check_admissible(params)?;
         let all_pts = points.all_points();
         let n_cols = params.n_vars + 1;
@@ -457,7 +465,7 @@ impl SparseQap {
         let z0 = mul_by_linear(&z_col, -points.rho);
 
         // Z_gates(X) = P_delta(X^U), where P_delta(Y) = prod_t (Y - delta_t^U).
-        let delta_u: Vec<Fr> = points.delta.par_iter().map(|d| d.pow([u as u64])).collect();
+        let delta_u: Vec<F> = points.delta.par_iter().map(|d| d.pow([u as u64])).collect();
         let p_delta = poly_from_roots(&delta_u);
         let z_gates = expand_in_x_pow_u(&p_delta, u);
 
@@ -470,11 +478,11 @@ impl SparseQap {
         // Precompute z0_gate[t][j] = Z0(delta_t * mu^j) by reducing Z0(X) mod (X^U - delta_t^U)
         // and applying a serial size-U coset FFT parameterized directly by `points.mu`.
         let gate_plan = GateTransformPlan::new(u, points.mu)?;
-        let z0_gate: Vec<Vec<Fr>> = (0..gates_max)
+        let z0_gate: Vec<Vec<F>> = (0..gates_max)
             .into_par_iter()
             .map(|t| {
                 let ct = delta_u[t];
-                let mut acc = vec![Fr::zero(); u];
+                let mut acc = vec![F::zero(); u];
                 for (chunk_idx, chunk) in z0.coeffs.chunks(u).rev().enumerate() {
                     if chunk_idx > 0 {
                         for a in &mut acc {
@@ -486,7 +494,7 @@ impl SparseQap {
                     }
                 }
                 let dt = points.delta[t];
-                let mut dp = Fr::one();
+                let mut dp = F::one();
                 for a in &mut acc {
                     *a *= dp;
                     dp *= dt;
@@ -498,18 +506,18 @@ impl SparseQap {
 
         // Compute barycentric weights: bary_weights[k] = 1 / W_all'(all_pts[k]).
         // On S_0 (0..=n_cols): W_all'(c) = Z0'(c) * P_delta(c^U).
-        let is_canonical_s0 = points.rho == Fr::from((n_cols + 1) as u64)
+        let is_canonical_s0 = points.rho == F::from((n_cols + 1) as u64)
             && points
                 .col_pt
                 .iter()
                 .enumerate()
-                .all(|(i, &p)| p == Fr::from((i + 1) as u64));
+                .all(|(i, &p)| p == F::from((i + 1) as u64));
 
-        let z0_deriv_vals: Vec<Fr> = if is_canonical_s0 {
+        let z0_deriv_vals: Vec<F> = if is_canonical_s0 {
             let mut fact = Vec::with_capacity(n_cols + 1);
-            fact.push(Fr::one());
+            fact.push(F::one());
             for i in 1..=n_cols {
-                fact.push(fact[i - 1] * Fr::from(i as u64));
+                fact.push(fact[i - 1] * F::from(i as u64));
             }
             (0..=n_cols)
                 .into_par_iter()
@@ -523,11 +531,11 @@ impl SparseQap {
             multipoint_eval(&z0_deriv, &all_pts[..=n_cols])
         };
 
-        let col_and_rho_u: Vec<Fr> = all_pts[..=n_cols]
+        let col_and_rho_u: Vec<F> = all_pts[..=n_cols]
             .par_iter()
             .map(|p| p.pow([u as u64]))
             .collect();
-        let z_gates_vals: Vec<Fr> = if gates_max <= 64 {
+        let z_gates_vals: Vec<F> = if gates_max <= 64 {
             col_and_rho_u
                 .par_iter()
                 .map(|&y| horner_eval_serial(&p_delta.coeffs, y))
@@ -536,7 +544,7 @@ impl SparseQap {
             multipoint_eval(&p_delta, &col_and_rho_u)
         };
 
-        let mut bary_weights = vec![Fr::zero(); d_deg];
+        let mut bary_weights = vec![F::zero(); d_deg];
         bary_weights[..=n_cols]
             .par_iter_mut()
             .zip(z0_deriv_vals.par_iter().zip(&z_gates_vals))
@@ -547,7 +555,7 @@ impl SparseQap {
 
         // On S_1 (gate points): W_all'(x_{t,j}) = z0_gate[t][j] * U * (delta_t^{U-1} * mu^{-j}) * P_delta'(delta_t^U).
         let p_delta_deriv = poly_derivative(&p_delta);
-        let p_delta_deriv_vals: Vec<Fr> = if gates_max <= 512 {
+        let p_delta_deriv_vals: Vec<F> = if gates_max <= 512 {
             delta_u
                 .par_iter()
                 .map(|&y| horner_eval_serial(&p_delta_deriv.coeffs, y))
@@ -559,7 +567,7 @@ impl SparseQap {
             .mu
             .inverse()
             .ok_or_else(|| PraxisError::InvalidDomain("mu is not invertible".into()))?;
-        let u_fr = Fr::from(u as u64);
+        let u_fr = F::from(u as u64);
 
         bary_weights[n_cols + 1..]
             .par_chunks_mut(u)
@@ -567,7 +575,7 @@ impl SparseQap {
             .for_each(|(t, out_row)| {
                 let scale_t = u_fr * p_delta_deriv_vals[t] * points.delta[t].pow([(u - 1) as u64]);
                 let z0_row = &z0_gate[t];
-                let mut mu_inv_pow = Fr::one();
+                let mut mu_inv_pow = F::one();
                 for j in 0..u {
                     out_row[j] = z0_row[j] * scale_t * mu_inv_pow;
                     mu_inv_pow *= mu_inv;
@@ -589,13 +597,13 @@ impl SparseQap {
 
     /// Evaluate `A_0(tau)..A_N(tau)`, `B_0(tau)..B_N(tau)`, `Z0(tau)`, `Z(tau)`, and `L_rho(tau)`
     /// in `O(D + nnz(S))` field operations using barycentric Lagrange weights.
-    pub fn eval_at_tau(&self, params: &Params, rel: &Relation<Fr>, tau: Fr) -> Result<QapTauEval> {
+    pub fn eval_at_tau(&self, params: &Params, rel: &Relation<F>, tau: F) -> Result<QapTauEval<F>> {
         rel.check_in_shape(params)?;
         let d_deg = self.all_pts.len();
         let n_cols = params.n_vars + 1;
         let rho_idx = n_cols;
 
-        let mut diffs: Vec<Fr> = if d_deg > 4096 {
+        let mut diffs: Vec<F> = if d_deg > 4096 {
             self.all_pts.par_iter().map(|&pt| tau - pt).collect()
         } else {
             self.all_pts.iter().map(|&pt| tau - pt).collect()
@@ -606,9 +614,9 @@ impl SparseQap {
             ));
         }
         let w_tau = if d_deg > 4096 {
-            diffs.par_iter().copied().reduce(Fr::one, |a, b| a * b)
+            diffs.par_iter().copied().reduce(F::one, |a, b| a * b)
         } else {
-            diffs.iter().copied().fold(Fr::one(), |a, b| a * b)
+            diffs.iter().copied().fold(F::one(), |a, b| a * b)
         };
         let mut z0_tau = diffs[rho_idx];
         for &d in &diffs[0..n_cols] {
@@ -618,7 +626,7 @@ impl SparseQap {
 
         // Batch-invert all (tau - x_k) in one inversion!
         batch_inversion(&mut diffs);
-        let l_vals: Vec<Fr> = if d_deg > 4096 {
+        let l_vals: Vec<F> = if d_deg > 4096 {
             (0..d_deg)
                 .into_par_iter()
                 .map(|k| w_tau * self.bary_weights[k] * diffs[k])
@@ -631,8 +639,8 @@ impl SparseQap {
         let z_tau = w_tau * diffs[rho_idx];
         let l_rho_tau = l_vals[rho_idx];
 
-        let mut a_tau = vec![Fr::zero(); n_cols];
-        let mut b_tau = vec![Fr::zero(); n_cols];
+        let mut a_tau = vec![F::zero(); n_cols];
+        let mut b_tau = vec![F::zero(); n_cols];
 
         // Column points j = 0..=N
         for j in 0..n_cols {
@@ -691,9 +699,9 @@ impl SparseQap {
     pub fn honest_quot(
         &self,
         params: &Params,
-        rel: &Relation<Fr>,
-        x: &[Fr],
-    ) -> Result<HonestQuotient> {
+        rel: &Relation<F>,
+        x: &[F],
+    ) -> Result<HonestQuotient<F>> {
         if !rel.is_witness(x) {
             return Err(PraxisError::InvalidWitness(
                 "x does not satisfy relation Sat".into(),
@@ -710,15 +718,15 @@ impl SparseQap {
         let mut ax_s0 = Vec::with_capacity(n_cols + 1);
         let mut bx_s0 = Vec::with_capacity(n_cols + 1);
         for j in 0..n_cols {
-            ax_s0.push(if j == 0 { Fr::zero() } else { x[j] - x[0] });
+            ax_s0.push(if j == 0 { F::zero() } else { x[j] - x[0] });
             bx_s0.push(x[j]);
         }
         ax_s0.push(x[0]);
         bx_s0.push(x[0]);
 
-        let mut r_vals = vec![Fr::zero(); n_gate_pts];
-        let mut p1a_vals = vec![Fr::zero(); n_gate_pts];
-        let mut p1b_vals = vec![Fr::zero(); n_gate_pts];
+        let mut r_vals = vec![F::zero(); n_gate_pts];
+        let mut p1a_vals = vec![F::zero(); n_gate_pts];
+        let mut p1b_vals = vec![F::zero(); n_gate_pts];
 
         r_vals
             .par_chunks_mut(u)
@@ -755,7 +763,7 @@ impl SparseQap {
             );
 
         // Step 2: Build G-leaf CosetSubproductTree on {delta_t^U} and interpolate R, P_{1,A}, P_{1,B}.
-        let delta_u: Vec<Fr> = self
+        let delta_u: Vec<F> = self
             .points
             .delta
             .par_iter()
@@ -767,7 +775,7 @@ impl SparseQap {
         let coset_tree = SubproductTree::new(&delta_u, gates_max <= 32_768);
         let p_delta = coset_tree.root_poly();
         let p_delta_deriv = poly_derivative(&p_delta);
-        let mut coset_weights: Vec<Fr> = if gates_max <= 512 {
+        let mut coset_weights: Vec<F> = if gates_max <= 512 {
             delta_u
                 .par_iter()
                 .map(|&y| horner_eval_serial(&p_delta_deriv.coeffs, y))
@@ -827,7 +835,7 @@ impl SparseQap {
 
         // Step 3: Build (N+2)-leaf S0SubproductTree and interpolate P_{0,A}, P_{0,B}.
         let s0_tree = SubproductTree::new(&self.all_pts[..=rho_idx], false);
-        let u_a: Vec<Fr> = ax_s0
+        let u_a: Vec<F> = ax_s0
             .par_iter()
             .zip(&self.bary_weights[..=rho_idx])
             .map(|(&v, &w)| v * w)
@@ -836,7 +844,7 @@ impl SparseQap {
         let p0a = s0_tree.interpolate_with_weights(&u_a, true);
         drop(u_a);
 
-        let u_b: Vec<Fr> = bx_s0
+        let u_b: Vec<F> = bx_s0
             .par_iter()
             .zip(&self.bary_weights[..=rho_idx])
             .map(|(&v, &w)| v * w)
@@ -848,10 +856,10 @@ impl SparseQap {
 
         // Step 4: Reconstruct Ax = Z0 * P_{1,A} + P_delta(X^U) * P_{0,A} and Bx = Z0 * P_{1,B} + P_delta(X^U) * P_{0,B}.
         let (mut ax_coeffs, mut bx_coeffs) =
-            if let Some(domain_d) = GeneralEvaluationDomain::<Fr>::new(d_deg) {
+            if let Some(domain_d) = GeneralEvaluationDomain::<F>::new(d_deg) {
                 let z0_fft = domain_d.fft(&self.z0.coeffs);
                 let mut a_c = if p1a.is_zero() {
-                    vec![Fr::zero(); d_deg]
+                    vec![F::zero(); d_deg]
                 } else {
                     let mut v = p1a.coeffs;
                     domain_d.fft_in_place(&mut v);
@@ -861,10 +869,10 @@ impl SparseQap {
                     v
                 };
                 if a_c.len() < d_deg {
-                    a_c.resize(d_deg, Fr::zero());
+                    a_c.resize(d_deg, F::zero());
                 }
                 let mut b_c = if p1b.is_zero() {
-                    vec![Fr::zero(); d_deg]
+                    vec![F::zero(); d_deg]
                 } else {
                     let mut v = p1b.coeffs;
                     domain_d.fft_in_place(&mut v);
@@ -874,14 +882,14 @@ impl SparseQap {
                     v
                 };
                 if b_c.len() < d_deg {
-                    b_c.resize(d_deg, Fr::zero());
+                    b_c.resize(d_deg, F::zero());
                 }
                 (a_c, b_c)
             } else {
                 let mut a_c = poly_mul_fast(&self.z0, &p1a).coeffs;
-                a_c.resize(d_deg, Fr::zero());
+                a_c.resize(d_deg, F::zero());
                 let mut b_c = poly_mul_fast(&self.z0, &p1b).coeffs;
-                b_c.resize(d_deg, Fr::zero());
+                b_c.resize(d_deg, F::zero());
                 (a_c, b_c)
             };
 
@@ -896,9 +904,9 @@ impl SparseQap {
 
         // Step 5: Compute ho = (Ax * Bx - Z0 * R) / Z via two disjoint cosets of size M >= D
         // (degree 2M >= 2D > 2D - 2), cutting peak FFT RAM in half vs a single 2M-size domain.
-        let ho = if let Some(domain_m) = GeneralEvaluationDomain::<Fr>::new(d_deg) {
+        let ho = if let Some(domain_m) = GeneralEvaluationDomain::<F>::new(d_deg) {
             let m_size = domain_m.size();
-            let mut offset1 = Fr::from(0x9e37_79b9_7f4a_7c15_u64);
+            let mut offset1 = F::from(0x9e37_79b9_7f4a_7c15_u64);
             let (coset1, offset1_pow) = loop {
                 if !offset1.is_zero() {
                     let op = offset1.pow([m_size as u64]);
@@ -909,7 +917,7 @@ impl SparseQap {
                         break (cd, op);
                     }
                 }
-                offset1 += Fr::one();
+                offset1 += F::one();
             };
 
             let mut num_eval = if !r.is_zero() && !self.z0.is_zero() {
@@ -923,7 +931,7 @@ impl SparseQap {
                     .for_each(|(z0v, &rv)| *z0v = -(*z0v * rv));
                 z0_eval
             } else {
-                vec![Fr::zero(); m_size]
+                vec![F::zero(); m_size]
             };
 
             if !ax.is_zero() && !bx.is_zero() {
@@ -961,7 +969,7 @@ impl SparseQap {
             let ho = DensePolynomial::from_coefficients_vec(num_eval);
 
             // Second disjoint coset (X^M - offset2^M) proves exact divisibility across degree 2M >= 2D.
-            let mut offset2 = offset1 + Fr::one();
+            let mut offset2 = offset1 + F::one();
             let coset2 = loop {
                 if !offset2.is_zero()
                     && offset2.pow([m_size as u64]) != offset1_pow
@@ -969,13 +977,13 @@ impl SparseQap {
                 {
                     break cd;
                 }
-                offset2 += Fr::one();
+                offset2 += F::one();
             };
 
             let mut diff_eval = if ax.is_zero() || bx.is_zero() {
                 drop(ax);
                 drop(bx);
-                vec![Fr::zero(); m_size]
+                vec![F::zero(); m_size]
             } else {
                 let mut ax_eval = ax.coeffs;
                 coset2.fft_in_place(&mut ax_eval);
@@ -1046,19 +1054,19 @@ impl SparseQap {
 const TREE_BASE: usize = 64;
 const TREE_BASE_CACHED: usize = 16;
 
-fn horner_eval_serial(coeffs: &[Fr], x: Fr) -> Fr {
-    let mut acc = Fr::zero();
+fn horner_eval_serial<F: Field>(coeffs: &[F], x: F) -> F {
+    let mut acc = F::zero();
     for &c in coeffs.iter().rev() {
         acc = acc * x + c;
     }
     acc
 }
 
-fn poly_mul_schoolbook(a: &[Fr], b: &[Fr]) -> DensePolynomial<Fr> {
+fn poly_mul_schoolbook<F: Field>(a: &[F], b: &[F]) -> DensePolynomial<F> {
     if a.is_empty() || b.is_empty() {
         return DensePolynomial::zero();
     }
-    let mut out = vec![Fr::zero(); a.len() + b.len() - 1];
+    let mut out = vec![F::zero(); a.len() + b.len() - 1];
     for (i, &ai) in a.iter().enumerate() {
         if ai.is_zero() {
             continue;
@@ -1070,7 +1078,10 @@ fn poly_mul_schoolbook(a: &[Fr], b: &[Fr]) -> DensePolynomial<Fr> {
     DensePolynomial::from_coefficients_vec(out)
 }
 
-fn poly_mul_fast(a: &DensePolynomial<Fr>, b: &DensePolynomial<Fr>) -> DensePolynomial<Fr> {
+fn poly_mul_fast<F: FftField>(
+    a: &DensePolynomial<F>,
+    b: &DensePolynomial<F>,
+) -> DensePolynomial<F> {
     if a.is_zero() || b.is_zero() {
         return DensePolynomial::zero();
     }
@@ -1081,7 +1092,7 @@ fn poly_mul_fast(a: &DensePolynomial<Fr>, b: &DensePolynomial<Fr>) -> DensePolyn
     }
 }
 
-fn mul_by_linear(p: &DensePolynomial<Fr>, c: Fr) -> DensePolynomial<Fr> {
+fn mul_by_linear<F: Field>(p: &DensePolynomial<F>, c: F) -> DensePolynomial<F> {
     if p.is_zero() {
         return DensePolynomial::zero();
     }
@@ -1095,11 +1106,11 @@ fn mul_by_linear(p: &DensePolynomial<Fr>, c: Fr) -> DensePolynomial<Fr> {
     DensePolynomial::from_coefficients_vec(out)
 }
 
-fn expand_in_x_pow_u(p: &DensePolynomial<Fr>, u: usize) -> DensePolynomial<Fr> {
+fn expand_in_x_pow_u<F: Field>(p: &DensePolynomial<F>, u: usize) -> DensePolynomial<F> {
     if p.is_zero() {
         return DensePolynomial::zero();
     }
-    let mut coeffs = vec![Fr::zero(); (p.coeffs.len() - 1) * u + 1];
+    let mut coeffs = vec![F::zero(); (p.coeffs.len() - 1) * u + 1];
     for (i, &c) in p.coeffs.iter().enumerate() {
         coeffs[i * u] = c;
     }
@@ -1108,16 +1119,16 @@ fn expand_in_x_pow_u(p: &DensePolynomial<Fr>, u: usize) -> DensePolynomial<Fr> {
 
 /// Serial in-place radix-2 Cooley-Tukey FFT/IFFT parameterized by an arbitrary primitive `n`-th root `omega`.
 #[derive(Clone)]
-struct Radix2Plan {
+struct Radix2Plan<F: Field> {
     n: usize,
     log_n: usize,
-    n_inv: Fr,
-    fwd_roots: Vec<Fr>,
-    inv_roots: Vec<Fr>,
+    n_inv: F,
+    fwd_roots: Vec<F>,
+    inv_roots: Vec<F>,
 }
 
-impl Radix2Plan {
-    fn new(n: usize, omega: Fr) -> Result<Self> {
+impl<F: Field> Radix2Plan<F> {
+    fn new(n: usize, omega: F) -> Result<Self> {
         if !n.is_power_of_two() || n == 0 {
             return Err(PraxisError::InvalidDomain(
                 "Radix2Plan requires power-of-two size".into(),
@@ -1127,14 +1138,14 @@ impl Radix2Plan {
         let omega_inv = omega
             .inverse()
             .ok_or_else(|| PraxisError::InvalidDomain("omega is zero".into()))?;
-        let n_inv = Fr::from(n as u64)
+        let n_inv = F::from(n as u64)
             .inverse()
             .ok_or_else(|| PraxisError::InvalidDomain("n not invertible".into()))?;
         let half = n / 2;
         let mut fwd_roots = Vec::with_capacity(half);
         let mut inv_roots = Vec::with_capacity(half);
-        let mut cur_f = Fr::one();
-        let mut cur_i = Fr::one();
+        let mut cur_f = F::one();
+        let mut cur_i = F::one();
         for _ in 0..half {
             fwd_roots.push(cur_f);
             inv_roots.push(cur_i);
@@ -1150,7 +1161,7 @@ impl Radix2Plan {
         })
     }
 
-    fn transform_in_place(&self, a: &mut [Fr], roots: &[Fr]) {
+    fn transform_in_place(&self, a: &mut [F], roots: &[F]) {
         debug_assert_eq!(a.len(), self.n);
         if self.n <= 1 {
             return;
@@ -1178,11 +1189,11 @@ impl Radix2Plan {
         }
     }
 
-    fn forward_in_place(&self, a: &mut [Fr]) {
+    fn forward_in_place(&self, a: &mut [F]) {
         self.transform_in_place(a, &self.fwd_roots);
     }
 
-    fn inverse_in_place(&self, a: &mut [Fr]) {
+    fn inverse_in_place(&self, a: &mut [F]) {
         self.transform_in_place(a, &self.inv_roots);
         if self.n > 1 {
             for v in a.iter_mut() {
@@ -1193,16 +1204,16 @@ impl Radix2Plan {
 }
 
 /// Bluestein odd-size DFT plan (for odd `n >= 3`) using a serial `Radix2Plan` convolution.
-struct BluesteinOddPlan {
+struct BluesteinOddPlan<F: FftField> {
     n: usize,
     conv_size: usize,
-    chirp_pos: Vec<Fr>,
-    b_fft: Vec<Fr>,
-    conv_plan: Radix2Plan,
+    chirp_pos: Vec<F>,
+    b_fft: Vec<F>,
+    conv_plan: Radix2Plan<F>,
 }
 
-impl BluesteinOddPlan {
-    fn new(n: usize, w: Fr) -> Result<Self> {
+impl<F: FftField> BluesteinOddPlan<F> {
+    fn new(n: usize, w: F) -> Result<Self> {
         debug_assert!(n >= 3 && n % 2 == 1);
         let exp = (n as u64).div_ceil(2);
         let eta = w.pow([exp]);
@@ -1217,12 +1228,12 @@ impl BluesteinOddPlan {
         }
 
         let conv_size = (3 * n - 2).next_power_of_two();
-        let dom = Radix2EvaluationDomain::<Fr>::new(conv_size).ok_or_else(|| {
+        let dom = Radix2EvaluationDomain::<F>::new(conv_size).ok_or_else(|| {
             PraxisError::InvalidDomain("Bluestein convolution domain exceeds 2-adicity".into())
         })?;
         let conv_plan = Radix2Plan::new(conv_size, dom.group_gen)?;
 
-        let mut b_fft = vec![Fr::zero(); conv_size];
+        let mut b_fft = vec![F::zero(); conv_size];
         for (idx, slot) in b_fft.iter_mut().enumerate().take(2 * n - 1) {
             let d_abs = (idx as isize - (n as isize - 1)).unsigned_abs();
             let dd = ((d_abs as u128 * d_abs as u128) % (n as u128)) as u64;
@@ -1239,8 +1250,8 @@ impl BluesteinOddPlan {
         })
     }
 
-    fn apply(&self, input: &[Fr], out: &mut [Fr]) {
-        let mut a = vec![Fr::zero(); self.conv_size];
+    fn apply(&self, input: &[F], out: &mut [F]) {
+        let mut a = vec![F::zero(); self.conv_size];
         for s in 0..self.n {
             a[s] = input[s] * self.chirp_pos[s];
         }
@@ -1256,50 +1267,50 @@ impl BluesteinOddPlan {
 }
 
 /// Serial size-`U` DFT / IDFT plan parameterized directly by `points.mu`.
-struct MixedBluesteinPlan {
+struct MixedBluesteinPlan<F: FftField> {
     u: usize,
     r1: usize,
     r2: usize,
-    mu: Fr,
-    mu_inv: Fr,
-    u_inv: Fr,
-    r1_fwd: Radix2Plan,
-    r1_inv: Radix2Plan,
-    r2_fwd: BluesteinOddPlan,
-    r2_inv: BluesteinOddPlan,
+    mu: F,
+    mu_inv: F,
+    u_inv: F,
+    r1_fwd: Radix2Plan<F>,
+    r1_inv: Radix2Plan<F>,
+    r2_fwd: BluesteinOddPlan<F>,
+    r2_inv: BluesteinOddPlan<F>,
 }
 
-enum GateTransformPlan {
+enum GateTransformPlan<F: FftField> {
     Identity,
-    Radix2(Radix2Plan),
+    Radix2(Radix2Plan<F>),
     Direct {
         u: usize,
-        fwd_mat: Vec<Fr>,
-        inv_mat: Vec<Fr>,
+        fwd_mat: Vec<F>,
+        inv_mat: Vec<F>,
     },
-    MixedBluestein(Box<MixedBluesteinPlan>),
+    MixedBluestein(Box<MixedBluesteinPlan<F>>),
 }
 
-impl GateTransformPlan {
-    fn new(u: usize, mu: Fr) -> Result<Self> {
+impl<F: FftField> GateTransformPlan<F> {
+    fn new(u: usize, mu: F) -> Result<Self> {
         if u <= 1 {
             return Ok(Self::Identity);
         }
-        if u.is_power_of_two() && u.trailing_zeros() <= Fr::TWO_ADICITY {
+        if u.is_power_of_two() && u.trailing_zeros() <= F::TWO_ADICITY {
             return Ok(Self::Radix2(Radix2Plan::new(u, mu)?));
         }
         let mu_inv = mu
             .inverse()
             .ok_or_else(|| PraxisError::InvalidDomain("mu not invertible".into()))?;
-        let u_inv = Fr::from(u as u64)
+        let u_inv = F::from(u as u64)
             .inverse()
             .ok_or_else(|| PraxisError::InvalidDomain("U not invertible".into()))?;
 
         if u <= 256 {
             let mut mu_pows = Vec::with_capacity(u);
             let mut mu_inv_pows = Vec::with_capacity(u);
-            let mut cf = Fr::one();
-            let mut ci = Fr::one();
+            let mut cf = F::one();
+            let mut ci = F::one();
             for _ in 0..u {
                 mu_pows.push(cf);
                 mu_inv_pows.push(ci);
@@ -1323,9 +1334,9 @@ impl GateTransformPlan {
         }
 
         let k = u.trailing_zeros();
-        if k > Fr::TWO_ADICITY {
+        if k > F::TWO_ADICITY {
             return Err(PraxisError::InvalidDomain(
-                "U 2-adic factor exceeds BN254 Fr::TWO_ADICITY".into(),
+                "U 2-adic factor exceeds field TWO_ADICITY".into(),
             ));
         }
         let r1 = 1usize << k;
@@ -1349,15 +1360,15 @@ impl GateTransformPlan {
         })))
     }
 
-    fn forward_in_place(&self, a: &mut [Fr]) {
+    fn forward_in_place(&self, a: &mut [F]) {
         match self {
             Self::Identity => {}
             Self::Radix2(plan) => plan.forward_in_place(a),
             Self::Direct { u, fwd_mat, .. } => {
-                let mut tmp = [Fr::zero(); 256];
+                let mut tmp = [F::zero(); 256];
                 for j in 0..*u {
                     let row = &fwd_mat[j * *u..(j + 1) * *u];
-                    let mut acc = Fr::zero();
+                    let mut acc = F::zero();
                     for s in 0..*u {
                         acc += row[s] * a[s];
                     }
@@ -1371,15 +1382,15 @@ impl GateTransformPlan {
         }
     }
 
-    fn inverse_in_place(&self, a: &mut [Fr]) {
+    fn inverse_in_place(&self, a: &mut [F]) {
         match self {
             Self::Identity => {}
             Self::Radix2(plan) => plan.inverse_in_place(a),
             Self::Direct { u, inv_mat, .. } => {
-                let mut tmp = [Fr::zero(); 256];
+                let mut tmp = [F::zero(); 256];
                 for s in 0..*u {
                     let row = &inv_mat[s * *u..(s + 1) * *u];
-                    let mut acc = Fr::zero();
+                    let mut acc = F::zero();
                     for j in 0..*u {
                         acc += row[j] * a[j];
                     }
@@ -1400,27 +1411,27 @@ impl GateTransformPlan {
         u: usize,
         r1: usize,
         r2: usize,
-        w: Fr,
-        r1_plan: &Radix2Plan,
-        r2_plan: &BluesteinOddPlan,
-        a: &mut [Fr],
+        w: F,
+        r1_plan: &Radix2Plan<F>,
+        r2_plan: &BluesteinOddPlan<F>,
+        a: &mut [F],
     ) {
         if r1 == 1 {
-            let mut out = vec![Fr::zero(); u];
+            let mut out = vec![F::zero(); u];
             r2_plan.apply(a, &mut out);
             a.copy_from_slice(&out);
             return;
         }
-        let mut grid = vec![Fr::zero(); u];
-        let mut col_in = vec![Fr::zero(); r2];
-        let mut col_out = vec![Fr::zero(); r2];
-        let mut w_s1 = Fr::one();
+        let mut grid = vec![F::zero(); u];
+        let mut col_in = vec![F::zero(); r2];
+        let mut col_out = vec![F::zero(); r2];
+        let mut w_s1 = F::one();
         for s1 in 0..r1 {
             for s2 in 0..r2 {
                 col_in[s2] = a[s2 * r1 + s1];
             }
             r2_plan.apply(&col_in, &mut col_out);
-            let mut tw = Fr::one();
+            let mut tw = F::one();
             for j2 in 0..r2 {
                 grid[j2 * r1 + s1] = col_out[j2] * tw;
                 tw *= w_s1;
@@ -1437,44 +1448,44 @@ impl GateTransformPlan {
     }
 }
 
-struct CachedNodeFft {
+struct CachedNodeFft<F: Field> {
     fft_size: usize,
-    plan: Radix2Plan,
-    left_fft: Vec<Fr>,
-    right_fft: Vec<Fr>,
+    plan: Radix2Plan<F>,
+    left_fft: Vec<F>,
+    right_fft: Vec<F>,
 }
 
-enum SubproductNode {
+enum SubproductNode<F: Field> {
     Leaf {
         start: usize,
         end: usize,
-        poly: Option<DensePolynomial<Fr>>,
+        poly: Option<DensePolynomial<F>>,
     },
     Internal {
         start: usize,
         end: usize,
-        poly: DensePolynomial<Fr>,
-        left: Box<SubproductNode>,
-        right: Box<SubproductNode>,
-        cached_fft: Option<CachedNodeFft>,
+        poly: DensePolynomial<F>,
+        left: Box<SubproductNode<F>>,
+        right: Box<SubproductNode<F>>,
+        cached_fft: Option<CachedNodeFft<F>>,
     },
 }
 
-impl SubproductNode {
+impl<F: FftField> SubproductNode<F> {
     fn len(&self) -> usize {
         match self {
             Self::Leaf { start, end, .. } | Self::Internal { start, end, .. } => end - start,
         }
     }
 
-    fn poly_opt(&self) -> Option<&DensePolynomial<Fr>> {
+    fn poly_opt(&self) -> Option<&DensePolynomial<F>> {
         match self {
             Self::Leaf { poly, .. } => poly.as_ref(),
             Self::Internal { poly, .. } => Some(poly),
         }
     }
 
-    fn poly_or_compute<'a>(&'a self, xs: &[Fr]) -> Cow<'a, DensePolynomial<Fr>> {
+    fn poly_or_compute<'a>(&'a self, xs: &[F]) -> Cow<'a, DensePolynomial<F>> {
         match self {
             Self::Leaf { start, end, poly } => match poly {
                 Some(p) => Cow::Borrowed(p),
@@ -1485,26 +1496,41 @@ impl SubproductNode {
     }
 }
 
-struct SubproductTree {
-    xs: Vec<Fr>,
-    root: SubproductNode,
+struct SubproductTree<F: Field> {
+    xs: Vec<F>,
+    root: SubproductNode<F>,
 }
 
-#[derive(Default)]
-struct InterpLayerScratch {
-    left: Vec<Fr>,
-    right: Vec<Fr>,
-    fft_a: Vec<Fr>,
-    fft_b: Vec<Fr>,
+struct InterpLayerScratch<F> {
+    left: Vec<F>,
+    right: Vec<F>,
+    fft_a: Vec<F>,
+    fft_b: Vec<F>,
 }
 
-#[derive(Default)]
-struct InterpScratch {
-    layers: Vec<InterpLayerScratch>,
+impl<F> Default for InterpLayerScratch<F> {
+    fn default() -> Self {
+        Self {
+            left: Vec::new(),
+            right: Vec::new(),
+            fft_a: Vec::new(),
+            fft_b: Vec::new(),
+        }
+    }
 }
 
-impl SubproductTree {
-    fn new(xs: &[Fr], cache_ffts: bool) -> Self {
+struct InterpScratch<F> {
+    layers: Vec<InterpLayerScratch<F>>,
+}
+
+impl<F> Default for InterpScratch<F> {
+    fn default() -> Self {
+        Self { layers: Vec::new() }
+    }
+}
+
+impl<F: FftField> SubproductTree<F> {
+    fn new(xs: &[F], cache_ffts: bool) -> Self {
         let xs_vec = xs.to_vec();
         let leaf_base = if cache_ffts {
             TREE_BASE_CACHED
@@ -1515,7 +1541,7 @@ impl SubproductTree {
             SubproductNode::Leaf {
                 start: 0,
                 end: 0,
-                poly: Some(DensePolynomial::from_coefficients_vec(vec![Fr::one()])),
+                poly: Some(DensePolynomial::from_coefficients_vec(vec![F::one()])),
             }
         } else {
             Self::build_node(&xs_vec, 0, xs_vec.len(), cache_ffts, leaf_base)
@@ -1524,12 +1550,12 @@ impl SubproductTree {
     }
 
     fn build_node(
-        xs: &[Fr],
+        xs: &[F],
         start: usize,
         end: usize,
         cache_ffts: bool,
         leaf_base: usize,
-    ) -> SubproductNode {
+    ) -> SubproductNode<F> {
         let len = end - start;
         if len <= leaf_base {
             let poly = if cache_ffts {
@@ -1558,14 +1584,14 @@ impl SubproductTree {
 
         let cached_fft = if cache_ffts && (mid - start) > leaf_base && (end - mid) > leaf_base {
             let fft_size = len.next_power_of_two();
-            Radix2EvaluationDomain::<Fr>::new(fft_size).and_then(|dom| {
+            Radix2EvaluationDomain::<F>::new(fft_size).and_then(|dom| {
                 Radix2Plan::new(fft_size, dom.group_gen).ok().map(|plan| {
                     let mut left_fft = left_poly.coeffs.clone();
-                    left_fft.resize(fft_size, Fr::zero());
+                    left_fft.resize(fft_size, F::zero());
                     plan.forward_in_place(&mut left_fft);
 
                     let mut right_fft = right_poly.coeffs.clone();
-                    right_fft.resize(fft_size, Fr::zero());
+                    right_fft.resize(fft_size, F::zero());
                     plan.forward_in_place(&mut right_fft);
 
                     CachedNodeFft {
@@ -1590,13 +1616,13 @@ impl SubproductTree {
         }
     }
 
-    fn root_poly(&self) -> DensePolynomial<Fr> {
+    fn root_poly(&self) -> DensePolynomial<F> {
         self.root.poly_or_compute(&self.xs).into_owned()
     }
 
-    fn multipoint_eval(&self, poly: &DensePolynomial<Fr>) -> Vec<Fr> {
+    fn multipoint_eval(&self, poly: &DensePolynomial<F>) -> Vec<F> {
         let n = self.xs.len();
-        let mut out = vec![Fr::zero(); n];
+        let mut out = vec![F::zero(); n];
         if n == 0 || poly.is_zero() {
             return out;
         }
@@ -1608,7 +1634,7 @@ impl SubproductTree {
         out
     }
 
-    fn eval_node(node: &SubproductNode, xs: &[Fr], poly: &DensePolynomial<Fr>, out: &mut [Fr]) {
+    fn eval_node(node: &SubproductNode<F>, xs: &[F], poly: &DensePolynomial<F>, out: &mut [F]) {
         if poly.is_zero() {
             return;
         }
@@ -1656,7 +1682,7 @@ impl SubproductTree {
         }
     }
 
-    fn interpolate_with_weights(&self, u_weights: &[Fr], parallel: bool) -> DensePolynomial<Fr> {
+    fn interpolate_with_weights(&self, u_weights: &[F], parallel: bool) -> DensePolynomial<F> {
         debug_assert_eq!(u_weights.len(), self.xs.len());
         if self.xs.is_empty() {
             return DensePolynomial::zero();
@@ -1666,9 +1692,9 @@ impl SubproductTree {
 
     fn interpolate_with_weights_scratch(
         &self,
-        u_weights: &[Fr],
-        scratch: &mut InterpScratch,
-        out: &mut Vec<Fr>,
+        u_weights: &[F],
+        scratch: &mut InterpScratch<F>,
+        out: &mut Vec<F>,
     ) {
         debug_assert_eq!(u_weights.len(), self.xs.len());
         out.clear();
@@ -1679,12 +1705,12 @@ impl SubproductTree {
     }
 
     fn interp_node_into(
-        node: &SubproductNode,
-        xs: &[Fr],
-        u_weights: &[Fr],
+        node: &SubproductNode<F>,
+        xs: &[F],
+        u_weights: &[F],
         depth: usize,
-        out: &mut Vec<Fr>,
-        scratch: &mut InterpScratch,
+        out: &mut Vec<F>,
+        scratch: &mut InterpScratch<F>,
     ) {
         match node {
             SubproductNode::Leaf { start, end, poly } => {
@@ -1699,7 +1725,7 @@ impl SubproductTree {
                 };
                 let t_coeffs = &t_poly.coeffs;
                 let n = t_coeffs.len();
-                out.resize(m, Fr::zero());
+                out.resize(m, F::zero());
                 for i in 0..m {
                     let w = u_weights[*start + i];
                     if w.is_zero() {
@@ -1741,11 +1767,11 @@ impl SubproductTree {
                 }
 
                 if let Some(cf) = cached_fft {
-                    out.resize(cf.fft_size, Fr::zero());
+                    out.resize(cf.fft_size, F::zero());
                     if !layer.left.is_empty() {
                         layer.fft_a.clear();
                         layer.fft_a.extend_from_slice(&layer.left);
-                        layer.fft_a.resize(cf.fft_size, Fr::zero());
+                        layer.fft_a.resize(cf.fft_size, F::zero());
                         cf.plan.forward_in_place(&mut layer.fft_a);
                         for (o, (&nl, &tr)) in
                             out.iter_mut().zip(layer.fft_a.iter().zip(&cf.right_fft))
@@ -1756,7 +1782,7 @@ impl SubproductTree {
                     if !layer.right.is_empty() {
                         layer.fft_b.clear();
                         layer.fft_b.extend_from_slice(&layer.right);
-                        layer.fft_b.resize(cf.fft_size, Fr::zero());
+                        layer.fft_b.resize(cf.fft_size, F::zero());
                         cf.plan.forward_in_place(&mut layer.fft_b);
                         for (o, (&nr, &tl)) in
                             out.iter_mut().zip(layer.fft_b.iter().zip(&cf.left_fft))
@@ -1767,7 +1793,7 @@ impl SubproductTree {
                     cf.plan.inverse_in_place(out);
                 } else {
                     let len = end - start;
-                    out.resize(len, Fr::zero());
+                    out.resize(len, F::zero());
                     if !layer.left.is_empty() {
                         let t_r = right.poly_or_compute(xs);
                         for (i, &ai) in layer.left.iter().enumerate() {
@@ -1800,11 +1826,11 @@ impl SubproductTree {
     }
 
     fn interp_node(
-        node: &SubproductNode,
-        xs: &[Fr],
-        u_weights: &[Fr],
+        node: &SubproductNode<F>,
+        xs: &[F],
+        u_weights: &[F],
         parallel: bool,
-    ) -> DensePolynomial<Fr> {
+    ) -> DensePolynomial<F> {
         match node {
             SubproductNode::Leaf { start, end, poly } => {
                 let m = end - start;
@@ -1817,7 +1843,7 @@ impl SubproductTree {
                 };
                 let t_coeffs = &t_poly.coeffs;
                 let n = t_coeffs.len();
-                let mut acc = vec![Fr::zero(); m];
+                let mut acc = vec![F::zero(); m];
                 for i in 0..m {
                     let w = u_weights[*start + i];
                     if w.is_zero() {
@@ -1857,10 +1883,10 @@ impl SubproductTree {
                     return DensePolynomial::zero();
                 }
                 if let Some(cf) = cached_fft {
-                    let mut buf = vec![Fr::zero(); cf.fft_size];
+                    let mut buf = vec![F::zero(); cf.fft_size];
                     if !n_l.is_zero() {
                         let mut nl_fft = n_l.coeffs;
-                        nl_fft.resize(cf.fft_size, Fr::zero());
+                        nl_fft.resize(cf.fft_size, F::zero());
                         cf.plan.forward_in_place(&mut nl_fft);
                         for (b, (&nl, &tr)) in buf.iter_mut().zip(nl_fft.iter().zip(&cf.right_fft))
                         {
@@ -1869,7 +1895,7 @@ impl SubproductTree {
                     }
                     if !n_r.is_zero() {
                         let mut nr_fft = n_r.coeffs;
-                        nr_fft.resize(cf.fft_size, Fr::zero());
+                        nr_fft.resize(cf.fft_size, F::zero());
                         cf.plan.forward_in_place(&mut nr_fft);
                         for (b, (&nr, &tl)) in buf.iter_mut().zip(nr_fft.iter().zip(&cf.left_fft)) {
                             *b += nr * tl;
@@ -1883,7 +1909,7 @@ impl SubproductTree {
                     let t_l = left.poly_or_compute(xs);
                     if n_l.coeffs.len().min(t_r.coeffs.len()) > TREE_BASE
                         && n_r.coeffs.len().min(t_l.coeffs.len()) > TREE_BASE
-                        && let Some(domain) = GeneralEvaluationDomain::<Fr>::new(len)
+                        && let Some(domain) = GeneralEvaluationDomain::<F>::new(len)
                     {
                         let mut a = n_l.coeffs;
                         domain.fft_in_place(&mut a);
@@ -1921,9 +1947,9 @@ impl SubproductTree {
     }
 }
 
-fn multipoint_eval(poly: &DensePolynomial<Fr>, xs: &[Fr]) -> Vec<Fr> {
+fn multipoint_eval<F: FftField>(poly: &DensePolynomial<F>, xs: &[F]) -> Vec<F> {
     if xs.is_empty() || poly.is_zero() {
-        return vec![Fr::zero(); xs.len()];
+        return vec![F::zero(); xs.len()];
     }
     if poly.coeffs.len() <= TREE_BASE || xs.len() <= TREE_BASE {
         return if xs.len() >= 128 {
@@ -1938,7 +1964,7 @@ fn multipoint_eval(poly: &DensePolynomial<Fr>, xs: &[Fr]) -> Vec<Fr> {
     }
     if xs.len() > poly.coeffs.len().saturating_mul(2) {
         let chunk_size = poly.coeffs.len().max(TREE_BASE);
-        let mut out = vec![Fr::zero(); xs.len()];
+        let mut out = vec![F::zero(); xs.len()];
         out.par_chunks_mut(chunk_size)
             .zip(xs.par_chunks(chunk_size))
             .for_each(|(out_chunk, xs_chunk)| {
@@ -1952,29 +1978,29 @@ fn multipoint_eval(poly: &DensePolynomial<Fr>, xs: &[Fr]) -> Vec<Fr> {
     tree.multipoint_eval(poly)
 }
 
-fn interpolate_on_gate_cosets(
-    mut vals: Vec<Fr>,
+fn interpolate_on_gate_cosets<F: FftField>(
+    mut vals: Vec<F>,
     gates_max: usize,
     u: usize,
-    coset_plan: &GateTransformPlan,
-    delta_inv: &[Fr],
-    coset_tree: &SubproductTree,
-    coset_weights: &[Fr],
-) -> DensePolynomial<Fr> {
+    coset_plan: &GateTransformPlan<F>,
+    delta_inv: &[F],
+    coset_tree: &SubproductTree<F>,
+    coset_weights: &[F],
+) -> DensePolynomial<F> {
     vals.par_chunks_mut(u).enumerate().for_each(|(t, chunk)| {
         coset_plan.inverse_in_place(chunk);
         let d_inv = delta_inv[t];
-        let mut dp = Fr::one();
+        let mut dp = F::one();
         for c in chunk.iter_mut() {
             *c *= dp;
             dp *= d_inv;
         }
     });
 
-    let slice_polys: Vec<Vec<Fr>> = (0..u)
+    let slice_polys: Vec<Vec<F>> = (0..u)
         .into_par_iter()
         .map_init(
-            || (vec![Fr::zero(); gates_max], InterpScratch::default()),
+            || (vec![F::zero(); gates_max], InterpScratch::default()),
             |(u_slice, scratch), s| {
                 let mut all_zero = true;
                 for t in 0..gates_max {
@@ -1983,7 +2009,7 @@ fn interpolate_on_gate_cosets(
                         all_zero = false;
                         u_slice[t] = v * coset_weights[t];
                     } else {
-                        u_slice[t] = Fr::zero();
+                        u_slice[t] = F::zero();
                     }
                 }
                 if all_zero {
@@ -1998,7 +2024,7 @@ fn interpolate_on_gate_cosets(
         .collect();
     drop(vals);
 
-    let mut out = vec![Fr::zero(); gates_max * u];
+    let mut out = vec![F::zero(); gates_max * u];
     for (s, sp) in slice_polys.into_iter().enumerate() {
         for (q, &c) in sp.iter().enumerate() {
             out[q * u + s] = c;
@@ -2007,10 +2033,10 @@ fn interpolate_on_gate_cosets(
     DensePolynomial::from_coefficients_vec(out)
 }
 
-fn add_pdelta_xpowu_mul_p0(
-    out: &mut [Fr],
-    p_delta: &DensePolynomial<Fr>,
-    p0: &DensePolynomial<Fr>,
+fn add_pdelta_xpowu_mul_p0<F: FftField>(
+    out: &mut [F],
+    p_delta: &DensePolynomial<F>,
+    p0: &DensePolynomial<F>,
     u: usize,
 ) {
     if p_delta.is_zero() || p0.is_zero() {
@@ -2027,20 +2053,20 @@ fn add_pdelta_xpowu_mul_p0(
         && fft_size < d_deg / 4;
 
     if use_slice_fft
-        && let Some(dom) = Radix2EvaluationDomain::<Fr>::new(fft_size)
+        && let Some(dom) = Radix2EvaluationDomain::<F>::new(fft_size)
         && let Ok(plan) = Radix2Plan::new(fft_size, dom.group_gen)
     {
         let mut p_delta_fft = p_delta.coeffs.clone();
-        p_delta_fft.resize(fft_size, Fr::zero());
+        p_delta_fft.resize(fft_size, F::zero());
         plan.forward_in_place(&mut p_delta_fft);
 
         let batch_size = 128usize;
         for batch_start in (0..u).step_by(batch_size) {
             let batch_end = (batch_start + batch_size).min(u);
-            let prods: Vec<Vec<Fr>> = (batch_start..batch_end)
+            let prods: Vec<Vec<F>> = (batch_start..batch_end)
                 .into_par_iter()
                 .map(|s| {
-                    let mut buf = vec![Fr::zero(); fft_size];
+                    let mut buf = vec![F::zero(); fft_size];
                     let mut any_nz = false;
                     let mut q = 0usize;
                     let mut idx = s;
@@ -2082,7 +2108,7 @@ fn add_pdelta_xpowu_mul_p0(
         let batch_size = 128usize;
         for batch_start in (0..u).step_by(batch_size) {
             let batch_end = (batch_start + batch_size).min(u);
-            let prods: Vec<Vec<Fr>> = (batch_start..batch_end)
+            let prods: Vec<Vec<F>> = (batch_start..batch_end)
                 .into_par_iter()
                 .map(|s| {
                     let mut slice = Vec::with_capacity(max_slice_len);
@@ -2118,19 +2144,19 @@ fn add_pdelta_xpowu_mul_p0(
 }
 
 /// Return coefficient `k` of a polynomial (0 if `k >= coeffs.len()`).
-pub fn poly_coeff(p: &DensePolynomial<Fr>, k: usize) -> Fr {
-    p.coeffs.get(k).copied().unwrap_or_else(Fr::zero)
+pub fn poly_coeff<F: Field>(p: &DensePolynomial<F>, k: usize) -> F {
+    p.coeffs.get(k).copied().unwrap_or_else(F::zero)
 }
 
 /// Build monic polynomial `prod_i (X - roots[i])`.
-pub fn poly_from_roots(roots: &[Fr]) -> DensePolynomial<Fr> {
+pub fn poly_from_roots<F: FftField>(roots: &[F]) -> DensePolynomial<F> {
     if roots.is_empty() {
-        return DensePolynomial::from_coefficients_vec(vec![Fr::one()]);
+        return DensePolynomial::from_coefficients_vec(vec![F::one()]);
     }
     if roots.len() <= TREE_BASE {
         let mut coeffs = Vec::with_capacity(roots.len() + 1);
         coeffs.push(-roots[0]);
-        coeffs.push(Fr::one());
+        coeffs.push(F::one());
         for &r in &roots[1..] {
             let len = coeffs.len();
             coeffs.push(coeffs[len - 1]);
@@ -2157,27 +2183,27 @@ pub fn poly_from_roots(roots: &[Fr]) -> DensePolynomial<Fr> {
 }
 
 /// Formal derivative `p'(X)`.
-pub fn poly_derivative(p: &DensePolynomial<Fr>) -> DensePolynomial<Fr> {
+pub fn poly_derivative<F: Field>(p: &DensePolynomial<F>) -> DensePolynomial<F> {
     if p.coeffs.len() <= 1 {
         return DensePolynomial::zero();
     }
     let mut coeffs = Vec::with_capacity(p.coeffs.len() - 1);
     for (i, &c) in p.coeffs.iter().enumerate().skip(1) {
-        coeffs.push(c * Fr::from(i as u64));
+        coeffs.push(c * F::from(i as u64));
     }
     DensePolynomial::from_coefficients_vec(coeffs)
 }
 
 /// Synthetic division of `p(X)` by `(X - a)`, returning `(quotient, remainder)`.
-pub fn poly_div_linear(p: &DensePolynomial<Fr>, a: Fr) -> (DensePolynomial<Fr>, Fr) {
+pub fn poly_div_linear<F: Field>(p: &DensePolynomial<F>, a: F) -> (DensePolynomial<F>, F) {
     if p.coeffs.is_empty() {
-        return (DensePolynomial::zero(), Fr::zero());
+        return (DensePolynomial::zero(), F::zero());
     }
     let n = p.coeffs.len();
     if n == 1 {
         return (DensePolynomial::zero(), p.coeffs[0]);
     }
-    let mut q = vec![Fr::zero(); n - 1];
+    let mut q = vec![F::zero(); n - 1];
     let mut carry = p.coeffs[n - 1];
     q[n - 2] = carry;
     for i in (1..n - 1).rev() {
@@ -2189,7 +2215,7 @@ pub fn poly_div_linear(p: &DensePolynomial<Fr>, a: Fr) -> (DensePolynomial<Fr>, 
 }
 
 /// Scale polynomial by scalar `s`.
-pub fn poly_scale(p: &DensePolynomial<Fr>, s: Fr) -> DensePolynomial<Fr> {
+pub fn poly_scale<F: Field>(p: &DensePolynomial<F>, s: F) -> DensePolynomial<F> {
     if s.is_zero() || p.is_zero() {
         return DensePolynomial::zero();
     }
@@ -2197,9 +2223,12 @@ pub fn poly_scale(p: &DensePolynomial<Fr>, s: Fr) -> DensePolynomial<Fr> {
 }
 
 /// Compute `∑ weights[k] * polys[k]`.
-pub fn linear_comb_polys(polys: &[DensePolynomial<Fr>], weights: &[Fr]) -> DensePolynomial<Fr> {
+pub fn linear_comb_polys<F: Field>(
+    polys: &[DensePolynomial<F>],
+    weights: &[F],
+) -> DensePolynomial<F> {
     let max_len = polys.iter().map(|p| p.coeffs.len()).max().unwrap_or(0);
-    let mut acc = vec![Fr::zero(); max_len];
+    let mut acc = vec![F::zero(); max_len];
     for (p, &w) in polys.iter().zip(weights.iter()) {
         if w.is_zero() {
             continue;
@@ -2212,7 +2241,7 @@ pub fn linear_comb_polys(polys: &[DensePolynomial<Fr>], weights: &[Fr]) -> Dense
 }
 
 /// Lagrange interpolation through `(xs[k], ys[k])` in `O(m^2)`.
-pub fn lagrange_interpolate(xs: &[Fr], ys: &[Fr]) -> DensePolynomial<Fr> {
+pub fn lagrange_interpolate<F: FftField>(xs: &[F], ys: &[F]) -> DensePolynomial<F> {
     debug_assert_eq!(xs.len(), ys.len());
     let m = xs.len();
     if m == 0 {
@@ -2220,7 +2249,7 @@ pub fn lagrange_interpolate(xs: &[Fr], ys: &[Fr]) -> DensePolynomial<Fr> {
     }
     let w = poly_from_roots(xs);
     let w_deriv = poly_derivative(&w);
-    let mut acc = vec![Fr::zero(); m];
+    let mut acc = vec![F::zero(); m];
     for k in 0..m {
         if ys[k].is_zero() {
             continue;
@@ -2235,10 +2264,10 @@ pub fn lagrange_interpolate(xs: &[Fr], ys: &[Fr]) -> DensePolynomial<Fr> {
 }
 
 /// Exact polynomial long division `a = q * b + r` with `deg(r) < deg(b)`.
-pub fn poly_div_rem(
-    a: &DensePolynomial<Fr>,
-    b: &DensePolynomial<Fr>,
-) -> (DensePolynomial<Fr>, DensePolynomial<Fr>) {
+pub fn poly_div_rem<F: FftField>(
+    a: &DensePolynomial<F>,
+    b: &DensePolynomial<F>,
+) -> (DensePolynomial<F>, DensePolynomial<F>) {
     assert!(!b.is_zero(), "division by zero polynomial");
     if a.is_zero() || a.degree() < b.degree() {
         return (DensePolynomial::zero(), a.clone());
@@ -2250,7 +2279,7 @@ pub fn poly_div_rem(
     if b_deg < 256 || k < 256 {
         let b_lead_inv = b.coeffs[b_deg].inverse().expect("non-zero leading coeff");
         let mut rem = a.coeffs.clone();
-        let mut q = vec![Fr::zero(); k];
+        let mut q = vec![F::zero(); k];
 
         for i in (b_deg..rem.len()).rev() {
             let c = rem[i];
@@ -2272,12 +2301,12 @@ pub fn poly_div_rem(
     }
 
     // Newton-Raphson power-series inversion: rev_k(b)^{-1} mod X^k.
-    let mut b_rev = vec![Fr::zero(); k];
+    let mut b_rev = vec![F::zero(); k];
     for (i, slot) in b_rev.iter_mut().enumerate().take(k.min(b_deg + 1)) {
         *slot = b.coeffs[b_deg - i];
     }
 
-    let two = Fr::from(2u64);
+    let two = F::from(2u64);
     let mut g = vec![b_rev[0].inverse().expect("non-zero leading coeff")];
     let mut m = 1usize;
     while m < k {
@@ -2286,7 +2315,7 @@ pub fn poly_div_rem(
         let g_poly = DensePolynomial::from_coefficients_vec(g);
         let bg = poly_mul_fast(&b_trunc, &g_poly);
 
-        let mut two_minus_bg = vec![Fr::zero(); next_m];
+        let mut two_minus_bg = vec![F::zero(); next_m];
         for (dst, &src) in two_minus_bg.iter_mut().zip(&bg.coeffs) {
             *dst = -src;
         }
@@ -2306,7 +2335,7 @@ pub fn poly_div_rem(
     let a_rev_poly = DensePolynomial::from_coefficients_vec(a_rev);
     let inv_poly = DensePolynomial::from_coefficients_vec(g);
     let mut q_rev = poly_mul_fast(&a_rev_poly, &inv_poly).coeffs;
-    q_rev.resize(k, Fr::zero());
+    q_rev.resize(k, F::zero());
     q_rev.reverse();
 
     let q = DensePolynomial::from_coefficients_vec(q_rev);
@@ -2318,6 +2347,8 @@ pub fn poly_div_rem(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::compute_bn254_primitive_root;
+    use ark_ff::One;
     use std::time::Instant;
 
     fn current_rss_kib() -> Option<u64> {

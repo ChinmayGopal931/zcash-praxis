@@ -12,7 +12,9 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
+ark-bls12-377 = "0.5"
 ark-bn254 = "0.5"
+ark-bw6-761 = "0.5"
 ark-ec = { version = "0.5", features = ["parallel"] }
 ark-ff = { version = "0.5", features = ["parallel", "asm"] }
 ark-groth16 = "0.5"

@@ -1,5 +1,4 @@
-use ark_bn254::Fr;
-use ark_ff::{Field, One, Zero};
+use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use std::hash::Hash;
 
 use crate::enc::{Ciphertext, PublicParams};
@@ -9,7 +8,7 @@ use crate::grid::{Cell, cell_list, leg_list};
 use crate::groups::BilinearGroups;
 use crate::keys::{Kdf, Msg};
 use crate::kummer::HonestWeights;
-use crate::params::{Params, i128_to_fr};
+use crate::params::{Params, i128_to_field};
 use crate::published::{CrossIdx, Sector};
 use crate::qap::{HonestQuotient, poly_coeff};
 use crate::search::{c_x, find_t_auto_windowed};
@@ -20,21 +19,25 @@ use crate::stack::honest_tie_scalars;
 ///
 /// Mirrors `Praxis.crossPoly` (`Praxis/Dec.lean`): every entry of `crossPoly v (honestStack v x)`
 /// is `cross_scalars[g][e] * x`.
-pub fn honest_cross_scalars(params: &Params, beta: Fr, weights: &HonestWeights) -> [Vec<Fr>; 5] {
+pub fn honest_cross_scalars<F: PrimeField + FftField>(
+    params: &Params,
+    beta: F,
+    weights: &HonestWeights<F>,
+) -> [Vec<F>; 5] {
     let n = params.n;
     let out_len = 2 * n - 1;
-    let mut out: [Vec<Fr>; 5] = std::array::from_fn(|_| vec![Fr::zero(); out_len]);
+    let mut out: [Vec<F>; 5] = std::array::from_fn(|_| vec![F::zero(); out_len]);
 
     let cells = cell_list(params);
-    let neg_one = -Fr::one();
+    let neg_one = -F::one();
     let neg_beta = -beta;
     let beta_mm1 = beta.pow([(params.m - 1) as u64]);
 
-    let add_shift = |dst: &mut [Fr], scale: Fr, a: Fr, k: usize| {
+    let add_shift = |dst: &mut [F], scale: F, a: F, k: usize| {
         if scale.is_zero() {
             return;
         }
-        let mut a_pow = Fr::one();
+        let mut a_pow = F::one();
         for d in 0..n {
             let e = k + d;
             if e < out_len {
@@ -101,7 +104,7 @@ pub fn honest_cross_scalars(params: &Params, beta: Fr, weights: &HonestWeights) 
 
 /// Helper: compute subset/linear sum `∑_i x[i] * pts[i]` in `G1`.
 /// For Boolean `x[i] in {0, 1}`, avoids scalar multiplications completely.
-fn combine_g1_by_x<B: BilinearGroups>(pts: &[B::G1], x: &[Fr]) -> B::G1 {
+fn combine_g1_by_x<B: BilinearGroups>(pts: &[B::G1], x: &[B::Scalar]) -> B::G1 {
     let mut acc = B::g1_zero();
     for (pt, &xi) in pts.iter().zip(x.iter()) {
         if xi.is_zero() {
@@ -116,7 +119,7 @@ fn combine_g1_by_x<B: BilinearGroups>(pts: &[B::G1], x: &[Fr]) -> B::G1 {
 }
 
 /// Helper: compute subset/linear sum `∑_j x[j] * pts[j]` in `G2`.
-fn combine_g2_by_x<B: BilinearGroups>(pts: &[B::G2], x: &[Fr]) -> B::G2 {
+fn combine_g2_by_x<B: BilinearGroups>(pts: &[B::G2], x: &[B::Scalar]) -> B::G2 {
     let mut acc = B::g2_zero();
     for (pt, &xj) in pts.iter().zip(x.iter()) {
         if xj.is_zero() {
@@ -138,7 +141,7 @@ struct WitnessG1Proj<G1> {
 }
 
 impl<G1> WitnessG1Proj<G1> {
-    fn compute<B: BilinearGroups<G1 = G1>>(ct: &Ciphertext<B>, x: &[Fr]) -> Self {
+    fn compute<B: BilinearGroups<G1 = G1>>(ct: &Ciphertext<B>, x: &[B::Scalar]) -> Self {
         let l1_x = ct
             .l1
             .iter()
@@ -160,14 +163,14 @@ impl<G1> WitnessG1Proj<G1> {
 /// Mathematically identical to `Praxis.evalComb` (`Praxis/Dec.lean`) with `sc = 0` and `key = 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_lambda_comb<B: BilinearGroups>(
-    pp: &PublicParams,
+    pp: &PublicParams<B::Scalar>,
     ct: &Ciphertext<B>,
     sector: Sector,
-    x: &[Fr],
-    weights: &HonestWeights,
-    quot: &HonestQuotient,
-    tie_quot_scalars: &[Vec<Fr>; 3],
-    cross_scalars: &[Vec<Fr>; 5],
+    x: &[B::Scalar],
+    weights: &HonestWeights<B::Scalar>,
+    quot: &HonestQuotient<B::Scalar>,
+    tie_quot_scalars: &[Vec<B::Scalar>; 3],
+    cross_scalars: &[Vec<B::Scalar>; 5],
 ) -> B::GT {
     let proj = WitnessG1Proj::compute::<B>(ct, x);
     eval_lambda_comb_with_proj::<B>(
@@ -185,14 +188,14 @@ pub fn eval_lambda_comb<B: BilinearGroups>(
 
 #[allow(clippy::too_many_arguments)]
 fn eval_lambda_comb_with_proj<B: BilinearGroups>(
-    pp: &PublicParams,
+    pp: &PublicParams<B::Scalar>,
     ct: &Ciphertext<B>,
     sector: Sector,
-    x: &[Fr],
-    weights: &HonestWeights,
-    quot: &HonestQuotient,
-    tie_quot_scalars: &[Vec<Fr>; 3],
-    cross_scalars: &[Vec<Fr>; 5],
+    x: &[B::Scalar],
+    weights: &HonestWeights<B::Scalar>,
+    quot: &HonestQuotient<B::Scalar>,
+    tie_quot_scalars: &[Vec<B::Scalar>; 3],
+    cross_scalars: &[Vec<B::Scalar>; 5],
     proj: &WitnessG1Proj<B::G1>,
 ) -> B::GT {
     let p = &pp.params;
@@ -322,10 +325,10 @@ fn eval_lambda_comb_with_proj<B: BilinearGroups>(
 
 /// Evaluate `psi B ct v x sector`, mirroring `Praxis.psi` (`Praxis/Dec.lean`).
 fn eval_psi_with_proj<B: BilinearGroups>(
-    pp: &PublicParams,
+    pp: &PublicParams<B::Scalar>,
     ct: &Ciphertext<B>,
     sector: Sector,
-    weights: &HonestWeights,
+    weights: &HonestWeights<B::Scalar>,
     proj: &WitnessG1Proj<B::G1>,
 ) -> B::GT {
     let p = &pp.params;
@@ -354,12 +357,12 @@ fn eval_psi_with_proj<B: BilinearGroups>(
 ///
 /// Returns `Ok(Some(msg))` on success, `Ok(None)` if `wKey == 0` or search fails, or `Err`
 /// if `x` is not a valid witness for `pp.relation`.
-pub fn decrypt<B: BilinearGroups, H: FormOracle, K: Kdf>(
-    pp: &PublicParams,
+pub fn decrypt<B: BilinearGroups, H: FormOracle<B::Scalar>, K: Kdf>(
+    pp: &PublicParams<B::Scalar>,
     form_oracle: &H,
     kdf: &K,
     ct: &Ciphertext<B>,
-    x: &[Fr],
+    x: &[B::Scalar],
 ) -> Result<Option<Msg>>
 where
     B::GT: Eq + Hash,
@@ -420,11 +423,11 @@ where
     }
 
     let cx = c_x(p, x);
-    let cx_fr = i128_to_fr(cx);
+    let cx_f = i128_to_field::<B::Scalar>(cx);
 
     // H' = lam1 - wk * ct.gT - cx * psi1
     let wk_gt = B::gt_scalar_mul(&ct.gt, wk);
-    let cx_psi1 = B::gt_scalar_mul(&psi1, cx_fr);
+    let cx_psi1 = B::gt_scalar_mul(&psi1, cx_f);
     let h_prime = B::gt_sub(&B::gt_sub(&lam1, &wk_gt), &cx_psi1);
 
     let t_opt = find_t_auto_windowed::<B>(&h_prime, &psi1, p.n_vars, p.g, p.t_bound);
@@ -433,7 +436,7 @@ where
     };
 
     // K = wk^-1 * (lam0 - (cx + t) * psi0)
-    let shift_psi0 = B::gt_scalar_mul(&psi0, i128_to_fr(cx + t));
+    let shift_psi0 = B::gt_scalar_mul(&psi0, i128_to_field::<B::Scalar>(cx + t));
     let key_gt = B::gt_scalar_mul(
         &B::gt_sub(&lam0, &shift_psi0),
         wk.inverse().expect("wk != 0"),
@@ -447,14 +450,14 @@ where
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn eval_lambda_comb_literal<B: BilinearGroups>(
-    pp: &PublicParams,
+    pp: &PublicParams<B::Scalar>,
     ct: &Ciphertext<B>,
     sector: Sector,
-    x: &[Fr],
-    weights: &HonestWeights,
-    quot: &HonestQuotient,
-    tie_quot_scalars: &[Vec<Fr>; 3],
-    cross_scalars: &[Vec<Fr>; 5],
+    x: &[B::Scalar],
+    weights: &HonestWeights<B::Scalar>,
+    quot: &HonestQuotient<B::Scalar>,
+    tie_quot_scalars: &[Vec<B::Scalar>; 3],
+    cross_scalars: &[Vec<B::Scalar>; 5],
 ) -> B::GT {
     let p = &pp.params;
     let sec = ct.sector(sector);
@@ -554,6 +557,8 @@ mod tests {
     use super::*;
     use crate::forms::expand_form_vecs;
     use crate::{Blake3FormOracle, Blake3Kdf, ExpGroups, QapData, Relation, RowPoints, encrypt};
+    use ark_bn254::Fr;
+    use ark_ff::One;
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]

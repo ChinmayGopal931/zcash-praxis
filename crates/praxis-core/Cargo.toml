@@ -10,7 +10,9 @@ default = []
 gpu = ["dep:bytemuck", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 
 [dependencies]
+ark-bls12-377.workspace = true
 ark-bn254.workspace = true
+ark-bw6-761.workspace = true
 ark-ec = { workspace = true, features = ["parallel"] }
 ark-ff = { workspace = true, features = ["parallel", "asm"] }
 ark-poly = { workspace = true, features = ["parallel"] }

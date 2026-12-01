@@ -8,6 +8,7 @@ pub mod bn254_verifier;
 pub mod compiler;
 pub mod envelope;
 pub mod groth16_2chain;
+pub mod groth16_bls12_377;
 pub mod groth16_bridge;
 pub mod groth16_fused;
 pub mod groth16_pairing;
@@ -27,6 +28,7 @@ pub mod trustless_circuit;
 pub mod types;
 pub mod usecases;
 pub mod vwe_swap;
+pub mod zk_poce;
 
 pub use arch_a_we::{
     ArchAPairingManifest, ArchAPairingWitness, arch_a_pairing_we_params,
@@ -46,6 +48,15 @@ pub use groth16_2chain::{
     Cp6Groth16PairingWitness, FpCpVar, Fr2, Fr6, SymFpCp, TwoChainGroth16Metrics,
     compile_cp6_2chain_groth16_verifier, compile_native_2chain_groth16_in_params_main,
     cp6_2chain_params,
+};
+pub use groth16_bls12_377::{
+    BLS12_377_ATE_X, BLS12_377_MILLER_STEPS, Bls12_377Groth16Metrics, Bw6Fr, FQ_BITS,
+    PUBLIC_INPUT_BITS, PUBLIC_INPUT_STRIDE, PublicInputMode,
+    assign_bls12_377_groth16_witness_for_vk, assign_bls12_377_groth16_witness_for_vk_unchecked,
+    bls12_377_groth16_params, bls12_377_groth16_params_compact_for_we_test,
+    compile_bls12_377_groth16_verifier, compile_bls12_377_groth16_verifier_in_params,
+    compile_bls12_377_groth16_verifier_with_mode, decrypt_bls12_377_groth16_we,
+    encrypt_bls12_377_groth16_we, overwrite_public_input_bits_in_witness,
 };
 pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,

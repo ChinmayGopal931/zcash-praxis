@@ -11,36 +11,56 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ark_bn254::Fr;
+use ark_bls12_377::{Bls12_377, Fr as BlsFr, G1Affine as BlsG1Affine};
+use ark_bn254::{Fr, G1Projective, G2Projective};
+use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
+use ark_ff::{AdditiveGroup, BigInteger, One, PrimeField};
+use ark_groth16::Groth16;
+use ark_r1cs_std::{alloc::AllocVar, eq::EqGadget, fields::fp::FpVar};
+use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
+use ark_snark::SNARK;
 use group::Group;
 use pasta_curves::pallas;
 use praxis_core::{
-    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, Msg, Params, Relation, RowPoints,
-    SparsePublicParams, SparseQap, decrypt_streaming_bn254, encrypt_streaming_bn254,
-    find_t_kangaroo_parallel,
+    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, CurveId, Msg, Params, PraxisError,
+    Relation, RowPoints, SparsePublicParams, SparseQap, WIRE_VERSION_V2, decrypt_streaming_bn254,
+    encrypt_streaming_bn254, find_t_kangaroo_parallel, params_fingerprint_v2,
     published::{count_g1, count_g2},
-    wire_byte_len,
+    read_ciphertext_bn254,
+    wire::WIRE_MAGIC,
+    wire_byte_len, wire_byte_len_v2, write_ciphertext_bn254,
 };
 use praxis_ironwood::{
-    ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, FinalityMode,
+    ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, Bw6Fr, FQ_BITS, FinalityMode,
     FinalizedBlockSnapshot, Fr2, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
-    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, PayToDecryptReceipt,
-    PayToDecryptReceiptJson, SecurityProfile, TflProbe, UnlockAuthorization, ZcashRpcClient,
-    ZcashRpcConfig, ZcashRpcOrchardBundle, canonical_le_hex_to_bytes, claim_atomic_swap,
-    claim_secure_swap, compile_full_groth16_pairing_verifier,
-    compile_fused_groth16_pairing_verifier, compile_native_2chain_groth16_in_params_main,
-    compute_pay_auth_digest, compute_swap_lock_digest, create_buyer_payment_proof,
-    create_marketplace_listing, create_secure_swap_offer, create_vwe_adaptor_bundle,
-    decrypt_arch_a_pairing_we, decrypt_marketplace_listing, decrypt_pay_to_decrypt,
+    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, PUBLIC_INPUT_BITS,
+    PayToDecryptReceipt, PayToDecryptReceiptJson, PublicInputMode, SecurityProfile, TflProbe,
+    UnlockAuthorization, ZcashRpcClient, ZcashRpcConfig, ZcashRpcOrchardBundle,
+    assign_bls12_377_groth16_witness_for_vk, bls12_377_groth16_params,
+    bls12_377_groth16_params_compact_for_we_test, canonical_le_hex_to_bytes, claim_atomic_swap,
+    claim_secure_swap, compile_bls12_377_groth16_verifier_with_mode,
+    compile_full_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier,
+    compile_native_2chain_groth16_in_params_main, compute_pay_auth_digest,
+    compute_swap_lock_digest, create_buyer_payment_proof, create_marketplace_listing,
+    create_secure_swap_offer, create_vwe_adaptor_bundle, decrypt_arch_a_pairing_we,
+    decrypt_bls12_377_groth16_we, decrypt_marketplace_listing, decrypt_pay_to_decrypt,
     decrypt_vwe_adaptor_secret, derive_swap_secret, encrypt_arch_a_pairing_we, encrypt_atomic_swap,
-    encrypt_pay_to_decrypt, encrypt_secure_swap, fr_from_hex, fr_to_hex,
-    inspect_marketplace_listing, mq_digest_from_hex, mq_digest_to_hex, networks_compatible, note_q,
-    pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
+    encrypt_bls12_377_groth16_we, encrypt_pay_to_decrypt, encrypt_secure_swap, fr_from_hex,
+    fr_to_hex, inspect_marketplace_listing, mq_digest_from_hex, mq_digest_to_hex,
+    networks_compatible, note_q, pallas_base_to_hex, pallas_point_from_hex, pallas_point_to_hex,
     prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
     prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, read_vwe_bundle,
     sample_arch_a_pairing_statement, sample_merchant_payment, sample_vwe_arch_a_statement,
     spend_auth_g, verify_payment_and_issue_unlock, verify_vwe_bundle_before_paying,
     write_vwe_bundle,
+    zk_poce::{
+        AdaptorCurve, AdaptorCurveId, Secp256k1Curve, Secp256k1Fr, ZVP2_MAGIC,
+        claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve, create_zkpoce_bundle,
+        create_zkpoce_bundle_with_curve, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
+        secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
+        secp256k1_to_sec1_compressed, verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve,
+        write_zkpoce_bundle, zkpoce_benchmark_report,
+    },
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -54,13 +74,14 @@ USAGE:
     zcash-praxis [--rpc-url <URL>] [--rpc-user <USER>] [--rpc-pass <PASS>] <COMMAND> [OPTIONS]
 
 CORE COMMANDS:
-    params-info              Validate and display Praxis BN254 Params.main & ZCPX wire budget
+    params-info [--curve <all|bn254|bw6-761>] [--json]
+                             Validate and display Praxis BN254 & BW6-761 params & ZCPX v1/v2 wire budget
     ironwood-verify          Verify a complete Zcash Ironwood (NU6.3) ActionSpec witness
     groth16-compile          Prove an Ironwood Action in BN254 Groth16 and compile the full
                              optimal Ate pairing verifier into a Praxis Boolean Relation
     groth16-fused            Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
                              in BN254 Groth16 (depth-32 Poseidon Merkle + block finality),
-                             and benchmark unfused vs. 3x90-bit fused vs. Params.main 2-chain
+                             and benchmark unfused vs. 3x88-bit fused vs. Params.main 2-chain
     pallas-groth16           Prove authentic Zcash Ironwood Pallas P128Pow5T3 Poseidon &
                              Sinsemilla doubleAndAdd INSIDE BN254 Groth16 (non-native Fp),
                              verify Zcash RPC JSON roundtrip, and compile to Praxis Relation
@@ -75,6 +96,20 @@ CORE COMMANDS:
                              expiry checks, RPC Orchard bundles, Groth16 proofs, & 9 attack tests)
     vwe-demo [--rounds <K>]  Run Cut-and-Choose Verifiable Witness Encryption (VWE) adaptor swap:
                              buyer verifies ZVWE bundle BEFORE paying, catches cheats, & unlocks Y=s*G
+    zkpoce-demo [--rounds <K>] [--json]
+                             Run single-ciphertext zk-PoCE (ZVP2, k=1) vs Cut-and-Choose (ZVWE)
+                             benchmark (~20x smaller wire size) & 4 live adversarial cheat checks
+    bw6-demo [--out <FILE.zcpx>] [--mode <pinned|dynamic>] [--seed <U64>] [--json]
+                             Prove real BLS12-377 Groth16, compile zero-CRT native Fr_BW6_761
+                             Relation, strictly assign witness, & run ZCPX v2 streaming WE roundtrip
+    groth16-bls12-377        Alias for bw6-demo
+
+SINGLE-CIPHERTEXT ZK-POCE (PRE-PAYMENT BUYER VERIFICATION, ZVP2 k=1):
+    zkpoce-lock   --out <SWAP.zvp2> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
+                  [--seed <U64>] [--adaptor-curve <pallas|secp256k1>] [--json]
+    zkpoce-verify --in <SWAP.zvp2> [--expected-y <HEX>]
+                  [--adaptor-curve <pallas|secp256k1>] [--json]
+    zkpoce-claim  --in <SWAP.zvp2> --witness <WIT.json> [--json]
 
 CUT-AND-CHOOSE VERIFIABLE WITNESS ENCRYPTION (PRE-PAYMENT BUYER VERIFICATION):
     vwe-lock   --out <SWAP.zvwe> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
@@ -236,46 +271,273 @@ fn req_opt(val: Option<String>, flag: &str) -> Result<String, String> {
     val.ok_or_else(|| format!("missing required option {flag}"))
 }
 
-fn cmd_params_info() -> Result<(), String> {
-    let p = Params::main_bn254();
-    p.validate_bn254()
+fn ensure_no_extra_args(cmd: &str, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    if let Some(extra) = args.next() {
+        return Err(format!("unexpected argument '{extra}' for {cmd}"));
+    }
+    Ok(())
+}
+
+fn decode_hex_vec(s: &str, field: &str) -> Result<Vec<u8>, String> {
+    validate_strict_hex(s, field, None)?;
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| format!("invalid {field} UTF-8 at {i}: {e}"))?;
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|e| format!("invalid {field} hex at byte {i}: {e}"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamsCurveFilter {
+    All,
+    Bn254,
+    Bw6761,
+}
+
+impl ParamsCurveFilter {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Bn254 => "bn254",
+            Self::Bw6761 => "bw6-761",
+        }
+    }
+}
+
+fn params_summary_json(
+    p: &Params,
+    curve: CurveId,
+    zcpx_version: u16,
+    extra_radix: Option<&str>,
+) -> serde_json::Value {
+    let wire_bytes = match zcpx_version {
+        1 => wire_byte_len(p),
+        _ => wire_byte_len_v2(p, curve),
+    };
+    let mut obj = serde_json::json!({
+        "n_vars": p.n_vars,
+        "gates_max": p.gates_max,
+        "u": p.u,
+        "products_max": p.products_max,
+        "d_deg": p.d_deg,
+        "n": p.n,
+        "m": p.m,
+        "c0": p.c0,
+        "ring_d": p.ring_d,
+        "k1": p.k1,
+        "k2": p.k2,
+        "mq": p.mq,
+        "wr": p.wr,
+        "label_bits": p.label_bits,
+        "name_bits": p.name_bits,
+        "g": p.g,
+        "t_bound": p.t_bound.to_string(),
+        "zcpx_version": zcpx_version,
+        "g1_count": count_g1(p),
+        "g2_count": count_g2(p),
+        "wire_bytes": wire_bytes,
+    });
+    if let Some(radix) = extra_radix {
+        obj["two_adicity_and_radix"] = serde_json::Value::String(radix.to_string());
+    }
+    obj
+}
+
+fn cmd_params_info(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut filter = ParamsCurveFilter::All;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--curve" => {
+                let val = req_opt(args.next(), "--curve")?;
+                filter = match val.as_str() {
+                    "all" => ParamsCurveFilter::All,
+                    "bn254" => ParamsCurveFilter::Bn254,
+                    "bw6-761" | "bw6" => ParamsCurveFilter::Bw6761,
+                    other => {
+                        return Err(format!(
+                            "invalid --curve '{other}': expected 'all', 'bn254', or 'bw6-761'"
+                        ));
+                    }
+                };
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for params-info")),
+        }
+    }
+
+    let p_bn = Params::main_bn254();
+    p_bn.validate_bn254()
         .map_err(|e| format!("Params.main validation failed: {e}"))?;
+    let p_bn_in_bn = Params::for_bn254_in_bn254();
+    p_bn_in_bn
+        .validate_bn254()
+        .map_err(|e| format!("Params.for_bn254_in_bn254 validation failed: {e}"))?;
 
-    let wire_bytes = wire_byte_len(&p);
-    let wire_gib = (wire_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-    let pairings_per_sector = 2 * p.k1 + 2 * p.mq + p.wr + 1;
+    let p_bw6 = Params::main_bw6_761();
+    p_bw6
+        .validate_bw6_761()
+        .map_err(|e| format!("Params.main_bw6_761 validation failed: {e}"))?;
+    let p_bls_pinned = bls12_377_groth16_params(1, PublicInputMode::Pinned)
+        .map_err(|e| format!("bls12_377_groth16_params failed: {e}"))?;
+    p_bls_pinned
+        .validate_bw6_761()
+        .map_err(|e| format!("bls12_377_groth16_params validation failed: {e}"))?;
 
-    println!("=== Praxis Params.main (BN254, 100-bit target) ===");
-    println!("  Validated (Params.Valid + BetaLaws + KummerIrreducible): OK");
-    println!(
-        "  Circuit budget : N = {}, gates_max = {}, U = {}, products_max = {}",
-        p.n_vars, p.gates_max, p.u, p.products_max
-    );
-    println!("  QAP domain     : D = {}", p.d_deg);
-    println!(
-        "  Kummer / Ring  : n = {}, ring_d = {}, g = {}",
-        p.n, p.ring_d, p.g
-    );
-    println!(
-        "  Grid / Stack   : K1 = {}, K2 = {}, Mq = {}, Wr = {}",
-        p.k1, p.k2, p.mq, p.wr
-    );
-    println!(
-        "  Search bound   : t_bound = {} (~2^{:.2})",
-        p.t_bound,
-        (p.t_bound as f64).log2()
-    );
-    println!(
-        "  Factored dec   : {} pairings / sector (2*K1 + 2*Mq + Wr + 1)",
-        pairings_per_sector
-    );
-    println!(
-        "  ZCPX wire size : {} G1 + {} G2 elements = {} bytes ({:.2} GiB)",
-        count_g1(&p),
-        count_g2(&p),
-        wire_bytes,
-        wire_gib
-    );
+    let show_bn = matches!(filter, ParamsCurveFilter::All | ParamsCurveFilter::Bn254);
+    let show_bw6 = matches!(filter, ParamsCurveFilter::All | ParamsCurveFilter::Bw6761);
+
+    if json_out {
+        let mut root = serde_json::json!({
+            "curve": filter.as_str(),
+        });
+        if show_bn {
+            root["bn254_main"] = params_summary_json(&p_bn, CurveId::Bn254, 1, None);
+            root["bn254_in_bn254"] = params_summary_json(&p_bn_in_bn, CurveId::Bn254, 1, None);
+        }
+        if show_bw6 {
+            root["bw6_761_main"] =
+                params_summary_json(&p_bw6, CurveId::Bw6761, 2, Some("2^46 * 3 | (q - 1)"));
+            root["bls12_377_groth16_pinned_l1"] = params_summary_json(
+                &p_bls_pinned,
+                CurveId::Bw6761,
+                2,
+                Some("2^46 * 3 | (q - 1)"),
+            );
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&root).map_err(|e| format!("json serialize: {e}"))?
+        );
+        return Ok(());
+    }
+
+    if show_bn {
+        let wire_bytes = wire_byte_len(&p_bn);
+        let wire_gib = (wire_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        let pairings_per_sector = 2 * p_bn.k1 + 2 * p_bn.mq + p_bn.wr + 1;
+
+        println!("=== Praxis Params.main (BN254, 100-bit target) ===");
+        println!("  Validated (Params.Valid + BetaLaws + KummerIrreducible): OK");
+        println!(
+            "  Circuit budget : N = {}, gates_max = {}, U = {}, products_max = {}",
+            p_bn.n_vars, p_bn.gates_max, p_bn.u, p_bn.products_max
+        );
+        println!("  QAP domain     : D = {}", p_bn.d_deg);
+        println!(
+            "  Kummer / Ring  : n = {}, ring_d = {}, g = {}",
+            p_bn.n, p_bn.ring_d, p_bn.g
+        );
+        println!(
+            "  Grid / Stack   : K1 = {}, K2 = {}, Mq = {}, Wr = {}",
+            p_bn.k1, p_bn.k2, p_bn.mq, p_bn.wr
+        );
+        println!(
+            "  Search bound   : t_bound = {} (~2^{:.2})",
+            p_bn.t_bound,
+            (p_bn.t_bound as f64).log2()
+        );
+        println!(
+            "  Factored dec   : {} pairings / sector (2*K1 + 2*Mq + Wr + 1)",
+            pairings_per_sector
+        );
+        println!(
+            "  ZCPX wire size : {} G1 + {} G2 elements = {} bytes ({:.2} GiB)",
+            count_g1(&p_bn),
+            count_g2(&p_bn),
+            wire_bytes,
+            wire_gib
+        );
+
+        let bn_in_bn_bytes = wire_byte_len(&p_bn_in_bn);
+        let bn_in_bn_gib = (bn_in_bn_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        println!();
+        println!("=== Praxis Params.for_bn254_in_bn254 (BN254, compressed 3x88-bit CRT) ===");
+        println!("  Validated (Params.Valid + BetaLaws + KummerIrreducible): OK");
+        println!(
+            "  Circuit budget : N = {}, gates_max = {}, U = {}, products_max = {}",
+            p_bn_in_bn.n_vars, p_bn_in_bn.gates_max, p_bn_in_bn.u, p_bn_in_bn.products_max
+        );
+        println!("  QAP domain     : D = {}", p_bn_in_bn.d_deg);
+        println!(
+            "  Kummer / Ring  : n = {}, ring_d = {}, g = {}",
+            p_bn_in_bn.n, p_bn_in_bn.ring_d, p_bn_in_bn.g
+        );
+        println!(
+            "  Grid / Stack   : K1 = {}, K2 = {}, Mq = {}, Wr = {}",
+            p_bn_in_bn.k1, p_bn_in_bn.k2, p_bn_in_bn.mq, p_bn_in_bn.wr
+        );
+        println!(
+            "  ZCPX wire size : {} G1 + {} G2 elements = {} bytes ({:.2} GiB)",
+            count_g1(&p_bn_in_bn),
+            count_g2(&p_bn_in_bn),
+            bn_in_bn_bytes,
+            bn_in_bn_gib
+        );
+    }
+
+    if show_bw6 {
+        if show_bn {
+            println!();
+        }
+        let bw6_bytes = wire_byte_len_v2(&p_bw6, CurveId::Bw6761);
+        let bw6_gib = (bw6_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        println!("=== Praxis Params.main_bw6_761 (BW6-761, ~128-bit target) ===");
+        println!("  Validated (Params.Valid + BetaLaws + KummerIrreducible): OK");
+        println!(
+            "  Field radix    : 2^46 * 3 | (q - 1), label_bits = {}, name_bits = {}",
+            p_bw6.label_bits, p_bw6.name_bits
+        );
+        println!(
+            "  Circuit budget : N = {}, gates_max = {}, U = {}, products_max = {}",
+            p_bw6.n_vars, p_bw6.gates_max, p_bw6.u, p_bw6.products_max
+        );
+        println!("  QAP domain     : D = {}", p_bw6.d_deg);
+        println!(
+            "  Kummer / Ring  : n = {}, m = {}, c0 = {}, ring_d = {}, g = {}",
+            p_bw6.n, p_bw6.m, p_bw6.c0, p_bw6.ring_d, p_bw6.g
+        );
+        println!(
+            "  Grid / Stack   : K1 = {}, K2 = {}, Mq = {}, Wr = {}",
+            p_bw6.k1, p_bw6.k2, p_bw6.mq, p_bw6.wr
+        );
+        println!(
+            "  Search bound   : t_bound = {} (~2^{:.2})",
+            p_bw6.t_bound,
+            (p_bw6.t_bound as f64).log2()
+        );
+        println!(
+            "  ZCPX v2 size   : {} G1 (96B) + {} G2 (96B) + 1 GT (576B) = {} bytes ({:.2} GiB)",
+            count_g1(&p_bw6),
+            count_g2(&p_bw6),
+            bw6_bytes,
+            bw6_gib
+        );
+
+        let bls_bytes = wire_byte_len_v2(&p_bls_pinned, CurveId::Bw6761);
+        let bls_gib = (bls_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        println!();
+        println!("=== Praxis bls12_377_groth16_params (BW6-761, Pinned L=1) ===");
+        println!("  Validated (Params.Valid + BetaLaws + KummerIrreducible): OK");
+        println!(
+            "  Circuit budget : N = {}, gates_max = {}, U = {}, products_max = {}",
+            p_bls_pinned.n_vars, p_bls_pinned.gates_max, p_bls_pinned.u, p_bls_pinned.products_max
+        );
+        println!("  QAP domain     : D = {}", p_bls_pinned.d_deg);
+        println!(
+            "  ZCPX v2 size   : {} G1 (96B) + {} G2 (96B) + 1 GT (576B) = {} bytes ({:.2} GiB)",
+            count_g1(&p_bls_pinned),
+            count_g2(&p_bls_pinned),
+            bls_bytes,
+            bls_gib
+        );
+    }
+
     Ok(())
 }
 
@@ -474,7 +736,7 @@ fn cmd_groth16_fused() -> Result<(), String> {
         base_m.num_vars, base_m.num_gates, base_m.max_products_per_gate, dt_base
     );
     println!(
-        "  Fused 3x90-bit BN254 CRT : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
+        "  Fused 3x88-bit BN254 CRT : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
         fused_m.num_vars, fused_m.num_gates, fused_m.max_products_per_gate, dt_fused
     );
     println!(
@@ -2644,6 +2906,883 @@ fn cmd_vwe_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Single-Ciphertext zk-PoCE (ZVP2, k=1) CLI Commands
+// ---------------------------------------------------------------------------
+
+fn adaptor_curve_label(curve: AdaptorCurveId) -> &'static str {
+    match curve {
+        AdaptorCurveId::PallasSpendAuth => "pallas-spend-auth",
+        AdaptorCurveId::Secp256k1 => Secp256k1Curve::CURVE_NAME,
+    }
+}
+
+fn parse_adaptor_curve(s: &str) -> Result<AdaptorCurveId, String> {
+    match s {
+        "pallas" | "pallas-spend-auth" => Ok(AdaptorCurveId::PallasSpendAuth),
+        "secp256k1" => Ok(AdaptorCurveId::Secp256k1),
+        other => Err(format!(
+            "invalid --adaptor-curve '{other}': expected 'pallas' or 'secp256k1'"
+        )),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ZkPoceAdaptorKeyJson {
+    adaptor_curve: String,
+    adaptor_pub_y_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adaptor_pub_y_evm_hex: Option<String>,
+    k_total: usize,
+    vk_digest_hex: String,
+}
+
+fn cmd_zkpoce_lock(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut out_path = None;
+    let mut out_wit = None;
+    let mut out_key = None;
+    let mut seed: u64 = 2026;
+    let mut curve = AdaptorCurveId::PallasSpendAuth;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => out_path = Some(req_opt(args.next(), "--out")?),
+            "--out-witness" => out_wit = Some(req_opt(args.next(), "--out-witness")?),
+            "--out-key" => out_key = Some(req_opt(args.next(), "--out-key")?),
+            "--seed" => {
+                let s = req_opt(args.next(), "--seed")?;
+                seed = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            "--adaptor-curve" => {
+                let s = req_opt(args.next(), "--adaptor-curve")?;
+                curve = parse_adaptor_curve(&s)?;
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for zkpoce-lock")),
+        }
+    }
+
+    let out_path = req_opt(out_path, "--out")?;
+    let out_wit = req_opt(out_wit, "--out-witness")?;
+    let out_key = req_opt(out_key, "--out-key")?;
+
+    let t0 = Instant::now();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let iw = FullIronwoodActionWitness::sample(seed, 120_000_000, 45_000_000, true);
+    let action_pub = iw
+        .derive_public(true, true)
+        .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
+    let (manifest, pairing_wit) = sample_vwe_arch_a_statement(
+        &action_pub,
+        "Single-Ciphertext zk-PoCE Adaptor Swap (ZVP2, BN254)",
+    );
+
+    let raw_secret_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let (bundle, y_hex, y_evm_hex) = match curve {
+        AdaptorCurveId::PallasSpendAuth => {
+            let adaptor_secret = pallas::Scalar::from(raw_secret_seed);
+            let expected_y = spend_auth_g() * adaptor_secret;
+            let b = create_zkpoce_bundle(&manifest, adaptor_secret, &mut rng)?;
+            (b, pallas_point_to_hex(&expected_y), None)
+        }
+        AdaptorCurveId::Secp256k1 => {
+            let adaptor_secret = Secp256k1Fr::from(raw_secret_seed);
+            let expected_y = Secp256k1Curve::generator_mul(&adaptor_secret);
+            let b = create_zkpoce_bundle_with_curve::<Secp256k1Curve, _>(
+                &manifest,
+                adaptor_secret,
+                &mut rng,
+            )?;
+            let sec1_hex = encode_hex(&secp256k1_to_sec1_compressed(&expected_y)?);
+            let evm_hex = encode_hex(&secp256k1_to_evm_uncompressed(&expected_y)?);
+            (b, sec1_hex, Some(evm_hex))
+        }
+    };
+
+    {
+        let f =
+            File::create(&out_path).map_err(|e| format!("failed to create '{out_path}': {e}"))?;
+        let mut w = BufWriter::new(f);
+        write_zkpoce_bundle(&mut w, &bundle)?;
+    }
+
+    let wit_json = serde_json::to_string_pretty(&ArchAWitnessJson::from(&pairing_wit))
+        .map_err(|e| format!("serialize witness: {e}"))?;
+    fs::write(&out_wit, wit_json).map_err(|e| format!("failed to write '{out_wit}': {e}"))?;
+
+    let key_payload = ZkPoceAdaptorKeyJson {
+        adaptor_curve: adaptor_curve_label(curve).to_string(),
+        adaptor_pub_y_hex: y_hex.clone(),
+        adaptor_pub_y_evm_hex: y_evm_hex.clone(),
+        k_total: 1,
+        vk_digest_hex: bundle.header.vk_digest_hex.clone(),
+    };
+    let key_json =
+        serde_json::to_string_pretty(&key_payload).map_err(|e| format!("serialize key: {e}"))?;
+    fs::write(&out_key, key_json).map_err(|e| format!("failed to write '{out_key}': {e}"))?;
+
+    let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let elapsed = t0.elapsed();
+
+    if json_out {
+        let mut payload = serde_json::json!({
+            "status": "ok",
+            "format": "ZVP2",
+            "out": out_path,
+            "out_witness": out_wit,
+            "out_key": out_key,
+            "wire_bytes": size,
+            "adaptor_curve": adaptor_curve_label(curve),
+            "adaptor_pub_y_hex": y_hex,
+            "k_total": 1,
+            "vk_digest_hex": bundle.header.vk_digest_hex,
+            "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+        });
+        if let Some(evm) = y_evm_hex {
+            payload["adaptor_pub_y_evm_hex"] = serde_json::Value::String(evm);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))?
+        );
+    } else {
+        println!("=== Single-Ciphertext zk-PoCE Bundle Created (ZVP2) ===");
+        println!("  ZVP2 bundle    : {out_path} ({size} bytes, k_total = 1)");
+        println!("  Adaptor curve  : {}", adaptor_curve_label(curve));
+        println!("  Adaptor key Y  : {y_hex}");
+        if let Some(evm) = y_evm_hex {
+            println!("  EVM key Y (64B): {evm}");
+        }
+        println!("  VK digest      : {}", bundle.header.vk_digest_hex);
+        println!("  Key JSON       : {out_key}");
+        println!("  Sample witness : {out_wit}");
+        println!("  Elapsed        : {elapsed:.2?}");
+    }
+    Ok(())
+}
+
+fn cmd_zkpoce_verify(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut expected_y_hex: Option<String> = None;
+    let mut expected_curve_opt: Option<AdaptorCurveId> = None;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = Some(req_opt(args.next(), "--in")?),
+            "--expected-y" => expected_y_hex = Some(req_opt(args.next(), "--expected-y")?),
+            "--adaptor-curve" => {
+                let s = req_opt(args.next(), "--adaptor-curve")?;
+                expected_curve_opt = Some(parse_adaptor_curve(&s)?);
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for zkpoce-verify")),
+        }
+    }
+
+    let in_path = req_opt(in_path, "--in")?;
+    if let Some(ref hex) = expected_y_hex {
+        validate_strict_hex(hex, "--expected-y", None)?;
+    }
+
+    let t0 = Instant::now();
+    let f = File::open(&in_path).map_err(|e| format!("failed to open '{in_path}': {e}"))?;
+    let bundle = read_zkpoce_bundle(&mut BufReader::new(f))?;
+
+    if let Some(req_curve) = expected_curve_opt
+        && bundle.header.adaptor_curve != req_curve
+    {
+        return Err(format!(
+            "adaptor curve mismatch: bundle uses '{}', but --adaptor-curve specified '{}'",
+            adaptor_curve_label(bundle.header.adaptor_curve),
+            adaptor_curve_label(req_curve)
+        ));
+    }
+
+    let report = match bundle.header.adaptor_curve {
+        AdaptorCurveId::PallasSpendAuth => {
+            let expected_y = match expected_y_hex {
+                Some(hex) => {
+                    validate_strict_hex(&hex, "--expected-y", Some(32))?;
+                    Some(pallas_point_from_hex(&hex)?)
+                }
+                None => None,
+            };
+            verify_zkpoce_bundle(&bundle, expected_y.as_ref())?
+        }
+        AdaptorCurveId::Secp256k1 => {
+            let expected_y = match expected_y_hex {
+                Some(hex) => {
+                    let bytes = decode_hex_vec(&hex, "--expected-y")?;
+                    let pt = match bytes.len() {
+                        33 => secp256k1_from_sec1_compressed(&bytes)?,
+                        64 => {
+                            let arr: [u8; 64] = bytes
+                                .try_into()
+                                .map_err(|_| "expected 64-byte EVM pubkey".to_string())?;
+                            secp256k1_from_evm_uncompressed(&arr)?
+                        }
+                        other => {
+                            return Err(format!(
+                                "invalid --expected-y for secp256k1: expected 33-byte SEC1 (66 hex) or 64-byte EVM (128 hex), got {other} bytes"
+                            ));
+                        }
+                    };
+                    Some(pt)
+                }
+                None => None,
+            };
+            verify_zkpoce_bundle_with_curve::<Secp256k1Curve>(&bundle, expected_y.as_ref())?
+        }
+    };
+
+    let elapsed = t0.elapsed();
+    let curve_name = adaptor_curve_label(report.adaptor_curve);
+    if json_out {
+        let payload = serde_json::json!({
+            "status": "pass",
+            "safe_to_pay": true,
+            "adaptor_curve": curve_name,
+            "adaptor_pub_y_hex": report.adaptor_pub_y_hex,
+            "vk_digest_hex": report.vk_digest_hex,
+            "rlc_digest_hex": report.rlc_digest_hex,
+            "wire_bytes": report.wire_bytes,
+            "ct_bytes": report.ct_bytes,
+            "num_g1": report.num_g1,
+            "num_g2": report.num_g2,
+            "soundness_bits": report.soundness_bits,
+            "rlc_soundness_bits": 225.0,
+            "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))?
+        );
+    } else {
+        println!("=== Single-Ciphertext zk-PoCE Pre-Payment Verification: PASS ===");
+        println!("  Adaptor curve  : {curve_name}");
+        println!("  Adaptor key Y  : {}", report.adaptor_pub_y_hex);
+        println!("  VK digest      : {}", report.vk_digest_hex);
+        println!("  RLC digest     : {}", report.rlc_digest_hex);
+        println!(
+            "  Wire size      : {} bytes (CT {} bytes: {} G1 + {} G2)",
+            report.wire_bytes, report.ct_bytes, report.num_g1, report.num_g2
+        );
+        println!(
+            "  Soundness      : {:.1} bits (Sigma/Groth16, ~225-bit Schwartz-Zippel RLC)",
+            report.soundness_bits
+        );
+        println!("  Safe to pay    : YES (valid ZVP2 proof guarantees unlocking s with s*G == Y)");
+        println!("  Elapsed        : {elapsed:.2?}");
+    }
+    Ok(())
+}
+
+fn cmd_zkpoce_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut wit_path = None;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = Some(req_opt(args.next(), "--in")?),
+            "--witness" => wit_path = Some(req_opt(args.next(), "--witness")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for zkpoce-claim")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let wit_path = req_opt(wit_path, "--witness")?;
+
+    let t0 = Instant::now();
+    let f = File::open(&in_path).map_err(|e| format!("failed to open '{in_path}': {e}"))?;
+    let bundle = read_zkpoce_bundle(&mut BufReader::new(f))?;
+
+    let wit_j: ArchAWitnessJson = serde_json::from_str(
+        &fs::read_to_string(&wit_path).map_err(|e| format!("failed to read '{wit_path}': {e}"))?,
+    )
+    .map_err(|e| format!("invalid witness JSON: {e}"))?;
+    validate_strict_hex(&wit_j.ax_hex, "witness ax_hex", Some(32))?;
+    validate_strict_hex(&wit_j.ay_hex, "witness ay_hex", Some(32))?;
+    validate_strict_hex(&wit_j.c0_hex, "witness c0_hex", Some(32))?;
+    validate_strict_hex(&wit_j.c1_hex, "witness c1_hex", Some(32))?;
+    validate_strict_hex(&wit_j.ci0_hex, "witness ci0_hex", Some(32))?;
+    validate_strict_hex(&wit_j.ci1_hex, "witness ci1_hex", Some(32))?;
+    let wit = ArchAPairingWitness::try_from(&wit_j)?;
+
+    let curve = bundle.header.adaptor_curve;
+    let (s_hex, y_hex, y_evm_hex) = match curve {
+        AdaptorCurveId::PallasSpendAuth => {
+            let secret_s = claim_zkpoce_adaptor_secret(&bundle, &wit)?;
+            let pub_y = spend_auth_g() * secret_s;
+            let expected_y = pallas_point_from_hex(&bundle.header.adaptor_pub_y_hex)?;
+            if pub_y != expected_y {
+                return Err("recovered Pallas secret does not satisfy s * G == Y".into());
+            }
+            let s_hex = {
+                use group::ff::PrimeField as _;
+                encode_hex(secret_s.to_repr().as_ref())
+            };
+            (s_hex, pallas_point_to_hex(&pub_y), None)
+        }
+        AdaptorCurveId::Secp256k1 => {
+            let secret_s = claim_zkpoce_adaptor_secret_with_curve::<Secp256k1Curve>(&bundle, &wit)?;
+            let pub_y = Secp256k1Curve::generator_mul(&secret_s);
+            let header_y_bytes =
+                decode_hex_vec(&bundle.header.adaptor_pub_y_hex, "header adaptor_pub_y_hex")?;
+            let expected_y = secp256k1_from_sec1_compressed(&header_y_bytes)?;
+            if pub_y != expected_y {
+                return Err("recovered Secp256k1 secret does not satisfy s * G == Y".into());
+            }
+            let s_hex = encode_hex(&Secp256k1Curve::scalar_to_le_bytes(&secret_s));
+            let y_sec1 = encode_hex(&secp256k1_to_sec1_compressed(&pub_y)?);
+            let y_evm = encode_hex(&secp256k1_to_evm_uncompressed(&pub_y)?);
+            (s_hex, y_sec1, Some(y_evm))
+        }
+    };
+
+    let elapsed = t0.elapsed();
+    let curve_name = adaptor_curve_label(curve);
+    if json_out {
+        let mut payload = serde_json::json!({
+            "status": "pass",
+            "adaptor_curve": curve_name,
+            "adaptor_secret_hex": s_hex,
+            "verified_pub_y_hex": y_hex,
+            "matches_y": true,
+            "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+        });
+        if let Some(evm) = y_evm_hex {
+            payload["verified_pub_y_evm_hex"] = serde_json::Value::String(evm);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))?
+        );
+    } else {
+        println!("=== Single-Ciphertext zk-PoCE Trustless Claim: PASS ===");
+        println!("  Adaptor curve  : {curve_name}");
+        println!("  Adaptor secret : {s_hex}");
+        println!("  Verified s * G : {y_hex} (matches Y!)");
+        if let Some(evm) = y_evm_hex {
+            println!("  EVM key Y (64B): {evm}");
+        }
+        println!("  Elapsed        : {elapsed:.2?}");
+    }
+    Ok(())
+}
+
+fn cmd_zkpoce_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut rounds: usize = 40;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rounds" => {
+                let s = req_opt(args.next(), "--rounds")?;
+                rounds = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --rounds: {e}"))?;
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for zkpoce-demo")),
+        }
+    }
+
+    if rounds < 2 || !rounds.is_multiple_of(2) {
+        return Err("--rounds must be an even integer >= 2".into());
+    }
+
+    let report = zkpoce_benchmark_report(rounds)?;
+
+    // Run 4 live adversarial seller-cheat checks on a freshly serialized/parsed ZVP2 bundle.
+    let mut rng = StdRng::seed_from_u64(0x2702_D3A0);
+    let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+    let action_pub = iw
+        .derive_public(true, true)
+        .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
+    let (manifest, pairing_wit) = sample_vwe_arch_a_statement(
+        &action_pub,
+        "Single-Ciphertext zk-PoCE Demo & Adversarial Cheat Suite",
+    );
+    let adaptor_secret = pallas::Scalar::from(0xDEAD_BEEF_CAFE_BABEu64);
+    let expected_y = spend_auth_g() * adaptor_secret;
+
+    let bundle = create_zkpoce_bundle(&manifest, adaptor_secret, &mut rng)?;
+    let mut wire = Vec::new();
+    write_zkpoce_bundle(&mut wire, &bundle)?;
+    if !wire.starts_with(ZVP2_MAGIC) {
+        return Err("serialized ZVP2 bundle missing ZVP2 magic".into());
+    }
+    let parsed = read_zkpoce_bundle(&mut Cursor::new(&wire))?;
+    let verify_rep = verify_zkpoce_bundle(&parsed, Some(&expected_y))?;
+
+    // Cheat 1: Flipped valid G1 element in ZCPX ciphertext
+    let mut ct_g1 = read_ciphertext_bn254(
+        &mut Cursor::new(&parsed.ciphertext),
+        &manifest.praxis_params,
+    )
+    .map_err(|e| format!("read CT for G1 tamper failed: {e}"))?;
+    ct_g1.l1[0][0] += G1Projective::generator();
+    let mut bad_g1 = parsed.clone();
+    bad_g1.ciphertext.clear();
+    write_ciphertext_bn254(&mut bad_g1.ciphertext, &manifest.praxis_params, &ct_g1)
+        .map_err(|e| format!("write tampered G1 CT failed: {e}"))?;
+    let c1 = verify_zkpoce_bundle(&bad_g1, Some(&expected_y)).is_err();
+
+    // Cheat 2: Flipped valid G2 element in ZCPX ciphertext
+    let mut ct_g2 = read_ciphertext_bn254(
+        &mut Cursor::new(&parsed.ciphertext),
+        &manifest.praxis_params,
+    )
+    .map_err(|e| format!("read CT for G2 tamper failed: {e}"))?;
+    ct_g2.g2_plain.r1[0][0] += G2Projective::generator();
+    let mut bad_g2 = parsed.clone();
+    bad_g2.ciphertext.clear();
+    write_ciphertext_bn254(&mut bad_g2.ciphertext, &manifest.praxis_params, &ct_g2)
+        .map_err(|e| format!("write tampered G2 CT failed: {e}"))?;
+    let c2 = verify_zkpoce_bundle(&bad_g2, Some(&expected_y)).is_err();
+
+    // Cheat 3: Corrupted cm in ZCPX header (bytes 70..102)
+    let mut bad_cm = parsed.clone();
+    bad_cm.ciphertext[70] ^= 0x80;
+    let c3 = verify_zkpoce_bundle(&bad_cm, Some(&expected_y)).is_err();
+
+    // Cheat 4: Wrong expected_y
+    let wrong_y = spend_auth_g() * pallas::Scalar::from(777u64);
+    let c4 = verify_zkpoce_bundle(&parsed, Some(&wrong_y)).is_err();
+
+    if !(c1 && c2 && c3 && c4) {
+        return Err(format!(
+            "one or more zk-PoCE seller cheat tests were not rejected (c1={c1}, c2={c2}, c3={c3}, c4={c4})"
+        ));
+    }
+
+    let claimed = claim_zkpoce_adaptor_secret(&parsed, &pairing_wit)?;
+    if claimed != adaptor_secret || spend_auth_g() * claimed != expected_y {
+        return Err("claimed adaptor secret failed s * SpendAuthG == Y".into());
+    }
+
+    if json_out {
+        let payload = serde_json::json!({
+            "status": "pass",
+            "cut_and_choose_rounds": report.cut_and_choose_rounds,
+            "zvwe_wire_bytes": report.zvwe_wire_bytes,
+            "zvp2_wire_bytes": report.zvp2_wire_bytes,
+            "wire_compression_ratio": report.wire_compression_ratio,
+            "r1cs_constraints": report.r1cs_constraints,
+            "zvp2_lock_ms": report.zvp2_lock_ms,
+            "zvp2_verify_ms": report.zvp2_verify_ms,
+            "zvp2_claim_ms": report.zvp2_claim_ms,
+            "zvwe_lock_ms": report.zvwe_lock_ms,
+            "zvwe_verify_ms": report.zvwe_verify_ms,
+            "zvwe_claim_ms": report.zvwe_claim_ms,
+            "soundness_bits": verify_rep.soundness_bits,
+            "rlc_soundness_bits": 225.0,
+            "seller_cheats_caught": 4,
+            "seller_cheats_total": 4,
+            "pre_pay_verify": "PASS",
+            "post_pay_claim": "PASS",
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))?
+        );
+    } else {
+        println!(
+            "=== Single-Ciphertext zk-PoCE (ZVP2, k=1) vs Cut-and-Choose (ZVWE, k={rounds}) ==="
+        );
+        println!("  Adaptor curve          : pallas-spend-auth");
+        println!(
+            "  Target adaptor key Y   : {}...",
+            &verify_rep.adaptor_pub_y_hex[..24]
+        );
+        println!(
+            "  ZVP2 soundness         : {:.1} bits (Sigma/Groth16, ~225-bit Schwartz-Zippel RLC)",
+            verify_rep.soundness_bits
+        );
+        println!(
+            "  R1CS constraints       : {} (factored native Fr_BN254)",
+            report.r1cs_constraints
+        );
+        println!(
+            "  ZVWE wire size (k={rounds:<2}) : {} bytes ({:.2} MiB, {rounds} encrypts)",
+            report.zvwe_wire_bytes,
+            report.zvwe_wire_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  ZVP2 wire size (k=1)   : {} bytes ({:.2} MiB, 1 encrypt)",
+            report.zvp2_wire_bytes,
+            report.zvp2_wire_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  Wire size reduction    : {:.2}x smaller",
+            report.wire_compression_ratio
+        );
+        println!(
+            "  ZVP2 lock/verify/claim : {:.1} ms / {:.1} ms / {:.1} ms",
+            report.zvp2_lock_ms, report.zvp2_verify_ms, report.zvp2_claim_ms
+        );
+        println!(
+            "  ZVWE lock/verify/claim : {:.1} ms / {:.1} ms / {:.1} ms",
+            report.zvwe_lock_ms, report.zvwe_verify_ms, report.zvwe_claim_ms
+        );
+        println!("  Buyer PRE-PAY verify   : PASS (zero knowledge of s!)");
+        println!("  Seller cheats caught   : 4/4 (flipped G1, flipped G2, corrupted cm, wrong Y)");
+        println!("  Buyer POST-PAY claim   : PASS (s * SpendAuthG == Y!)");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// BW6-761 / BLS12-377 Native 2-Chain Groth16 & ZCPX v2 Streaming WE Demo
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Bls12_377DemoCircuit {
+    a: BlsFr,
+    b: BlsFr,
+    c: BlsFr,
+    out: BlsFr,
+}
+
+impl ConstraintSynthesizer<BlsFr> for Bls12_377DemoCircuit {
+    fn generate_constraints(
+        self,
+        cs: ConstraintSystemRef<BlsFr>,
+    ) -> std::result::Result<(), SynthesisError> {
+        let a_var = FpVar::new_witness(cs.clone(), || Ok(self.a))?;
+        let b_var = FpVar::new_witness(cs.clone(), || Ok(self.b))?;
+        let c_var = FpVar::new_witness(cs.clone(), || Ok(self.c))?;
+        let out_var = FpVar::new_input(cs, || Ok(self.out))?;
+        ((&a_var + &b_var) * &c_var).enforce_equal(&out_var)?;
+        Ok(())
+    }
+}
+
+fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut mode = PublicInputMode::Pinned;
+    let mut seed: u64 = 2026;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => out_path = Some(PathBuf::from(req_opt(args.next(), "--out")?)),
+            "--mode" => {
+                let s = req_opt(args.next(), "--mode")?;
+                mode = match s.as_str() {
+                    "pinned" => PublicInputMode::Pinned,
+                    "dynamic" => PublicInputMode::Dynamic,
+                    other => {
+                        return Err(format!(
+                            "invalid --mode '{other}': expected 'pinned' or 'dynamic'"
+                        ));
+                    }
+                };
+            }
+            "--seed" => {
+                let s = req_opt(args.next(), "--seed")?;
+                seed = s
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for bw6-demo")),
+        }
+    }
+
+    let mode_str = match mode {
+        PublicInputMode::Pinned => "pinned",
+        PublicInputMode::Dynamic => "dynamic",
+    };
+
+    // (a) Construct and prove a real ark_groth16::Proof<Bls12_377> (L = 1 public input)
+    let t_g16 = Instant::now();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let a = BlsFr::from((seed & 0xFFFF) + 7);
+    let b = BlsFr::from(((seed >> 16) & 0xFFFF) + 11);
+    let c = BlsFr::from(((seed >> 32) & 0xFFFF) + 13);
+    let out = (a + b) * c;
+    let circ = Bls12_377DemoCircuit { a, b, c, out };
+
+    let (pk, vk) = Groth16::<Bls12_377>::circuit_specific_setup(circ.clone(), &mut rng)
+        .map_err(|e| format!("BLS12-377 Groth16 setup failed: {e}"))?;
+    let proof = Groth16::<Bls12_377>::prove(&pk, circ, &mut rng)
+        .map_err(|e| format!("BLS12-377 Groth16 prove failed: {e}"))?;
+    let pub_inputs = vec![out];
+    let ok = Groth16::<Bls12_377>::verify(&vk, &pub_inputs, &proof)
+        .map_err(|e| format!("BLS12-377 Groth16 verify failed: {e}"))?;
+    if !ok {
+        return Err("BLS12-377 Groth16 proof did not verify".into());
+    }
+    let dt_g16 = t_g16.elapsed();
+
+    // (b) Compile native Relation<Bw6Fr> (0 CRT overhead)
+    let t_compile = Instant::now();
+    let groth16_params = bls12_377_groth16_params(pub_inputs.len(), mode)
+        .map_err(|e| format!("bls12_377_groth16_params failed: {e}"))?;
+    let (rel, wit, metrics) = compile_bls12_377_groth16_verifier_with_mode(
+        &proof,
+        &vk,
+        &pub_inputs,
+        mode,
+        Some(&groth16_params),
+    )
+    .map_err(|e| format!("compile_bls12_377_groth16_verifier_with_mode failed: {e}"))?;
+    rel.check_in_shape(&groth16_params)
+        .map_err(|e| format!("compiled relation failed check_in_shape: {e}"))?;
+    if !rel.is_witness(&wit) {
+        return Err("compiled BW6-761 Groth16 verifier rejected honest witness".into());
+    }
+    let dt_compile = t_compile.elapsed();
+
+    // (c) Strict witness assignment (NEVER *_unchecked) + negative tamper checks
+    let assigned_wit = assign_bls12_377_groth16_witness_for_vk(
+        &vk,
+        &pub_inputs,
+        &proof,
+        &pub_inputs,
+        mode,
+        Some(&groth16_params),
+    )
+    .map_err(|e| format!("strict witness assignment failed: {e}"))?;
+    if !rel.is_witness(&assigned_wit) {
+        return Err("strictly assigned witness rejected by compiled relation".into());
+    }
+
+    let mut flipped_wit = wit;
+    flipped_wit[1] = Bw6Fr::from(1u64) - flipped_wit[1];
+    if rel.is_witness(&flipped_wit) {
+        return Err("compiled BW6-761 relation accepted 1-bit flipped witness".into());
+    }
+
+    let mut tampered_proof = proof.clone();
+    tampered_proof.a = (tampered_proof.a.into_group() + BlsG1Affine::generator()).into_affine();
+    if assign_bls12_377_groth16_witness_for_vk(
+        &vk,
+        &pub_inputs,
+        &tampered_proof,
+        &pub_inputs,
+        mode,
+        Some(&groth16_params),
+    )
+    .is_ok()
+    {
+        return Err("strict witness assignment failed to reject tampered proof.a".into());
+    }
+
+    // (d) Compact BW6-761 ZCPX v2 streaming WE roundtrip binding pub_inputs[0] & proof.a
+    let mut compact_builder = BooleanRelationBuilder::<Bw6Fr>::new_for_field();
+    let xi_big = pub_inputs[0].into_bigint();
+    let mut pow2 = Bw6Fr::one();
+    let mut xi_terms = Vec::with_capacity(PUBLIC_INPUT_BITS);
+    for j in 0..PUBLIC_INPUT_BITS {
+        let bit = ((xi_big.as_ref()[j / 64] >> (j % 64)) & 1) == 1;
+        let bv = compact_builder.alloc_bit(bit);
+        xi_terms.push((bv, pow2));
+        pow2.double_in_place();
+    }
+    let xi_fq = Bw6Fr::from_le_bytes_mod_order(&xi_big.to_bytes_le());
+    compact_builder.enforce_linear_eq(&xi_terms, xi_fq);
+
+    let (ax, ay) = proof
+        .a
+        .xy()
+        .ok_or_else(|| "BLS12-377 proof.a unexpectedly infinity".to_string())?;
+    let ax_big = ax.into_bigint();
+    let ay_big = ay.into_bigint();
+    let mut ax_terms = Vec::with_capacity(FQ_BITS);
+    let mut ay_terms = Vec::with_capacity(FQ_BITS);
+    let mut p2 = Bw6Fr::one();
+    for j in 0..FQ_BITS {
+        let bx = compact_builder.alloc_bit(((ax_big.as_ref()[j / 64] >> (j % 64)) & 1) == 1);
+        let by = compact_builder.alloc_bit(((ay_big.as_ref()[j / 64] >> (j % 64)) & 1) == 1);
+        ax_terms.push((bx, p2));
+        ay_terms.push((by, p2));
+        p2.double_in_place();
+    }
+    compact_builder.enforce_linear_eq(&ax_terms, ax);
+    compact_builder.enforce_linear_eq(&ay_terms, ay);
+
+    let compact_params = bls12_377_groth16_params_compact_for_we_test(
+        compact_builder.num_vars(),
+        compact_builder.num_gates(),
+    )
+    .map_err(|e| format!("compact params failed: {e}"))?;
+    let (compact_rel, compact_wit) = compact_builder
+        .build(&compact_params)
+        .map_err(|e| format!("compact relation build failed: {e}"))?;
+    let pts = RowPoints::<Bw6Fr>::construct(&compact_params)
+        .map_err(|e| format!("BW6-761 RowPoints::construct failed: {e}"))?;
+    let qap = SparseQap::<Bw6Fr>::new(&compact_params, pts)
+        .map_err(|e| format!("BW6-761 SparseQap::new failed: {e}"))?;
+    let pp = SparsePublicParams::<Bw6Fr>::setup(compact_params.clone(), compact_rel, qap)
+        .map_err(|e| format!("BW6-761 SparsePublicParams::setup failed: {e}"))?;
+
+    let msg: Msg = *b"bls12-377-in-bw6-761-groth16-we!";
+    let expected_compact_len = wire_byte_len_v2(&compact_params, CurveId::Bw6761);
+    let expected_fp = params_fingerprint_v2(&compact_params, CurveId::Bw6761);
+    let full_wire_bytes_v2 = wire_byte_len_v2(&groth16_params, CurveId::Bw6761);
+
+    let mut bad_compact_wit = compact_wit.clone();
+    bad_compact_wit[1] = Bw6Fr::from(1u64) - bad_compact_wit[1];
+
+    let (dt_enc, dt_dec, out_file_str) = if let Some(ref path) = out_path {
+        let te = Instant::now();
+        {
+            let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+            let mut w = BufWriter::new(f);
+            encrypt_bls12_377_groth16_we(&mut w, &pp, &msg, &mut rng)
+                .map_err(|e| format!("ZCPX v2 streaming encrypt failed: {e}"))?;
+        }
+        let dt_enc = te.elapsed();
+
+        let file_bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if file_bytes.len() != expected_compact_len {
+            return Err(format!(
+                "ZCPX v2 file length {} != expected {}",
+                file_bytes.len(),
+                expected_compact_len
+            ));
+        }
+        if file_bytes[0..4] != WIRE_MAGIC
+            || file_bytes[4..6] != WIRE_VERSION_V2.to_le_bytes()
+            || file_bytes[6] != CurveId::Bw6761.as_u8()
+            || file_bytes[7..39] != expected_fp
+        {
+            return Err("ZCPX v2 header mismatch".into());
+        }
+
+        let td = Instant::now();
+        let f_dec = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let recovered = decrypt_bls12_377_groth16_we(&mut BufReader::new(f_dec), &pp, &compact_wit)
+            .map_err(|e| format!("ZCPX v2 streaming decrypt failed: {e}"))?;
+        let dt_dec = td.elapsed();
+        if recovered != Some(msg) {
+            return Err("ZCPX v2 streaming decrypt recovered wrong message".into());
+        }
+
+        let f_bad = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        if !matches!(
+            decrypt_bls12_377_groth16_we(&mut BufReader::new(f_bad), &pp, &bad_compact_wit),
+            Err(PraxisError::InvalidWitness(_))
+        ) {
+            return Err(
+                "1-bit flipped compact witness was not rejected with InvalidWitness".into(),
+            );
+        }
+
+        (dt_enc, dt_dec, Some(path.display().to_string()))
+    } else {
+        let mut wire_bytes = Vec::with_capacity(expected_compact_len);
+        let te = Instant::now();
+        encrypt_bls12_377_groth16_we(&mut wire_bytes, &pp, &msg, &mut rng)
+            .map_err(|e| format!("ZCPX v2 streaming encrypt failed: {e}"))?;
+        let dt_enc = te.elapsed();
+
+        if wire_bytes.len() != expected_compact_len {
+            return Err(format!(
+                "ZCPX v2 wire length {} != expected {}",
+                wire_bytes.len(),
+                expected_compact_len
+            ));
+        }
+        if wire_bytes[0..4] != WIRE_MAGIC
+            || wire_bytes[4..6] != WIRE_VERSION_V2.to_le_bytes()
+            || wire_bytes[6] != CurveId::Bw6761.as_u8()
+            || wire_bytes[7..39] != expected_fp
+        {
+            return Err("ZCPX v2 header mismatch".into());
+        }
+
+        let td = Instant::now();
+        let recovered =
+            decrypt_bls12_377_groth16_we(&mut Cursor::new(&wire_bytes), &pp, &compact_wit)
+                .map_err(|e| format!("ZCPX v2 streaming decrypt failed: {e}"))?;
+        let dt_dec = td.elapsed();
+        if recovered != Some(msg) {
+            return Err("ZCPX v2 streaming decrypt recovered wrong message".into());
+        }
+
+        if !matches!(
+            decrypt_bls12_377_groth16_we(&mut Cursor::new(&wire_bytes), &pp, &bad_compact_wit),
+            Err(PraxisError::InvalidWitness(_))
+        ) {
+            return Err(
+                "1-bit flipped compact witness was not rejected with InvalidWitness".into(),
+            );
+        }
+
+        (dt_enc, dt_dec, None)
+    };
+
+    if json_out {
+        let mut payload = serde_json::json!({
+            "status": "pass",
+            "mode": mode_str,
+            "seed": seed,
+            "num_public_inputs": metrics.num_public_inputs,
+            "crt_overhead": 0,
+            "miller_loop_steps": metrics.miller_loop_steps,
+            "num_vars": metrics.num_vars,
+            "num_gates": metrics.num_gates,
+            "max_products_per_gate": metrics.max_products_per_gate,
+            "full_params_d_deg": groth16_params.d_deg,
+            "full_params_wire_bytes_v2": full_wire_bytes_v2,
+            "zcpx_version": WIRE_VERSION_V2,
+            "curve_id": "bw6-761",
+            "curve_id_byte": CurveId::Bw6761.as_u8(),
+            "g1_bytes": CurveId::Bw6761.g1_compressed_bytes(),
+            "g2_bytes": CurveId::Bw6761.g2_compressed_bytes(),
+            "gt_bytes": CurveId::Bw6761.gt_compressed_bytes(),
+            "compact_wire_bytes": expected_compact_len,
+            "tamper_checks_passed": 3,
+            "tamper_checks_total": 3,
+            "bls12_377_prove_verify_ms": dt_g16.as_secs_f64() * 1000.0,
+            "bw6_compile_ms": dt_compile.as_secs_f64() * 1000.0,
+            "we_encrypt_ms": dt_enc.as_secs_f64() * 1000.0,
+            "we_decrypt_ms": dt_dec.as_secs_f64() * 1000.0,
+        });
+        if let Some(p) = out_file_str {
+            payload["out_file"] = serde_json::Value::String(p);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))?
+        );
+    } else {
+        println!("=== BW6-761 / BLS12-377 Native 2-Chain Groth16 & ZCPX v2 Streaming WE Demo ===");
+        println!(
+            "  Mode                     : {mode_str} (L = {} public input)",
+            metrics.num_public_inputs
+        );
+        println!("  BLS12-377 Groth16 verify : PASS ({dt_g16:.2?})");
+        println!(
+            "  Native Fr_BW6_761 compile: PASS (0 CRT overhead, {} vars, {} gates, max {} prod/gate, {dt_compile:.2?})",
+            metrics.num_vars, metrics.num_gates, metrics.max_products_per_gate
+        );
+        println!("  Strict witness assign    : PASS (assign_bls12_377_groth16_witness_for_vk)");
+        println!(
+            "  Full-circuit params      : d_deg = {}, wire_byte_len_v2 = {} bytes",
+            groth16_params.d_deg, full_wire_bytes_v2
+        );
+        println!(
+            "  ZCPX v2 streaming WE     : PASS (G1=96B, G2=96B, GT=576B, CurveId=Bw6761, {expected_compact_len} bytes, enc {dt_enc:.2?}, dec {dt_dec:.2?})"
+        );
+        if let Some(p) = out_file_str {
+            println!("  Output ZCPX v2 file      : {p} ({expected_compact_len} bytes)");
+        }
+        println!(
+            "  Tamper & bad-witness chk : PASS (3/3 rejected: 1-bit full witness flip, tampered proof.a, 1-bit WE witness flip)"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mut global_rpc = RpcCliOpts::default();
@@ -2709,75 +3848,92 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let res = match cmd.as_str() {
-        "params-info" => cmd_params_info(),
-        "ironwood-verify" => cmd_ironwood_verify(),
-        "groth16-compile" => cmd_groth16_compile(),
-        "groth16-fused" => cmd_groth16_fused(),
-        "pallas-groth16" => cmd_pallas_groth16(),
-        "arch-a-demo" => cmd_arch_a_demo(),
-        "bench" => cmd_bench(),
-        "demo-we" => {
-            let mut out_path = None;
-            while let Some(arg) = args.next() {
-                if arg == "--out" {
-                    match args.next() {
-                        Some(p) => out_path = Some(PathBuf::from(p)),
-                        None => {
-                            eprintln!("error: --out requires a file path");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                } else {
-                    eprintln!("error: unknown option '{arg}'");
-                    return ExitCode::FAILURE;
-                }
+    let res =
+        match cmd.as_str() {
+            "params-info" => cmd_params_info(&mut args),
+            "ironwood-verify" => ensure_no_extra_args("ironwood-verify", &mut args)
+                .and_then(|()| cmd_ironwood_verify()),
+            "groth16-compile" => ensure_no_extra_args("groth16-compile", &mut args)
+                .and_then(|()| cmd_groth16_compile()),
+            "groth16-fused" => {
+                ensure_no_extra_args("groth16-fused", &mut args).and_then(|()| cmd_groth16_fused())
             }
-            cmd_demo_we(out_path)
-        }
-        "demo-usecases" => cmd_demo_usecases(),
-        "demo-secure" => cmd_demo_secure(),
-        "vwe-demo" => {
-            let mut rounds = 6usize;
-            while let Some(arg) = args.next() {
-                if arg == "--rounds" {
-                    match args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        Some(r) => rounds = r,
-                        None => {
-                            eprintln!("error: --rounds requires an even integer >= 2");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                } else {
-                    eprintln!("error: unknown option '{arg}'");
-                    return ExitCode::FAILURE;
-                }
+            "pallas-groth16" => ensure_no_extra_args("pallas-groth16", &mut args)
+                .and_then(|()| cmd_pallas_groth16()),
+            "arch-a-demo" => {
+                ensure_no_extra_args("arch-a-demo", &mut args).and_then(|()| cmd_arch_a_demo())
             }
-            cmd_vwe_demo(rounds)
-        }
-        "vwe-lock" => cmd_vwe_lock(&mut args),
-        "vwe-verify" => cmd_vwe_verify(&mut args),
-        "vwe-claim" => cmd_vwe_claim(&mut args),
-        "market-list" => cmd_market_list(&mut args),
-        "market-buy" => cmd_market_buy(&mut args, global_rpc),
-        "market-settle" => cmd_market_settle(&mut args, global_rpc),
-        "market-open" => cmd_market_open(&mut args),
-        "rpc-info" => cmd_rpc_info(&mut args, global_rpc),
-        "rpc-sync" => cmd_rpc_sync(&mut args, global_rpc),
-        "swap-setup" => cmd_swap_setup(&mut args),
-        "swap-lock" => cmd_swap_lock(&mut args),
-        "swap-claim" => cmd_swap_claim(&mut args),
-        "pay-lock" => cmd_pay_lock(&mut args),
-        "pay-buy" => cmd_pay_buy(&mut args),
-        "pay-decrypt" => cmd_pay_decrypt(&mut args),
-        "help" | "-h" | "--help" => {
-            print_usage();
-            Ok(())
-        }
-        other => Err(format!(
-            "unknown command '{other}' (run `zcash-praxis help`)"
-        )),
-    };
+            "bench" => ensure_no_extra_args("bench", &mut args).and_then(|()| cmd_bench()),
+            "demo-we" => {
+                let mut out_path = None;
+                while let Some(arg) = args.next() {
+                    if arg == "--out" {
+                        match args.next() {
+                            Some(p) => out_path = Some(PathBuf::from(p)),
+                            None => {
+                                eprintln!("error: --out requires a file path");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        eprintln!("error: unknown option '{arg}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                cmd_demo_we(out_path)
+            }
+            "demo-usecases" => {
+                ensure_no_extra_args("demo-usecases", &mut args).and_then(|()| cmd_demo_usecases())
+            }
+            "demo-secure" => {
+                ensure_no_extra_args("demo-secure", &mut args).and_then(|()| cmd_demo_secure())
+            }
+            "vwe-demo" => {
+                let mut rounds = 6usize;
+                while let Some(arg) = args.next() {
+                    if arg == "--rounds" {
+                        match args.next().and_then(|s| s.parse::<usize>().ok()) {
+                            Some(r) => rounds = r,
+                            None => {
+                                eprintln!("error: --rounds requires an even integer >= 2");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        eprintln!("error: unknown option '{arg}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                cmd_vwe_demo(rounds)
+            }
+            "vwe-lock" => cmd_vwe_lock(&mut args),
+            "vwe-verify" => cmd_vwe_verify(&mut args),
+            "vwe-claim" => cmd_vwe_claim(&mut args),
+            "zkpoce-lock" => cmd_zkpoce_lock(&mut args),
+            "zkpoce-verify" => cmd_zkpoce_verify(&mut args),
+            "zkpoce-claim" => cmd_zkpoce_claim(&mut args),
+            "zkpoce-demo" => cmd_zkpoce_demo(&mut args),
+            "bw6-demo" | "groth16-bls12-377" => cmd_bw6_demo(&mut args),
+            "market-list" => cmd_market_list(&mut args),
+            "market-buy" => cmd_market_buy(&mut args, global_rpc),
+            "market-settle" => cmd_market_settle(&mut args, global_rpc),
+            "market-open" => cmd_market_open(&mut args),
+            "rpc-info" => cmd_rpc_info(&mut args, global_rpc),
+            "rpc-sync" => cmd_rpc_sync(&mut args, global_rpc),
+            "swap-setup" => cmd_swap_setup(&mut args),
+            "swap-lock" => cmd_swap_lock(&mut args),
+            "swap-claim" => cmd_swap_claim(&mut args),
+            "pay-lock" => cmd_pay_lock(&mut args),
+            "pay-buy" => cmd_pay_buy(&mut args),
+            "pay-decrypt" => cmd_pay_decrypt(&mut args),
+            "help" | "-h" | "--help" => {
+                print_usage();
+                Ok(())
+            }
+            other => Err(format!(
+                "unknown command '{other}' (run `zcash-praxis help`)"
+            )),
+        };
 
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -2838,5 +3994,33 @@ mod tests {
                 "expected Err for non-ASCII {field}"
             );
         }
+    }
+
+    #[test]
+    fn decode_hex_vec_and_arg_helpers_reject_bad_inputs_without_panic() {
+        let bad_utf8 = format!("a{}a", "é".repeat(32));
+        assert!(decode_hex_vec(&bad_utf8, "y").is_err());
+        assert!(decode_hex_vec("abc", "y").is_err());
+        assert!(decode_hex_vec(&format!("0x{}", "11".repeat(32)), "y").is_err());
+        assert_eq!(decode_hex_vec("02ff", "y").unwrap(), vec![0x02, 0xff]);
+
+        assert_eq!(
+            parse_adaptor_curve("pallas").unwrap(),
+            AdaptorCurveId::PallasSpendAuth
+        );
+        assert_eq!(
+            parse_adaptor_curve("pallas-spend-auth").unwrap(),
+            AdaptorCurveId::PallasSpendAuth
+        );
+        assert_eq!(
+            parse_adaptor_curve("secp256k1").unwrap(),
+            AdaptorCurveId::Secp256k1
+        );
+        assert!(parse_adaptor_curve("ed25519").is_err());
+
+        let mut empty = std::iter::empty::<String>();
+        assert!(ensure_no_extra_args("params-info", &mut empty).is_ok());
+        let mut extra = vec!["--bogus".to_string()].into_iter();
+        assert!(ensure_no_extra_args("groth16-fused", &mut extra).is_err());
     }
 }

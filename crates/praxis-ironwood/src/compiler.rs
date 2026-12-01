@@ -1,25 +1,33 @@
 use ark_bn254::Fr;
-use ark_ff::One;
+use ark_ff::PrimeField;
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
 /// Index of a Boolean witness wire (`1..=N`); wire `0` is the fixed constant `1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BitVar(pub usize);
 
-/// Builder for compiling Boolean quadratic-gate constraints into a `praxis_core::Relation<Fr>`.
+/// Builder for compiling Boolean quadratic-gate constraints into a `praxis_core::Relation<F>`.
 ///
 /// Mirrors the constraint model of `Praxis/Algebra/Definitions/Relation.lean`:
 /// - Witness `x` has length `N + 1` with `x[0] = 1` and `x[1..=N] in {0, 1}`.
 /// - Each gate enforces `∑_f dot(left[f], x) * dot(right[f], x) = x[0] * dot(linear, x)`.
 #[derive(Clone, Debug)]
-pub struct BooleanRelationBuilder {
+pub struct BooleanRelationBuilder<F: PrimeField = Fr> {
     n_vars: usize,
-    gates: Vec<Gate<Fr>>,
+    gates: Vec<Gate<F>>,
     assignment: Vec<bool>,
 }
 
-impl BooleanRelationBuilder {
+impl BooleanRelationBuilder<Fr> {
+    /// Construct a builder over BN254's scalar field `Fr` (preserving zero-annotation inference).
     pub fn new() -> Self {
+        Self::new_for_field()
+    }
+}
+
+impl<F: PrimeField> BooleanRelationBuilder<F> {
+    /// Construct a builder parameterized over an arbitrary prime field `F`.
+    pub fn new_for_field() -> Self {
         Self {
             n_vars: 0,
             gates: Vec::new(),
@@ -44,16 +52,16 @@ impl BooleanRelationBuilder {
     /// Enforce `a AND b == c` (`a * b = c`).
     pub fn enforce_and(&mut self, a: BitVar, b: BitVar, c: BitVar) {
         let mut g = Gate::empty();
-        g.add_product(vec![(a.0, Fr::one())], vec![(b.0, Fr::one())]);
-        g.linear = vec![(c.0, Fr::one())];
+        g.add_product(vec![(a.0, F::one())], vec![(b.0, F::one())]);
+        g.linear = vec![(c.0, F::one())];
         self.gates.push(g);
     }
 
     /// Enforce `a XOR b == c`, i.e., `2 * a * b = a + b - c`.
     pub fn enforce_xor(&mut self, a: BitVar, b: BitVar, c: BitVar) {
         let mut g = Gate::empty();
-        g.add_product(vec![(a.0, Fr::from(2u64))], vec![(b.0, Fr::one())]);
-        g.linear = vec![(a.0, Fr::one()), (b.0, Fr::one()), (c.0, -Fr::one())];
+        g.add_product(vec![(a.0, F::from(2u64))], vec![(b.0, F::one())]);
+        g.linear = vec![(a.0, F::one()), (b.0, F::one()), (c.0, -F::one())];
         self.gates.push(g);
     }
 
@@ -61,16 +69,16 @@ impl BooleanRelationBuilder {
     pub fn enforce_const(&mut self, a: BitVar, expected: bool) {
         let mut g = Gate::empty();
         if expected {
-            g.linear = vec![(a.0, Fr::one()), (0, -Fr::one())];
+            g.linear = vec![(a.0, F::one()), (0, -F::one())];
         } else {
-            g.linear = vec![(a.0, Fr::one())];
+            g.linear = vec![(a.0, F::one())];
         }
         self.gates.push(g);
     }
 
     /// Enforce an arbitrary weighted linear equation over Boolean wires:
     /// `∑_i coeffs[i] * vars[i] == target`.
-    pub fn enforce_linear_eq(&mut self, terms: &[(BitVar, Fr)], target: Fr) {
+    pub fn enforce_linear_eq(&mut self, terms: &[(BitVar, F)], target: F) {
         let mut g = Gate::empty();
         g.linear.push((0, -target));
         for &(v, c) in terms {
@@ -85,14 +93,14 @@ impl BooleanRelationBuilder {
     pub fn enforce_dot_product(
         &mut self,
         pairs: &[(BitVar, BitVar)],
-        linear_terms: &[(BitVar, Fr)],
-        const_term: Fr,
+        linear_terms: &[(BitVar, F)],
+        const_term: F,
     ) {
         let mut g = Gate::empty();
         for &(a, b) in pairs {
-            g.add_product(vec![(a.0, Fr::one())], vec![(b.0, Fr::one())]);
+            g.add_product(vec![(a.0, F::one())], vec![(b.0, F::one())]);
         }
-        if const_term != Fr::from(0u64) {
+        if !const_term.is_zero() {
             g.linear.push((0, const_term));
         }
         for &(v, c) in linear_terms {
@@ -101,8 +109,8 @@ impl BooleanRelationBuilder {
         self.gates.push(g);
     }
 
-    /// Push a preconstructed raw `Gate<Fr>` directly onto the builder.
-    pub fn push_gate(&mut self, gate: Gate<Fr>) {
+    /// Push a preconstructed raw `Gate<F>` directly onto the builder.
+    pub fn push_gate(&mut self, gate: Gate<F>) {
         self.gates.push(gate);
     }
 
@@ -114,24 +122,24 @@ impl BooleanRelationBuilder {
         self.gates.len()
     }
 
-    pub fn gates(&self) -> &[Gate<Fr>] {
+    pub fn gates(&self) -> &[Gate<F>] {
         &self.gates
     }
 
-    /// Finalize into an unpadded `Relation<Fr>` and Boolean witness vector `Vec<Fr>`
+    /// Finalize into an unpadded `Relation<F>` and Boolean witness vector `Vec<F>`
     /// (useful for inspecting exact gate/variable counts before padding to a `Params`).
-    pub fn build_unpadded(self) -> (Relation<Fr>, Vec<Fr>) {
+    pub fn build_unpadded(self) -> (Relation<F>, Vec<F>) {
         let rel = Relation {
             n_vars: self.n_vars,
             gates: self.gates,
         };
-        let witness = Relation::<Fr>::witness_from_bits(&self.assignment);
+        let witness = Relation::<F>::witness_from_bits(&self.assignment);
         (rel, witness)
     }
 
-    /// Finalize into a `Relation<Fr>` padded to `params`, and return `(relation, witness)`.
-    pub fn build(self, params: &Params) -> Result<(Relation<Fr>, Vec<Fr>)> {
-        params.validate_bn254()?;
+    /// Finalize into a `Relation<F>` padded to `params`, and return `(relation, witness)`.
+    pub fn build(self, params: &Params) -> Result<(Relation<F>, Vec<F>)> {
+        params.validate_for_field::<F>()?;
         if self.n_vars > params.n_vars {
             return Err(PraxisError::InvalidRelationShape(format!(
                 "builder allocated {} vars > params.n_vars {}",
@@ -154,14 +162,14 @@ impl BooleanRelationBuilder {
 
         let mut bits = self.assignment;
         bits.resize(params.n_vars, false);
-        let witness = Relation::<Fr>::witness_from_bits(&bits);
+        let witness = Relation::<F>::witness_from_bits(&bits);
         Ok((rel, witness))
     }
 }
 
-impl Default for BooleanRelationBuilder {
+impl<F: PrimeField> Default for BooleanRelationBuilder<F> {
     fn default() -> Self {
-        Self::new()
+        Self::new_for_field()
     }
 }
 
@@ -191,6 +199,28 @@ mod tests {
         bad_d.d_deg = usize::MAX;
         assert!(matches!(
             BooleanRelationBuilder::new().build(&bad_d),
+            Err(PraxisError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn builder_generic_bw6_761_builds_and_rejects_mismatched_field_params() {
+        type Bw6Fr = ark_bw6_761::Fr;
+        let params = Params::toy_bw6_761();
+        let mut b = BooleanRelationBuilder::<Bw6Fr>::new_for_field();
+        let x = b.alloc_bit(true);
+        let y = b.alloc_bit(true);
+        let z = b.alloc_bit(true);
+        b.enforce_and(x, y, z);
+
+        let (rel, wit) = b.clone().build(&params).expect("toy_bw6_761 must validate");
+        assert!(rel.check_in_shape(&params).is_ok());
+        assert!(rel.is_witness(&wit));
+
+        // Mismatched BN254 params must be rejected by validate_for_field::<Bw6Fr>()
+        let bn_params = Params::toy_bn254();
+        assert!(matches!(
+            b.build(&bn_params),
             Err(PraxisError::InvalidParams(_))
         ));
     }

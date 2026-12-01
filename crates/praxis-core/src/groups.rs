@@ -1,25 +1,31 @@
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::sync::OnceLock;
 
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_bw6_761::{
+    BW6_761, Fq as Bw6Fq, Fq6 as Bw6Fq6, Fr as Bw6Fr, G1Affine as Bw6G1Affine,
+    G1Projective as Bw6G1Projective, G2Affine as Bw6G2Affine, G2Projective as Bw6G2Projective,
+};
 use ark_ec::{
     AffineRepr, CurveGroup, PrimeGroup,
-    pairing::{Pairing, PairingOutput},
+    pairing::{MillerLoopOutput, Pairing, PairingOutput},
 };
-use ark_ff::{AdditiveGroup, Field, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, FftField, Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalSerialize, SerializationError};
 use rayon::prelude::*;
 
-/// Abstract Type-3 bilinear group over BN254's scalar field `Fr`,
+/// Abstract Type-3 bilinear group over a prime scalar field `Self::Scalar`,
 /// mirroring `Praxis.BilinearGroups` (`Praxis/Setting.lean`).
 pub trait BilinearGroups: Sized {
-    type G1: Clone + PartialEq + Eq;
-    type G2: Clone + PartialEq + Eq;
-    type GT: Clone + PartialEq + Eq + Hash + Send + Sync;
+    type Scalar: PrimeField + FftField + From<u64> + Send + Sync;
+    type G1: Clone + PartialEq + Eq + Send + Sync;
+    type G2: Clone + PartialEq + Eq + Send + Sync;
+    type GT: Clone + PartialEq + Eq + Hash + std::fmt::Debug + Send + Sync;
 
-    fn enc1(s: Fr) -> Self::G1;
-    fn enc2(s: Fr) -> Self::G2;
-    fn enc_t(s: Fr) -> Self::GT;
+    fn enc1(s: Self::Scalar) -> Self::G1;
+    fn enc2(s: Self::Scalar) -> Self::G2;
+    fn enc_t(s: Self::Scalar) -> Self::GT;
 
     fn g1_zero() -> Self::G1;
     fn g2_zero() -> Self::G2;
@@ -38,9 +44,9 @@ pub trait BilinearGroups: Sized {
         false
     }
 
-    fn g1_scalar_mul(a: &Self::G1, s: Fr) -> Self::G1;
-    fn g2_scalar_mul(a: &Self::G2, s: Fr) -> Self::G2;
-    fn gt_scalar_mul(a: &Self::GT, s: Fr) -> Self::GT;
+    fn g1_scalar_mul(a: &Self::G1, s: Self::Scalar) -> Self::G1;
+    fn g2_scalar_mul(a: &Self::G2, s: Self::Scalar) -> Self::G2;
+    fn gt_scalar_mul(a: &Self::GT, s: Self::Scalar) -> Self::GT;
 
     fn pair(a: &Self::G1, b: &Self::G2) -> Self::GT;
 
@@ -81,82 +87,89 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Exponent-space bilinear group (`G1 = G2 = GT = Fr`, `pair(a, b) = a * b`),
+/// Generic exponent-space bilinear group (`G1 = G2 = GT = F`, `pair(a, b) = a * b`),
 /// mirroring `Praxis.expGroups` (`Praxis/Setting.lean`).
 ///
-/// Useful for instant algebraic verification and KAT cross-checking against `praxis-lean`.
+/// Useful for instant algebraic verification and KAT cross-checking over any prime field `F`.
 #[derive(Clone, Copy, Debug)]
-pub struct ExpGroups;
+pub struct ExpGroupsFor<F: PrimeField>(PhantomData<F>);
 
-impl BilinearGroups for ExpGroups {
-    type G1 = Fr;
-    type G2 = Fr;
-    type GT = Fr;
+/// BN254 `Fr` exponent-space bilinear group (type alias preserving zero-annotation callers).
+pub type ExpGroups = ExpGroupsFor<Fr>;
 
-    fn enc1(s: Fr) -> Fr {
+/// BW6-761 `Fr` exponent-space bilinear group.
+pub type ExpGroupsBw6761 = ExpGroupsFor<Bw6Fr>;
+
+impl<F: PrimeField + FftField> BilinearGroups for ExpGroupsFor<F> {
+    type Scalar = F;
+    type G1 = F;
+    type G2 = F;
+    type GT = F;
+
+    fn enc1(s: F) -> F {
         s
     }
-    fn enc2(s: Fr) -> Fr {
+    fn enc2(s: F) -> F {
         s
     }
-    fn enc_t(s: Fr) -> Fr {
+    fn enc_t(s: F) -> F {
         s
     }
 
-    fn g1_zero() -> Fr {
-        Fr::zero()
+    fn g1_zero() -> F {
+        F::zero()
     }
-    fn g2_zero() -> Fr {
-        Fr::zero()
+    fn g2_zero() -> F {
+        F::zero()
     }
-    fn gt_zero() -> Fr {
-        Fr::zero()
-    }
-
-    fn g1_add(a: &Fr, b: &Fr) -> Fr {
-        *a + *b
-    }
-    fn g2_add(a: &Fr, b: &Fr) -> Fr {
-        *a + *b
-    }
-    fn gt_add(a: &Fr, b: &Fr) -> Fr {
-        *a + *b
+    fn gt_zero() -> F {
+        F::zero()
     }
 
-    fn gt_sub(a: &Fr, b: &Fr) -> Fr {
+    fn g1_add(a: &F, b: &F) -> F {
+        *a + *b
+    }
+    fn g2_add(a: &F, b: &F) -> F {
+        *a + *b
+    }
+    fn gt_add(a: &F, b: &F) -> F {
+        *a + *b
+    }
+
+    fn gt_sub(a: &F, b: &F) -> F {
         *a - *b
     }
-    fn gt_neg(a: &Fr) -> Fr {
+    fn gt_neg(a: &F) -> F {
         -*a
     }
-    fn gt_is_zero(a: &Fr) -> bool {
+    fn gt_is_zero(a: &F) -> bool {
         a.is_zero()
     }
 
-    fn g1_scalar_mul(a: &Fr, s: Fr) -> Fr {
+    fn g1_scalar_mul(a: &F, s: F) -> F {
         *a * s
     }
-    fn g2_scalar_mul(a: &Fr, s: Fr) -> Fr {
+    fn g2_scalar_mul(a: &F, s: F) -> F {
         *a * s
     }
-    fn gt_scalar_mul(a: &Fr, s: Fr) -> Fr {
+    fn gt_scalar_mul(a: &F, s: F) -> F {
         *a * s
     }
 
-    fn pair(a: &Fr, b: &Fr) -> Fr {
+    fn pair(a: &F, b: &F) -> F {
         *a * *b
     }
 
-    fn serialize_gt(a: &Fr) -> Vec<u8> {
+    fn serialize_gt(a: &F) -> Vec<u8> {
         let mut out = Vec::new();
         a.serialize_compressed(&mut out)
-            .expect("Fr serialization cannot fail");
+            .expect("Scalar serialization cannot fail");
         out
     }
 
     #[inline(always)]
-    fn gt_u64_tag(elem: &Fr) -> u64 {
-        splitmix64(elem.0.0[0])
+    fn gt_u64_tag(elem: &F) -> u64 {
+        splitmix64(elem.into_bigint().as_ref()[0])
     }
 }
 
@@ -656,6 +669,7 @@ impl Bn254Groups {
 }
 
 impl BilinearGroups for Bn254Groups {
+    type Scalar = Fr;
     type G1 = G1Projective;
     type G2 = G2Projective;
     type GT = PairingOutput<Bn254>;
@@ -768,6 +782,534 @@ impl BilinearGroups for Bn254Groups {
             max_abs,
             step_factor,
         ))
+    }
+}
+
+const BW6_BOOTH_NUM_WINDOWS: usize = 378_usize.div_ceil(BOOTH_W); // 38
+const BW6_BOOTH_TOP_BITS: usize = 377 - (BW6_BOOTH_NUM_WINDOWS - 1) * BOOTH_W; // 7
+const BW6_BOOTH_TOP_MAX: usize = 1 << BW6_BOOTH_TOP_BITS; // 128
+
+/// Precomputed 10-bit signed Booth fixed-base comb table (`38` windows, `19,072` affine points)
+/// for BW6-761 `G1Projective` (377-bit scalar field).
+struct Bw6G1FixedTable {
+    table: Vec<Bw6G1Affine>,
+}
+
+impl Bw6G1FixedTable {
+    fn build() -> Self {
+        Self::from_base(Bw6G1Projective::generator())
+    }
+
+    fn from_base(base: Bw6G1Projective) -> Self {
+        let mut bases = Vec::with_capacity(BW6_BOOTH_NUM_WINDOWS);
+        let mut cur = base;
+        for _ in 0..BW6_BOOTH_NUM_WINDOWS {
+            bases.push(cur);
+            for _ in 0..BOOTH_W {
+                cur.double_in_place();
+            }
+        }
+        let chunks: Vec<Vec<Bw6G1Affine>> = bases
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, win_base)| {
+                let count = if i + 1 == BW6_BOOTH_NUM_WINDOWS {
+                    BW6_BOOTH_TOP_MAX
+                } else {
+                    BOOTH_HALF
+                };
+                let mut proj = Vec::with_capacity(count);
+                let mut acc = win_base;
+                for _ in 0..count {
+                    proj.push(acc);
+                    acc += win_base;
+                }
+                Bw6G1Projective::normalize_batch(&proj)
+            })
+            .collect();
+        let mut table =
+            Vec::with_capacity((BW6_BOOTH_NUM_WINDOWS - 1) * BOOTH_HALF + BW6_BOOTH_TOP_MAX);
+        for chunk in chunks {
+            table.extend(chunk);
+        }
+        Self { table }
+    }
+
+    #[inline]
+    fn mul(&self, s: Bw6Fr) -> Bw6G1Projective {
+        let limbs = s.into_bigint().0;
+        let mut acc = Bw6G1Projective::zero();
+        let mut carry = 0u32;
+        for i in 0..BW6_BOOTH_NUM_WINDOWS {
+            let bit = i * BOOTH_W;
+            let limb_idx = bit / 64;
+            let bit_in_limb = bit % 64;
+            let lo = limbs[limb_idx] >> bit_in_limb;
+            let hi = if bit_in_limb + BOOTH_W > 64 && limb_idx < 5 {
+                limbs[limb_idx + 1] << (64 - bit_in_limb)
+            } else {
+                0
+            };
+            let u_i = ((lo | hi) & BOOTH_MASK) as u32;
+            let val = u_i + carry;
+            if val > BOOTH_HALF as u32 {
+                let mag = (BOOTH_RADIX as u32 - val) as usize;
+                carry = 1;
+                if mag != 0 {
+                    acc -= &self.table[i * BOOTH_HALF + (mag - 1)];
+                }
+            } else {
+                carry = 0;
+                if val != 0 {
+                    acc += &self.table[i * BOOTH_HALF + (val as usize - 1)];
+                }
+            }
+        }
+        debug_assert_eq!(carry, 0);
+        acc
+    }
+}
+
+/// Precomputed 10-bit signed Booth fixed-base comb table (`38` windows, `19,072` affine points)
+/// for BW6-761 `G2Projective` (377-bit scalar field).
+struct Bw6G2FixedTable {
+    table: Vec<Bw6G2Affine>,
+}
+
+impl Bw6G2FixedTable {
+    fn build() -> Self {
+        Self::from_base(Bw6G2Projective::generator())
+    }
+
+    fn from_base(base: Bw6G2Projective) -> Self {
+        let mut bases = Vec::with_capacity(BW6_BOOTH_NUM_WINDOWS);
+        let mut cur = base;
+        for _ in 0..BW6_BOOTH_NUM_WINDOWS {
+            bases.push(cur);
+            for _ in 0..BOOTH_W {
+                cur.double_in_place();
+            }
+        }
+        let chunks: Vec<Vec<Bw6G2Affine>> = bases
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, win_base)| {
+                let count = if i + 1 == BW6_BOOTH_NUM_WINDOWS {
+                    BW6_BOOTH_TOP_MAX
+                } else {
+                    BOOTH_HALF
+                };
+                let mut proj = Vec::with_capacity(count);
+                let mut acc = win_base;
+                for _ in 0..count {
+                    proj.push(acc);
+                    acc += win_base;
+                }
+                Bw6G2Projective::normalize_batch(&proj)
+            })
+            .collect();
+        let mut table =
+            Vec::with_capacity((BW6_BOOTH_NUM_WINDOWS - 1) * BOOTH_HALF + BW6_BOOTH_TOP_MAX);
+        for chunk in chunks {
+            table.extend(chunk);
+        }
+        Self { table }
+    }
+
+    #[inline]
+    fn mul(&self, s: Bw6Fr) -> Bw6G2Projective {
+        let limbs = s.into_bigint().0;
+        let mut acc = Bw6G2Projective::zero();
+        let mut carry = 0u32;
+        for i in 0..BW6_BOOTH_NUM_WINDOWS {
+            let bit = i * BOOTH_W;
+            let limb_idx = bit / 64;
+            let bit_in_limb = bit % 64;
+            let lo = limbs[limb_idx] >> bit_in_limb;
+            let hi = if bit_in_limb + BOOTH_W > 64 && limb_idx < 5 {
+                limbs[limb_idx + 1] << (64 - bit_in_limb)
+            } else {
+                0
+            };
+            let u_i = ((lo | hi) & BOOTH_MASK) as u32;
+            let val = u_i + carry;
+            if val > BOOTH_HALF as u32 {
+                let mag = (BOOTH_RADIX as u32 - val) as usize;
+                carry = 1;
+                if mag != 0 {
+                    acc -= &self.table[i * BOOTH_HALF + (mag - 1)];
+                }
+            } else {
+                carry = 0;
+                if val != 0 {
+                    acc += &self.table[i * BOOTH_HALF + (val as usize - 1)];
+                }
+            }
+        }
+        debug_assert_eq!(carry, 0);
+        acc
+    }
+}
+
+static BW6_G1_FIXED_TABLE: OnceLock<Bw6G1FixedTable> = OnceLock::new();
+static BW6_G2_FIXED_TABLE: OnceLock<Bw6G2FixedTable> = OnceLock::new();
+static BW6_GT_GEN: OnceLock<PairingOutput<BW6_761>> = OnceLock::new();
+
+#[inline]
+fn bw6_g1_table() -> &'static Bw6G1FixedTable {
+    BW6_G1_FIXED_TABLE.get_or_init(Bw6G1FixedTable::build)
+}
+
+#[inline]
+fn bw6_g2_table() -> &'static Bw6G2FixedTable {
+    BW6_G2_FIXED_TABLE.get_or_init(Bw6G2FixedTable::build)
+}
+
+/// Real BW6-761 elliptic-curve bilinear pairing group via `ark-bw6-761`, accelerated with
+/// cached 10-bit signed Booth fixed-base comb tables (`38` windows for 377-bit scalars) for
+/// `G1` and `G2` encodings.
+#[derive(Clone, Copy, Debug)]
+pub struct Bw6761Groups;
+
+/// Work around an `ark-ec 0.5.0` bug in `BW6::multi_miller_loop` where `> 4` non-zero pairs
+/// get split into multiple 4-pair chunks and re-multiply `f_u` per chunk. Calling `multi_miller_loop`
+/// on chunks of `<= 4` non-zero pairs keeps `1` chunk per call, and multiplying the resulting `Fq6`
+/// Miller outputs before a single `final_exponentiation` yields exact multi-pairings for any length.
+fn bw6_multi_pairing_affine(
+    a_aff: &[Bw6G1Affine],
+    b_aff: &[Bw6G2Affine],
+) -> PairingOutput<BW6_761> {
+    debug_assert_eq!(a_aff.len(), b_aff.len());
+    let nz_pairs: Vec<(Bw6G1Affine, Bw6G2Affine)> = a_aff
+        .iter()
+        .copied()
+        .zip(b_aff.iter().copied())
+        .filter(|(a, b)| !a.is_zero() && !b.is_zero())
+        .collect();
+    if nz_pairs.is_empty() {
+        return PairingOutput::zero();
+    }
+    let mlo_prod: Bw6Fq6 = if nz_pairs.len() <= 4 {
+        BW6_761::multi_miller_loop(
+            nz_pairs.iter().map(|(a, _)| *a),
+            nz_pairs.iter().map(|(_, b)| *b),
+        )
+        .0
+    } else {
+        nz_pairs
+            .par_chunks(4)
+            .map(|chunk| {
+                BW6_761::multi_miller_loop(
+                    chunk.iter().map(|(a, _)| *a),
+                    chunk.iter().map(|(_, b)| *b),
+                )
+                .0
+            })
+            .reduce(Bw6Fq6::one, |acc, x| acc * x)
+    };
+    BW6_761::final_exponentiation(MillerLoopOutput(mlo_prod))
+        .expect("BW6-761 final exponentiation of non-zero Miller product succeeds")
+}
+
+impl Bw6761Groups {
+    /// Parallel fixed-base `G1` batch encoding returning normalized affine points.
+    pub fn batch_enc1_affine(exps: &[Bw6Fr]) -> Vec<Bw6G1Affine> {
+        let tbl = bw6_g1_table();
+        if exps.len() < PAR_THRESHOLD {
+            let proj: Vec<Bw6G1Projective> = exps.iter().map(|&e| tbl.mul(e)).collect();
+            let mut z_s: Vec<Bw6Fq> = proj.iter().map(|p| p.z).collect();
+            batch_inversion_serial(&mut z_s);
+            return proj
+                .iter()
+                .zip(z_s.iter())
+                .map(|(g, &z_inv)| {
+                    if g.is_zero() {
+                        Bw6G1Affine::identity()
+                    } else {
+                        let z2 = z_inv.square();
+                        Bw6G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                    }
+                })
+                .collect();
+        }
+        let proj: Vec<Bw6G1Projective> = exps.par_iter().map(|&e| tbl.mul(e)).collect();
+        Bw6G1Projective::normalize_batch(&proj)
+    }
+
+    /// Parallel fixed-base `G2` batch encoding returning normalized affine points.
+    pub fn batch_enc2_affine(exps: &[Bw6Fr]) -> Vec<Bw6G2Affine> {
+        let tbl = bw6_g2_table();
+        if exps.len() < PAR_THRESHOLD {
+            let proj: Vec<Bw6G2Projective> = exps.iter().map(|&e| tbl.mul(e)).collect();
+            let mut z_s: Vec<Bw6Fq> = proj.iter().map(|p| p.z).collect();
+            batch_inversion_serial(&mut z_s);
+            return proj
+                .iter()
+                .zip(z_s.iter())
+                .map(|(g, &z_inv)| {
+                    if g.is_zero() {
+                        Bw6G2Affine::identity()
+                    } else {
+                        let z2 = z_inv.square();
+                        Bw6G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                    }
+                })
+                .collect();
+        }
+        let proj: Vec<Bw6G2Projective> = exps.par_iter().map(|&e| tbl.mul(e)).collect();
+        Bw6G2Projective::normalize_batch(&proj)
+    }
+
+    /// Fused fixed-base `G1` batch encode + normalize + compressed serialize (`96B`/pt) into reusable scratch.
+    pub fn batch_enc1_compressed_into(
+        exps: &[Bw6Fr],
+        proj_scratch: &mut Vec<Bw6G1Projective>,
+        z_scratch: &mut Vec<Bw6Fq>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        if exps.is_empty() {
+            out.clear();
+            return Ok(());
+        }
+        let tbl = bw6_g1_table();
+        if exps.len() < PAR_THRESHOLD {
+            proj_scratch.clear();
+            proj_scratch.extend(exps.iter().map(|&e| tbl.mul(e)));
+            z_scratch.clear();
+            z_scratch.extend(proj_scratch.iter().map(|p| p.z));
+            batch_inversion_serial(z_scratch);
+            out.resize(exps.len() * 96, 0);
+            for ((g, &z_inv), mut slot) in proj_scratch
+                .iter()
+                .zip(z_scratch.iter())
+                .zip(out.chunks_exact_mut(96))
+            {
+                let aff = if g.is_zero() {
+                    Bw6G1Affine::identity()
+                } else {
+                    let z2 = z_inv.square();
+                    Bw6G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                };
+                aff.serialize_compressed(&mut slot)?;
+            }
+            return Ok(());
+        }
+
+        proj_scratch.resize(exps.len(), Bw6G1Projective::zero());
+        proj_scratch
+            .par_iter_mut()
+            .zip(exps.par_iter())
+            .for_each(|(dst, &e)| *dst = tbl.mul(e));
+        z_scratch.resize(exps.len(), Bw6Fq::zero());
+        z_scratch
+            .par_iter_mut()
+            .zip(proj_scratch.par_iter())
+            .for_each(|(dst, p)| *dst = p.z);
+        ark_ff::batch_inversion(z_scratch);
+        out.resize(exps.len() * 96, 0);
+        proj_scratch
+            .par_iter()
+            .zip(z_scratch.par_iter())
+            .zip(out.par_chunks_exact_mut(96))
+            .try_for_each(|((g, &z_inv), mut slot)| {
+                let aff = if g.is_zero() {
+                    Bw6G1Affine::identity()
+                } else {
+                    let z2 = z_inv.square();
+                    Bw6G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                };
+                aff.serialize_compressed(&mut slot)
+            })
+    }
+
+    /// Fused fixed-base `G2` batch encode + normalize + compressed serialize (`96B`/pt) into reusable scratch.
+    pub fn batch_enc2_compressed_into(
+        exps: &[Bw6Fr],
+        proj_scratch: &mut Vec<Bw6G2Projective>,
+        z_scratch: &mut Vec<Bw6Fq>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        if exps.is_empty() {
+            out.clear();
+            return Ok(());
+        }
+        let tbl = bw6_g2_table();
+        if exps.len() < PAR_THRESHOLD {
+            proj_scratch.clear();
+            proj_scratch.extend(exps.iter().map(|&e| tbl.mul(e)));
+            z_scratch.clear();
+            z_scratch.extend(proj_scratch.iter().map(|p| p.z));
+            batch_inversion_serial(z_scratch);
+            out.resize(exps.len() * 96, 0);
+            for ((g, &z_inv), mut slot) in proj_scratch
+                .iter()
+                .zip(z_scratch.iter())
+                .zip(out.chunks_exact_mut(96))
+            {
+                let aff = if g.is_zero() {
+                    Bw6G2Affine::identity()
+                } else {
+                    let z2 = z_inv.square();
+                    Bw6G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                };
+                aff.serialize_compressed(&mut slot)?;
+            }
+            return Ok(());
+        }
+
+        proj_scratch.resize(exps.len(), Bw6G2Projective::zero());
+        proj_scratch
+            .par_iter_mut()
+            .zip(exps.par_iter())
+            .for_each(|(dst, &e)| *dst = tbl.mul(e));
+        z_scratch.resize(exps.len(), Bw6Fq::zero());
+        z_scratch
+            .par_iter_mut()
+            .zip(proj_scratch.par_iter())
+            .for_each(|(dst, p)| *dst = p.z);
+        ark_ff::batch_inversion(z_scratch);
+        out.resize(exps.len() * 96, 0);
+        proj_scratch
+            .par_iter()
+            .zip(z_scratch.par_iter())
+            .zip(out.par_chunks_exact_mut(96))
+            .try_for_each(|((g, &z_inv), mut slot)| {
+                let aff = if g.is_zero() {
+                    Bw6G2Affine::identity()
+                } else {
+                    let z2 = z_inv.square();
+                    Bw6G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                };
+                aff.serialize_compressed(&mut slot)
+            })
+    }
+
+    /// Batched multi-pairing reusing pre-normalized `G1Affine` inputs.
+    pub fn multi_pairing_g1_affine(
+        a: &[Bw6G1Affine],
+        b: &[Bw6G2Projective],
+    ) -> PairingOutput<BW6_761> {
+        debug_assert_eq!(a.len(), b.len());
+        if a.is_empty() {
+            return PairingOutput::zero();
+        }
+        let b_aff: Vec<Bw6G2Affine> = if b.len() < PAR_THRESHOLD {
+            let mut z_s: Vec<Bw6Fq> = b.iter().map(|p| p.z).collect();
+            batch_inversion_serial(&mut z_s);
+            b.iter()
+                .zip(z_s.iter())
+                .map(|(g, &z_inv)| {
+                    if g.is_zero() {
+                        Bw6G2Affine::identity()
+                    } else {
+                        let z2 = z_inv.square();
+                        Bw6G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
+                    }
+                })
+                .collect()
+        } else {
+            Bw6G2Projective::normalize_batch(b)
+        };
+        bw6_multi_pairing_affine(a, &b_aff)
+    }
+}
+
+impl BilinearGroups for Bw6761Groups {
+    type Scalar = Bw6Fr;
+    type G1 = Bw6G1Projective;
+    type G2 = Bw6G2Projective;
+    type GT = PairingOutput<BW6_761>;
+
+    fn enc1(s: Bw6Fr) -> Self::G1 {
+        bw6_g1_table().mul(s)
+    }
+
+    fn enc2(s: Bw6Fr) -> Self::G2 {
+        bw6_g2_table().mul(s)
+    }
+
+    fn enc_t(s: Bw6Fr) -> Self::GT {
+        let gt_g = *BW6_GT_GEN
+            .get_or_init(|| BW6_761::pairing(Bw6G1Affine::generator(), Bw6G2Affine::generator()));
+        gt_g * s
+    }
+
+    fn g1_zero() -> Self::G1 {
+        Bw6G1Projective::zero()
+    }
+
+    fn g2_zero() -> Self::G2 {
+        Bw6G2Projective::zero()
+    }
+
+    fn gt_zero() -> Self::GT {
+        PairingOutput::zero()
+    }
+
+    fn g1_add(a: &Self::G1, b: &Self::G1) -> Self::G1 {
+        *a + *b
+    }
+
+    fn g2_add(a: &Self::G2, b: &Self::G2) -> Self::G2 {
+        *a + *b
+    }
+
+    fn gt_add(a: &Self::GT, b: &Self::GT) -> Self::GT {
+        *a + *b
+    }
+
+    fn gt_sub(a: &Self::GT, b: &Self::GT) -> Self::GT {
+        *a - *b
+    }
+
+    fn gt_neg(a: &Self::GT) -> Self::GT {
+        -*a
+    }
+
+    fn gt_is_zero(a: &Self::GT) -> bool {
+        a.0.is_one()
+    }
+
+    fn gt_is_invalid(a: &Self::GT) -> bool {
+        a.0.is_zero()
+    }
+
+    fn g1_scalar_mul(a: &Self::G1, s: Bw6Fr) -> Self::G1 {
+        *a * s
+    }
+
+    fn g2_scalar_mul(a: &Self::G2, s: Bw6Fr) -> Self::G2 {
+        *a * s
+    }
+
+    fn gt_scalar_mul(a: &Self::GT, s: Bw6Fr) -> Self::GT {
+        *a * s
+    }
+
+    fn pair(a: &Self::G1, b: &Self::G2) -> Self::GT {
+        BW6_761::pairing(a.into_affine(), b.into_affine())
+    }
+
+    fn multi_pairing(a: &[Self::G1], b: &[Self::G2]) -> Self::GT {
+        debug_assert_eq!(a.len(), b.len());
+        if a.is_empty() {
+            return PairingOutput::zero();
+        }
+        let a_aff = Bw6G1Projective::normalize_batch(a);
+        let b_aff = Bw6G2Projective::normalize_batch(b);
+        bw6_multi_pairing_affine(&a_aff, &b_aff)
+    }
+
+    fn serialize_gt(a: &Self::GT) -> Vec<u8> {
+        let mut out = Vec::new();
+        a.0.serialize_compressed(&mut out)
+            .expect("Fq6 serialization cannot fail");
+        out
+    }
+
+    #[inline(always)]
+    fn gt_u64_tag(elem: &Self::GT) -> u64 {
+        splitmix64(elem.0.c0.c0.0.0[0])
     }
 }
 
@@ -977,5 +1519,194 @@ mod tests {
             tags.insert(Bn254Groups::gt_u64_tag(&elem));
         }
         assert_eq!(tags.len(), 64);
+    }
+
+    #[test]
+    fn bw6_761_fixed_base_comb_tables_match_scalar_mul_exactly() {
+        let mut rng = StdRng::seed_from_u64(0xC04B_7610);
+        let mut scalars = vec![
+            Bw6Fr::zero(),
+            Bw6Fr::one(),
+            -Bw6Fr::one(),
+            Bw6Fr::from(255u64),
+            Bw6Fr::from(256u64),
+            Bw6Fr::from(512u64),
+            Bw6Fr::from(513u64),
+            Bw6Fr::from(1023u64),
+            Bw6Fr::from(1024u64),
+        ];
+        // Powers of two and adjacent values across all 377 bits
+        let two = Bw6Fr::from(2u64);
+        let mut pow2 = Bw6Fr::from(2u64);
+        for _ in 1..377 {
+            scalars.push(pow2);
+            scalars.push(pow2 - Bw6Fr::one());
+            scalars.push(pow2 + Bw6Fr::one());
+            pow2 *= two;
+        }
+        // Multi-window carry chains across 38 windows
+        let radix = Bw6Fr::from(1024u64);
+        let mut chain = Bw6Fr::from(513u64);
+        let mut r_pow = radix;
+        for _ in 1..BW6_BOOTH_NUM_WINDOWS - 1 {
+            chain += Bw6Fr::from(1023u64) * r_pow;
+            scalars.push(chain);
+            r_pow *= radix;
+        }
+        // Top 7-bit window carry chain (i = 37)
+        let mut top_chain = Bw6Fr::from(513u64);
+        let mut r_pow2 = radix;
+        for _ in 1..BW6_BOOTH_NUM_WINDOWS - 1 {
+            top_chain += Bw6Fr::from(1023u64) * r_pow2;
+            r_pow2 *= radix;
+        }
+        top_chain += Bw6Fr::from(100u64) * r_pow2;
+        scalars.push(top_chain);
+
+        for _ in 0..64 {
+            scalars.push(Bw6Fr::rand(&mut rng));
+        }
+
+        let g1_batch = Bw6761Groups::batch_enc1_affine(&scalars);
+        let g2_batch = Bw6761Groups::batch_enc2_affine(&scalars);
+        for (idx, &s) in scalars.iter().enumerate() {
+            let exp1 = (Bw6G1Projective::generator() * s).into_affine();
+            let exp2 = (Bw6G2Projective::generator() * s).into_affine();
+            assert_eq!(
+                Bw6761Groups::enc1(s).into_affine(),
+                exp1,
+                "bw6 enc1 mismatch at idx {idx}"
+            );
+            assert_eq!(
+                Bw6761Groups::enc2(s).into_affine(),
+                exp2,
+                "bw6 enc2 mismatch at idx {idx}"
+            );
+            assert_eq!(g1_batch[idx], exp1, "bw6 batch_enc1 mismatch at idx {idx}");
+            assert_eq!(g2_batch[idx], exp2, "bw6 batch_enc2 mismatch at idx {idx}");
+        }
+    }
+
+    #[test]
+    fn bw6_761_zero_base_and_batch_compressed_into_and_tags() {
+        use std::collections::HashSet;
+
+        let g1_zero = Bw6G1FixedTable::from_base(Bw6G1Projective::zero());
+        let g2_zero = Bw6G2FixedTable::from_base(Bw6G2Projective::zero());
+        let mut rng = StdRng::seed_from_u64(0xB761_2E20);
+        for s in [
+            Bw6Fr::zero(),
+            Bw6Fr::one(),
+            -Bw6Fr::one(),
+            Bw6Fr::from(513u64),
+            Bw6Fr::rand(&mut rng),
+        ] {
+            assert!(g1_zero.mul(s).is_zero());
+            assert!(g2_zero.mul(s).is_zero());
+        }
+
+        let mut p1_scratch = Vec::new();
+        let mut z1_scratch = Vec::new();
+        let mut out1 = Vec::new();
+        let mut p2_scratch = Vec::new();
+        let mut z2_scratch = Vec::new();
+        let mut out2 = Vec::new();
+
+        for len in [0usize, 1, 7, 511, 512, 600] {
+            let mut exps: Vec<Bw6Fr> = (0..len).map(|_| Bw6Fr::rand(&mut rng)).collect();
+            if len > 0 {
+                exps[0] = Bw6Fr::zero();
+            }
+            if len > 2 {
+                exps[len - 1] = -Bw6Fr::one();
+            }
+            Bw6761Groups::batch_enc1_compressed_into(
+                &exps,
+                &mut p1_scratch,
+                &mut z1_scratch,
+                &mut out1,
+            )
+            .unwrap();
+            assert_eq!(out1.len(), len * 96);
+            let aff1 = Bw6761Groups::batch_enc1_affine(&exps);
+            let mut exp1 = Vec::with_capacity(len * 96);
+            for pt in &aff1 {
+                pt.serialize_compressed(&mut exp1).unwrap();
+            }
+            assert_eq!(out1, exp1, "BW6 G1 compressed mismatch for len={len}");
+
+            Bw6761Groups::batch_enc2_compressed_into(
+                &exps,
+                &mut p2_scratch,
+                &mut z2_scratch,
+                &mut out2,
+            )
+            .unwrap();
+            assert_eq!(out2.len(), len * 96);
+            let aff2 = Bw6761Groups::batch_enc2_affine(&exps);
+            let mut exp2 = Vec::with_capacity(len * 96);
+            for pt in &aff2 {
+                pt.serialize_compressed(&mut exp2).unwrap();
+            }
+            assert_eq!(out2, exp2, "BW6 G2 compressed mismatch for len={len}");
+        }
+
+        // Bilinearity, multi_pairing, multi_pairing_g1_affine, serialize_gt (576B), gt_u64_tag
+        let a = Bw6Fr::from(123_456u64);
+        let b = Bw6Fr::from(789_012u64);
+        let p = Bw6761Groups::pair(&Bw6761Groups::enc1(a), &Bw6761Groups::enc2(b));
+        let et = Bw6761Groups::enc_t(a * b);
+        assert_eq!(p, et);
+        assert_eq!(Bw6761Groups::serialize_gt(&et).len(), 576);
+        assert_eq!(Bw6761Groups::gt_u64_tag(&p), Bw6761Groups::gt_u64_tag(&et));
+
+        let g1s = vec![Bw6761Groups::enc1(a), Bw6761Groups::enc1(b)];
+        let g1_affs: Vec<_> = g1s.iter().map(|g| g.into_affine()).collect();
+        let g2s = vec![Bw6761Groups::enc2(b), Bw6761Groups::enc2(a)];
+        let mp = Bw6761Groups::multi_pairing(&g1s, &g2s);
+        let mp_aff = Bw6761Groups::multi_pairing_g1_affine(&g1_affs, &g2s);
+        assert_eq!(mp, mp_aff);
+        assert_eq!(mp, Bw6761Groups::enc_t(a * b + b * a));
+
+        // > 4 pairs (exercises multiple 4-pair Miller chunks and zero pairs)
+        let mut big_g1 = Vec::new();
+        let mut big_g2 = Vec::new();
+        let mut big_sum = Bw6Fr::zero();
+        for idx in 0..17usize {
+            let s1 = if idx == 5 {
+                Bw6Fr::zero()
+            } else {
+                Bw6Fr::rand(&mut rng)
+            };
+            let s2 = if idx == 9 {
+                Bw6Fr::zero()
+            } else {
+                Bw6Fr::rand(&mut rng)
+            };
+            big_g1.push(Bw6761Groups::enc1(s1));
+            big_g2.push(Bw6761Groups::enc2(s2));
+            big_sum += s1 * s2;
+        }
+        let big_g1_aff: Vec<_> = big_g1.iter().map(|g| g.into_affine()).collect();
+        let big_exp = Bw6761Groups::enc_t(big_sum);
+        assert_eq!(Bw6761Groups::multi_pairing(&big_g1, &big_g2), big_exp);
+        assert_eq!(
+            Bw6761Groups::multi_pairing_g1_affine(&big_g1_aff, &big_g2),
+            big_exp
+        );
+
+        let mut tags = HashSet::new();
+        for k in 0..64u64 {
+            tags.insert(Bw6761Groups::gt_u64_tag(&Bw6761Groups::enc_t(Bw6Fr::from(
+                k,
+            ))));
+        }
+        assert_eq!(tags.len(), 64);
+
+        // ExpGroupsBw6761 sanity
+        assert_eq!(
+            ExpGroupsBw6761::gt_u64_tag(&ExpGroupsBw6761::gt_zero()),
+            ExpGroupsBw6761::gt_u64_tag(&ExpGroupsBw6761::enc_t(Bw6Fr::zero()))
+        );
     }
 }

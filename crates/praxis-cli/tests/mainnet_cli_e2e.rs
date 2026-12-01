@@ -431,8 +431,8 @@ fn t3_12_cli_groth16_fused_reports_2chain_and_compressed_metrics() {
 
     let fused_line = stdout
         .lines()
-        .find(|l| l.contains("Fused 3x90-bit BN254 CRT"))
-        .expect("missing Fused 3x90-bit BN254 CRT line");
+        .find(|l| l.contains("Fused 3x88-bit BN254 CRT"))
+        .expect("missing Fused 3x88-bit BN254 CRT line");
     let after_colon = fused_line.split(':').nth(1).unwrap();
     let nums: Vec<usize> = after_colon
         .split(|c: char| !c.is_ascii_digit())

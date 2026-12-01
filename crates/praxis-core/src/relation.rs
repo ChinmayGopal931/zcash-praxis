@@ -1,10 +1,11 @@
-use ark_ff::Field;
+use ark_bn254::Fr;
+use ark_ff::{Field, PrimeField};
 
 use crate::error::{PraxisError, Result};
 use crate::params::Params;
 
 /// Sparse linear form over `Fin (N + 1)`, mirroring `Praxis.SparseForm`.
-pub type SparseForm<F> = Vec<(usize, F)>;
+pub type SparseForm<F = Fr> = Vec<(usize, F)>;
 
 /// Dot product of a sparse form with a dense vector `x` of length `N + 1`.
 pub fn dot_sparse<F: Field>(form: &[(usize, F)], x: &[F]) -> F {
@@ -30,7 +31,7 @@ pub fn form_coeff<F: Field>(form: &[(usize, F)], i: usize) -> F {
 ///
 /// `∑_{f=0}^{products-1} dot(left[f], x) * dot(right[f], x) = x[0] * dot(linear, x)`
 #[derive(Clone, Debug)]
-pub struct Gate<F: Field> {
+pub struct Gate<F: Field = Fr> {
     pub left: Vec<SparseForm<F>>,
     pub right: Vec<SparseForm<F>>,
     pub linear: SparseForm<F>,
@@ -74,23 +75,16 @@ impl<F: Field> Gate<F> {
 ///
 /// Mirrors `Praxis.Relation` and `Praxis.Algebra.Relation`.
 #[derive(Clone, Debug)]
-pub struct Relation<F: Field> {
+pub struct Relation<F: Field = Fr> {
     pub n_vars: usize,
     pub gates: Vec<Gate<F>>,
 }
 
-impl<F: Field> Relation<F> {
-    /// Create a relation initialized with `gates_max` empty gates.
-    pub fn new(n_vars: usize, gates_max: usize) -> Self {
-        Self {
-            n_vars,
-            gates: vec![Gate::empty(); gates_max],
-        }
-    }
-
-    /// Pad gates with empty gates up to `params.gates_max` if needed.
+impl<F: PrimeField> Relation<F> {
+    /// Pad gates with empty gates up to `params.gates_max` if needed, validating `params`
+    /// against the scalar field `F`.
     pub fn pad_to_params(&mut self, params: &Params) -> Result<()> {
-        params.validate_bn254()?;
+        params.validate_for_field::<F>()?;
         if self.n_vars != params.n_vars {
             return Err(PraxisError::InvalidRelationShape(format!(
                 "relation n_vars {} != params.n_vars {}",
@@ -109,6 +103,21 @@ impl<F: Field> Relation<F> {
             self.gates.push(Gate::empty());
         }
         Ok(())
+    }
+
+    /// Alias for `pad_to_params` explicitly highlighting field-generic validation.
+    pub fn pad_to_params_for_field(&mut self, params: &Params) -> Result<()> {
+        self.pad_to_params(params)
+    }
+}
+
+impl<F: Field> Relation<F> {
+    /// Create a relation initialized with `gates_max` empty gates.
+    pub fn new(n_vars: usize, gates_max: usize) -> Self {
+        Self {
+            n_vars,
+            gates: vec![Gate::empty(); gates_max],
+        }
     }
 
     /// Check `Praxis.InShape`: exact variable/gate counts and `products <= products_max` per gate.

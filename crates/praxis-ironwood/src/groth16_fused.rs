@@ -2,17 +2,21 @@
 //! targeting Praxis's `U = 2,048` (`products_max = 2,047`) quadratic gate model (and
 //! calibrated `Params::for_bn254_in_bn254()` with `u = 256`).
 //!
-//! Uses **3 × 90-bit limbs (`90 + 90 + 74 = 254` bits)** with exact 270-bit CRT checking
-//! (`mod 2^270` + `mod q_BN254`, CRT modulus `2^270 * q ≈ 2^523.6 >> |E|`), giving:
-//! 1. **4 gates per fused `Fq` reduction** (with dynamic tight `k_biased` / `carry` bit-widths),
+//! Uses **3 × 88-bit limbs (`88 + 88 + 78 = 254` bits)** with exact 264-bit CRT checking
+//! (`mod 2^264` + `mod q_BN254`, CRT modulus `2^264 * q ≈ 2^517.6 >> |E|`), giving:
+//! 1. **4 gates per fused `Fq` reduction** (with dynamic tight `k_biased` / `carry` bit-widths,
+//!    strictly preserving `|s_t| << q/2` per limb so `mod q` carry equations are exact over `Z`,
+//!    unlike 2-limb `2x132` where `a_0 * b_0 ~ 2^264 > q`),
 //! 2. **2-gate bit-linear CRT (`enforce_fq_const_lin_bits`)** for `const * var` linear forms
 //!    (`mod 2^W` + `mod q`, reusing existing `Fq90Var` bit wires with 0 bilinear products),
 //! 3. **Zero-cost linear algebra (`SymFq`)**: additions, subtractions, negations, and
 //!    constant scalings use **0 Boolean variables and 0 gates**,
 //! 4. **Fused `034 × 034` sparse line pairing** (10 output `Fq` coords instead of 12+12),
 //! 5. **`2T + Q` affine double-and-add (`fused_g2_double_and_add_no_y2`)** eliminating `y2`
-//!    and its 2 CRT checks across all 21 NAF additions,
-//! 6. **`w = 4` NAF `c^{-(6x+2)}` accumulation**, folded `m_const * w0^k` selection,
+//!    and its 2 CRT checks across all 11 `w=4` NAF additions,
+//! 6. **Unified `w = 4` NAF (`bn254_ate_naf4`)** for `B`, `delta`, and `c^{-(6x+2)}` accumulation
+//!    (reducing Miller additions from 21 to 11 with precomputed `3B, 5B, 7B` and folded `fc_d`
+//!    pairing factors, plus iteration-0 `c_inv2` reuse), folded `m_const * w0^k` selection,
 //!    direct `G2` `-\pi_{p^2}(B)` Frobenius (`(x * c_{x,2}, y)`), and full `G2` subgroup
 //!    enforcement (`[6x+2]B + \pi_p(B) - \pi_{p^2}(B) == -\pi_{p^3}(B)`).
 //!
@@ -50,17 +54,17 @@ use std::sync::OnceLock;
 use ark_bn254::{Fq, Fq2, Fq6, Fq12, Fr, G2Affine};
 use ark_ec::AffineRepr;
 use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
-use praxis_core::{Gate, Params, Relation, Result};
+use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
 use crate::compiler::{BitVar, BooleanRelationBuilder};
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::groth16_pairing::{
     AffineLine, BN254_ATE_LOOP_COUNT, FullGroth16VerifierMetrics, Groth16PairingWitness,
-    affine_add_g2, affine_double_g2, bn254_ate_naf, g2_frobenius_p, g2_neg_frobenius_p2,
+    affine_add_g2, affine_double_g2, eval_line_at_g1, g2_frobenius_p, g2_neg_frobenius_p2,
 };
 
-const LIMB_BITS: usize = 90;
-const TOP_LIMB_BITS: usize = 254 - 2 * LIMB_BITS; // 74 bits
+const LIMB_BITS: usize = 88;
+const TOP_LIMB_BITS: usize = 254 - 2 * LIMB_BITS; // 78 bits
 
 // ---------------------------------------------------------------------------
 // Exact signed arbitrary-precision integer helper for CRT witness computation
@@ -72,6 +76,9 @@ struct BigU(Vec<u64>);
 impl BigU {
     fn zero() -> Self {
         Self(Vec::new())
+    }
+    fn one() -> Self {
+        Self(vec![1])
     }
     fn trim(&mut self) {
         while self.0.last() == Some(&0) {
@@ -275,6 +282,78 @@ impl BigU {
         let lo = *self.0.first().unwrap_or(&0) as u128;
         let hi = *self.0.get(1).unwrap_or(&0) as u128;
         lo | (hi << 64)
+    }
+    fn div_rem_u64(&self, d: u64) -> (Self, u64) {
+        let mut q = vec![0u64; self.0.len()];
+        let mut rem = 0u128;
+        let d128 = d as u128;
+        for i in (0..self.0.len()).rev() {
+            let cur = (rem << 64) | (self.0[i] as u128);
+            q[i] = (cur / d128) as u64;
+            rem = cur % d128;
+        }
+        let mut res = Self(q);
+        res.trim();
+        (res, rem as u64)
+    }
+    fn to_le_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len() * 8);
+        for &w in &self.0 {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+    fn pow_u32(&self, mut e: u32) -> Self {
+        let mut acc = Self::one();
+        let mut base = self.clone();
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = acc.mul(&base);
+            }
+            e >>= 1;
+            if e > 0 {
+                base = base.mul(&base);
+            }
+        }
+        acc
+    }
+    fn mod_inv(a: &Self, m: &Self) -> Self {
+        let signed_sub = |an: bool, am: &BigU, bn: bool, bm: &BigU| -> (bool, BigU) {
+            let bn2 = !bn;
+            if an == bn2 {
+                (an, am.add(bm))
+            } else {
+                match am.cmp_mag(bm) {
+                    std::cmp::Ordering::Greater => (an, am.sub(bm)),
+                    std::cmp::Ordering::Less => (bn2, bm.sub(am)),
+                    std::cmp::Ordering::Equal => (false, BigU::zero()),
+                }
+            }
+        };
+        let (mut r0, mut r1) = (m.clone(), a.div_rem(m).1);
+        let (mut t0n, mut t0m) = (false, BigU::zero());
+        let (mut t1n, mut t1m) = (false, BigU::one());
+        while !r1.is_zero() {
+            let (q, r2) = r0.div_rem(&r1);
+            let qt1m = q.mul(&t1m);
+            let (t2n, t2m) = signed_sub(t0n, &t0m, t1n, &qt1m);
+            r0 = r1;
+            r1 = r2;
+            t0n = t1n;
+            t0m = t1m;
+            t1n = t2n;
+            t1m = t2m;
+        }
+        debug_assert_eq!(r0, BigU::one(), "a and m must be coprime");
+        let rem = t0m.div_rem(m).1;
+        if t0n && !rem.is_zero() {
+            m.sub(&rem)
+        } else {
+            rem
+        }
     }
 }
 
@@ -507,14 +586,14 @@ impl BigU {
         if self.is_zero() {
             return (Self::zero(), false);
         }
-        let rem_mask = (1u64 << (LIMB_BITS - 64)) - 1; // 26 bits
+        let rem_mask = (1u64 << (LIMB_BITS - 64)) - 1; // 24 bits for LIMB_BITS = 88
         let w0 = *self.0.first().unwrap_or(&0);
         let w1 = *self.0.get(1).unwrap_or(&0);
         let has_rem = (w0 != 0) || ((w1 & rem_mask) != 0);
         if self.0.len() <= 1 {
             return (Self::zero(), has_rem);
         }
-        let bit_shift = LIMB_BITS - 64; // 26
+        let bit_shift = LIMB_BITS - 64; // 24 for LIMB_BITS = 88
         let mut out = Vec::with_capacity(self.0.len() - 1);
         for w in 1..self.0.len() {
             let lo = self.0[w] >> bit_shift;
@@ -557,7 +636,7 @@ fn i128_to_fq(v: i128) -> Fq {
     }
 }
 
-/// Decompose a canonical BN254 `Fq` element into 3 little-endian 90-bit limbs (`90 + 90 + 74`).
+/// Decompose a canonical BN254 `Fq` element into 3 little-endian 88-bit limbs (`88 + 88 + 78`).
 fn fq_to_limbs_90(x: Fq) -> [u128; 3] {
     let raw = BigU::from_limbs(&x.into_bigint().0);
     [
@@ -619,11 +698,11 @@ fn compact_form(terms: Vec<(usize, Fr)>) -> Vec<(usize, Fr)> {
 }
 
 // ---------------------------------------------------------------------------
-// 3 x 90-bit allocated Fq variable and zero-cost symbolic linear expression
+// 3 x 88-bit allocated Fq variable and zero-cost symbolic linear expression
 // ---------------------------------------------------------------------------
 
-/// Allocated BN254 `Fq` witness represented as 3 Boolean limbs (`90 + 90 + 74 = 254` bits)
-/// laid out contiguously starting at `base_bit`.
+/// Allocated BN254 `Fq` witness represented as 3 Boolean limbs (`88 + 88 + 78 = 254` bits)
+/// laid out contiguously starting at `base_bit`. (Symbol name `Fq90Var` retained for API compatibility.)
 #[derive(Clone, Copy, Debug)]
 pub struct Fq90Var {
     pub base_bit: u32,
@@ -689,7 +768,7 @@ impl Fq90Var {
     }
 }
 
-/// Symbolic integer linear combination of allocated `Fq90Var`s plus a 3×90-bit constant.
+/// Symbolic integer linear combination of allocated `Fq90Var`s plus a 3×88-bit constant.
 #[derive(Clone, Debug)]
 pub struct SymFq {
     pub terms: Vec<(i64, Fq90Var)>,
@@ -1098,13 +1177,13 @@ fn interval_scale_add(
     *max_acc = max_acc.add(&BigI::max_val(&p0, &p1));
 }
 
-/// Fused 3×90-bit bilinear CRT check over BN254 `Fq`:
+/// Fused 3×88-bit bilinear CRT check over BN254 `Fq`:
 ///
 /// Enforces:
 /// ```text
 ///   ∑_m alpha_m * A_m * B_m + ∑_l beta_l * C_l ≡ R  (mod p_BN254)
 /// ```
-/// using **only 4 Praxis gates** (`t = 0, 1, 2` checking `mod 2^270` + 1 gate checking `mod q`),
+/// using **only 4 Praxis gates** (`t = 0, 1, 2` checking `mod 2^264` + 1 gate checking `mod q`),
 /// with dynamically tightened `k_biased` and `carry_t` bit-widths derived strictly from exact
 /// worst-case witness bounds over all Boolean assignments.
 fn enforce_fq_bilinear_eq(
@@ -1228,9 +1307,35 @@ fn enforce_fq_bilinear_eq(
     debug_assert!(!k_biased_max.neg);
     let k_total_bits = k_biased_max.mag.bit_len().max(1);
     debug_assert!(
-        k_total_bits <= 264,
-        "CRT bound exceeded: k_total_bits = {k_total_bits} > 264"
+        k_total_bits <= 3 * LIMB_BITS,
+        "CRT bound exceeded: k_total_bits = {k_total_bits} > {}",
+        3 * LIMB_BITS
     );
+    #[cfg(debug_assertions)]
+    {
+        let e_abs_max = if e_min.mag.cmp_mag(&e_max.mag) != std::cmp::Ordering::Less {
+            e_min.mag.clone()
+        } else {
+            e_max.mag.clone()
+        };
+        let k_upper = BigU::one()
+            .shl_bits(k_total_bits)
+            .sub(&BigU::one())
+            .sub(&k_bias_bigu);
+        let k_abs_max = if k_bias_bigu.cmp_mag(&k_upper) != std::cmp::Ordering::Less {
+            k_bias_bigu.clone()
+        } else {
+            k_upper
+        };
+        let total_e_bound = e_abs_max.add(&k_abs_max.mul(&p_bigu));
+        let q_bigu = BigU::from_limbs(&<Fr as PrimeField>::MODULUS.0);
+        let crt_mod = BigU::one().shl_bits(3 * LIMB_BITS).mul(&q_bigu);
+        debug_assert!(
+            total_e_bound.cmp_mag(&crt_mod) == std::cmp::Ordering::Less,
+            "CRT modulus 2^{} * q exceeded by total_e_bound",
+            3 * LIMB_BITS
+        );
+    }
 
     let k_biased_bigi = k_signed.add(&BigI {
         neg: false,
@@ -2288,6 +2393,10 @@ impl SymFq12 {
         Self { c: out }
     }
 
+    fn fq12_val(&self) -> Fq12 {
+        fq12_from_coords(std::array::from_fn(|i| self.c[i].fq_val))
+    }
+
     fn enforce_mul_eq_const(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, target: Fq12) {
         let table = fq12_mul_table();
         let target_c = fq12_to_coords(target);
@@ -2300,6 +2409,25 @@ impl SymFq12 {
                 prods.push((alpha, a.c[u].clone(), y.c[v].clone()));
             }
             enforce_fq_bilinear_eq(b, &prods, &[], tk, false);
+        }
+    }
+
+    fn enforce_mul_eq_lin(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, rhs: &Self) {
+        let table = fq12_mul_table();
+        for (k, row) in table.iter().enumerate() {
+            let mut prods = Vec::new();
+            for &(alpha, u, v) in row {
+                if a.c[u].is_zero_symbolic() || y.c[v].is_zero_symbolic() {
+                    continue;
+                }
+                prods.push((alpha, a.c[u].clone(), y.c[v].clone()));
+            }
+            let lins = if rhs.c[k].is_zero_symbolic() {
+                Vec::new()
+            } else {
+                vec![(-1, rhs.c[k].clone())]
+            };
+            enforce_fq_bilinear_eq(b, &prods, &lins, Fq::zero(), false);
         }
     }
 
@@ -2613,9 +2741,250 @@ fn fused_enforce_g2_on_curve(b: &mut BooleanRelationBuilder, q: &SymG2) {
     );
 }
 
+struct Bn254LambdaRootCache {
+    inv_lam_div_3_le: Vec<u8>,
+    s: u32,
+    t_le: Vec<u8>,
+    k_mul: u8,
+    m_le: Vec<u8>,
+    c_gen_init: Fq12,
+    zeta3: Fq12,
+    zeta3_sq: Fq12,
+}
+
+fn fq12_pow_le_bytes(base: Fq12, exp_le: &[u8]) -> Fq12 {
+    let mut acc = Fq12::one();
+    for &byte in exp_le.iter().rev() {
+        for bit in (0..8).rev() {
+            acc.square_in_place();
+            if (byte >> bit) & 1 == 1 {
+                acc *= base;
+            }
+        }
+    }
+    acc
+}
+
+fn bn254_lambda_root_cache(w0: Fq12) -> &'static Bn254LambdaRootCache {
+    static CACHE: OnceLock<Bn254LambdaRootCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let p = BigU::from_limbs(&<Fq as PrimeField>::MODULUS.0);
+        let r = BigU::from_limbs(&<Fr as PrimeField>::MODULUS.0);
+        let p12_m1 = p.pow_u32(12).sub(&BigU::one());
+        let (cofac, rem) = p12_m1.div_rem(&r);
+        debug_assert!(rem.is_zero());
+
+        let s_ate = BigU::from_u128(BN254_ATE_LOOP_COUNT);
+        let p2 = p.mul(&p);
+        let p3 = p2.mul(&p);
+        let lam = s_ate.add(&p).add(&p3).sub(&p2);
+        let (lam_div_3, rem3) = lam.div_rem_u64(3);
+        debug_assert_eq!(rem3, 0);
+        let inv_lam_div_3_le = BigU::mod_inv(&lam_div_3, &cofac).to_le_bytes();
+
+        let mut s = 0u32;
+        let mut t = cofac;
+        loop {
+            let (q, r3) = t.div_rem_u64(3);
+            if r3 == 0 {
+                s += 1;
+                t = q;
+            } else {
+                break;
+            }
+        }
+        debug_assert!(s >= 1);
+        let t_le = t.to_le_bytes();
+        let (_, t_mod3) = t.div_rem_u64(3);
+        let (k_mul, m_big) = if t_mod3 == 1 {
+            let num = t.add(&t).add(&BigU::one());
+            let (q, rem_m) = num.div_rem_u64(3);
+            debug_assert_eq!(rem_m, 0);
+            (2u8, q)
+        } else {
+            let num = t.add(&BigU::one());
+            let (q, rem_m) = num.div_rem_u64(3);
+            debug_assert_eq!(rem_m, 0);
+            (1u8, q)
+        };
+        let m_le = m_big.to_le_bytes();
+        let c_gen_init = fq12_pow_le_bytes(w0, &t_le);
+        let mut zeta3 = c_gen_init;
+        for _ in 0..(s - 1) {
+            zeta3 = zeta3.square() * zeta3;
+        }
+        let zeta3_sq = zeta3.square();
+        Bn254LambdaRootCache {
+            inv_lam_div_3_le,
+            s,
+            t_le,
+            k_mul,
+            m_le,
+            c_gen_init,
+            zeta3,
+            zeta3_sq,
+        }
+    })
+}
+
+fn solve_bn254_lambda_root_w4(f_total: Fq12, w0: Fq12) -> Result<(Fq12, Fq12, u8)> {
+    let cache = bn254_lambda_root_cache(w0);
+    let w0_pows = [Fq12::one(), w0, w0.square()];
+    let p_m1_div_3 = {
+        let mut p_m1 = <Fq as PrimeField>::MODULUS.0;
+        p_m1[0] -= 1;
+        let mut q = [0u64; 4];
+        let mut rem = 0u128;
+        for i in (0..4).rev() {
+            let cur = (rem << 64) | (p_m1[i] as u128);
+            q[i] = (cur / 3) as u64;
+            rem = cur % 3;
+        }
+        q
+    };
+    let is_cube = |x: Fq12| -> bool {
+        let mut norm = Fq12::one();
+        let mut cur = x;
+        for _ in 0..12 {
+            norm *= cur;
+            cur.frobenius_map_in_place(1);
+        }
+        norm.c0.c0.c0.pow(p_m1_div_3) == Fq::one()
+    };
+
+    let mut chosen_k = None;
+    for k in 0u8..3 {
+        if is_cube(f_total * w0_pows[k as usize]) {
+            chosen_k = Some(k);
+            break;
+        }
+    }
+    let k = chosen_k.ok_or_else(|| {
+        PraxisError::InvalidWitness("no k in {0,1,2} makes f_total_w4 * w0^k a cube".into())
+    })?;
+    let y = f_total * w0_pows[k as usize];
+
+    let mut r_cur = fq12_pow_le_bytes(y, &cache.m_le);
+    let mut b = fq12_pow_le_bytes(y, &cache.t_le);
+    if cache.k_mul == 2 {
+        b = b.square();
+    }
+    let mut c_gen = cache.c_gen_init;
+    let mut cur_s = cache.s;
+    while !b.is_one() {
+        let mut i = 1u32;
+        let mut b_pow = b.square() * b;
+        while !b_pow.is_one() {
+            b_pow = b_pow.square() * b_pow;
+            i += 1;
+            if i >= cur_s {
+                return Err(PraxisError::InvalidWitness(
+                    "y is not a cube in the r-th power subgroup".into(),
+                ));
+            }
+        }
+        let mut d = c_gen;
+        for _ in 0..(cur_s - i - 1) {
+            d = d.square() * d;
+        }
+        let d_cube = d.square() * d;
+        let mut b_top = b;
+        for _ in 0..(i - 1) {
+            b_top = b_top.square() * b_top;
+        }
+        if b_top == cache.zeta3 {
+            r_cur *= d.square();
+            b *= d_cube.square();
+        } else if b_top == cache.zeta3_sq {
+            r_cur *= d;
+            b *= d_cube;
+        } else {
+            return Err(PraxisError::InvalidWitness(
+                "unexpected 3-Sylow order in w=4 cube root".into(),
+            ));
+        }
+        c_gen = d_cube;
+        cur_s = i;
+    }
+    debug_assert_eq!(r_cur.square() * r_cur, y);
+
+    let c = fq12_pow_le_bytes(r_cur, &cache.inv_lam_div_3_le);
+    let c_inv = c
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("w=4 residue c is zero".into()))?;
+    Ok((c, c_inv, k))
+}
+
+enum DeltaW4Step {
+    Double(AffineLine),
+    DoubleAndAdd(AffineLine, AffineLine),
+}
+
+struct DeltaW4Precomp {
+    ld_dd: AffineLine,
+    ld_2d_d: AffineLine,
+    ld_3d_2d: AffineLine,
+    ld_5d_2d: AffineLine,
+    steps: Vec<DeltaW4Step>,
+    frob1_line: AffineLine,
+    frob2_line: AffineLine,
+}
+
+fn precompute_delta_w4_lines(delta: G2Affine, naf4: &[i8]) -> DeltaW4Precomp {
+    let (d2, ld_dd) = affine_double_g2(delta);
+    let (d3, ld_2d_d) = affine_add_g2(d2, delta);
+    let (d5, ld_3d_2d) = affine_add_g2(d3, d2);
+    let (d7, ld_5d_2d) = affine_add_g2(d5, d2);
+    let neg_d3 = -d3;
+    let neg_d5 = -d5;
+    let neg_d7 = -d7;
+    let neg_delta = -delta;
+
+    let mut t = delta;
+    let mut steps = Vec::with_capacity(naf4.len() - 1);
+    for &digit4 in naf4.iter().rev().skip(1) {
+        let (t2, l_dbl) = affine_double_g2(t);
+        if digit4 == 0 {
+            t = t2;
+            steps.push(DeltaW4Step::Double(l_dbl));
+        } else {
+            let q_d = match digit4 {
+                3 => d3,
+                5 => d5,
+                7 => d7,
+                -3 => neg_d3,
+                -5 => neg_d5,
+                -7 => neg_d7,
+                1 => delta,
+                -1 => neg_delta,
+                other => unreachable!("unexpected w=4 NAF digit {other}"),
+            };
+            let (t3, l_add) = affine_add_g2(t2, q_d);
+            t = t3;
+            steps.push(DeltaW4Step::DoubleAndAdd(l_dbl, l_add));
+        }
+    }
+
+    let q1 = g2_frobenius_p(delta);
+    let q2 = g2_neg_frobenius_p2(delta);
+    let (t_f1, frob1_line) = affine_add_g2(t, q1);
+    let (_t_f2, frob2_line) = affine_add_g2(t_f1, q2);
+
+    DeltaW4Precomp {
+        ld_dd,
+        ld_2d_d,
+        ld_3d_2d,
+        ld_5d_2d,
+        steps,
+        frob1_line,
+        frob2_line,
+    }
+}
+
 /// Compile the **complete BN254 Groth16 optimal Ate pairing verifier** into an unpadded
-/// Praxis `Relation<Fr>` using 3×90-bit symbolic-limb CRT gates (`mod 2^270` + `mod q`),
-/// bit-linear 2-gate `const * var` CRT, `2T + Q` double-and-add, `w = 4` NAF `c` accumulation,
+/// Praxis `Relation<Fr>` using 3×88-bit symbolic-limb CRT gates (`mod 2^264` + `mod q`),
+/// bit-linear 2-gate `const * var` CRT, `2T + Q` double-and-add, unified `w = 4` NAF for
+/// `B`, `delta`, and `c` accumulation (with iteration-0 `c_inv2` reuse),
 /// `G2` subgroup enforcement (`t_f2 == -pi_{p^3}(B)`), and fused `034 × 034` sparse line pairing.
 pub fn compile_fused_groth16_pairing_verifier(
     pkg: &IronwoodGroth16Package,
@@ -2639,11 +3008,92 @@ fn compile_fused_groth16_core(
 ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
     let pw = Groth16PairingWitness::compute(pkg)?;
     debug_assert!(!pkg.proof.a.is_zero() && !pkg.proof.b.is_zero() && !pkg.proof.c.is_zero());
-    let naf = bn254_ate_naf();
     let naf4 = bn254_ate_naf4();
-    debug_assert_eq!(naf.len(), naf4.len());
-    debug_assert_eq!(*naf.last().unwrap(), 1);
+    debug_assert_eq!(naf4.len(), 66);
     debug_assert_eq!(*naf4.last().unwrap(), 1);
+    debug_assert!(!naf4.iter().rev().skip(1).any(|&d| d == 3));
+
+    // Precompute w=4 delta lines and evaluate native w=4 Miller loop to solve (c_w4, c_inv_w4, k_w4)
+    let delta_w4 = precompute_delta_w4_lines(pkg.vk.delta_g2, &naf4);
+    let a_pt = pkg.proof.a;
+    let b_pt = pkg.proof.b;
+    let neg_c_pt = -pkg.proof.c;
+    let (f_total_w4, c_w4, c_inv_w4, k_w4) = {
+        let (b2_pt, l_bb) = affine_double_g2(b_pt);
+        let (b3_pt, l_2b_b) = affine_add_g2(b2_pt, b_pt);
+        let (b5_pt, l_3b_2b) = affine_add_g2(b3_pt, b2_pt);
+        let (b7_pt, l_5b_2b) = affine_add_g2(b5_pt, b2_pt);
+        let neg_b3_pt = -b3_pt;
+        let neg_b5_pt = -b5_pt;
+        let neg_b7_pt = -b7_pt;
+        let neg_b_pt = -b_pt;
+
+        let p2_val = eval_line_at_g1(&l_bb, a_pt) * eval_line_at_g1(&delta_w4.ld_dd, neg_c_pt);
+        let p3_step_val =
+            eval_line_at_g1(&l_2b_b, a_pt) * eval_line_at_g1(&delta_w4.ld_2d_d, neg_c_pt);
+        let p5_step_val =
+            eval_line_at_g1(&l_3b_2b, a_pt) * eval_line_at_g1(&delta_w4.ld_3d_2d, neg_c_pt);
+        let p7_step_val =
+            eval_line_at_g1(&l_5b_2b, a_pt) * eval_line_at_g1(&delta_w4.ld_5d_2d, neg_c_pt);
+
+        let f3_pair_val = p2_val * p3_step_val;
+        let f5_pair_val = f3_pair_val * (p2_val * p5_step_val);
+        let f7_pair_val = f5_pair_val * (p2_val * p7_step_val);
+        let f_m3_pair_val = f3_pair_val
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidWitness("f3_pair_val is zero".into()))?;
+        let f_m5_pair_val = f5_pair_val
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidWitness("f5_pair_val is zero".into()))?;
+        let f_m7_pair_val = f7_pair_val
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidWitness("f7_pair_val is zero".into()))?;
+
+        let mut t_b = b_pt;
+        let mut f_val = Fq12::one();
+        for (&digit4, d_step) in naf4.iter().rev().skip(1).zip(delta_w4.steps.iter()) {
+            f_val.square_in_place();
+            match d_step {
+                DeltaW4Step::Double(l_d) => {
+                    debug_assert_eq!(digit4, 0);
+                    let (t2, l_b) = affine_double_g2(t_b);
+                    t_b = t2;
+                    f_val *= eval_line_at_g1(&l_b, a_pt) * eval_line_at_g1(l_d, neg_c_pt);
+                }
+                DeltaW4Step::DoubleAndAdd(l_d_dbl, l_d_add) => {
+                    let (q_b, f_d_pair) = match digit4 {
+                        5 => (b5_pt, f5_pair_val),
+                        7 => (b7_pt, f7_pair_val),
+                        -3 => (neg_b3_pt, f_m3_pair_val),
+                        -5 => (neg_b5_pt, f_m5_pair_val),
+                        -7 => (neg_b7_pt, f_m7_pair_val),
+                        1 => (b_pt, Fq12::one()),
+                        -1 => (neg_b_pt, Fq12::one()),
+                        other => unreachable!("unexpected w=4 NAF digit {other}"),
+                    };
+                    let (t2, l_b_dbl) = affine_double_g2(t_b);
+                    let (t3, l_b_add) = affine_add_g2(t2, q_b);
+                    t_b = t3;
+                    let lp_dbl =
+                        eval_line_at_g1(&l_b_dbl, a_pt) * eval_line_at_g1(l_d_dbl, neg_c_pt);
+                    let lp_add =
+                        eval_line_at_g1(&l_b_add, a_pt) * eval_line_at_g1(l_d_add, neg_c_pt);
+                    f_val *= lp_dbl * lp_add * f_d_pair;
+                }
+            }
+        }
+        let q1_b = g2_frobenius_p(b_pt);
+        let q2_b = g2_neg_frobenius_p2(b_pt);
+        let (t_bf1, l_b1) = affine_add_g2(t_b, q1_b);
+        f_val *= eval_line_at_g1(&l_b1, a_pt) * eval_line_at_g1(&delta_w4.frob1_line, neg_c_pt);
+        let (_t_bf2, l_b2) = affine_add_g2(t_bf1, q2_b);
+        f_val *= eval_line_at_g1(&l_b2, a_pt) * eval_line_at_g1(&delta_w4.frob2_line, neg_c_pt);
+
+        let f_tot = f_val * pw.m_const;
+        let (c_w4, c_inv_w4, k_w4) = solve_bn254_lambda_root_w4(f_tot, pw.w0)?;
+        (f_tot, c_w4, c_inv_w4, k_w4)
+    };
+    let _ = &f_total_w4;
 
     let mut b = BooleanRelationBuilder::new();
 
@@ -2678,64 +3128,144 @@ fn compile_fused_groth16_core(
     };
 
     // 2. Allocate c, c_inv ∈ Fq12* and enforce c * c_inv == 1 with 0 output vars
-    let c_fq12 = SymFq12::alloc(&mut b, pw.c);
-    let c_inv_fq12 = SymFq12::alloc(&mut b, pw.c_inv);
+    let c_fq12 = SymFq12::alloc(&mut b, c_w4);
+    let c_inv_fq12 = SymFq12::alloc(&mut b, c_inv_w4);
     SymFq12::enforce_mul_eq_const(&mut b, &c_fq12, &c_inv_fq12, Fq12::one());
 
-    // Precompute w = 4 NAF odd powers for c^{-(6x+2)} accumulation (digits in {-7, -5, -3, 5, 7})
+    // Precompute c2, c3, c5, c7 and c_inv2 (c_inv2 is reused on Miller loop iter 0!)
     let c2 = SymFq12::square_fused(&mut b, &c_fq12);
     let c3 = SymFq12::mul_fused(&mut b, &c2, &c_fq12);
     let c5 = SymFq12::mul_fused(&mut b, &c3, &c2);
     let c7 = SymFq12::mul_fused(&mut b, &c5, &c2);
-
     let c_inv2 = SymFq12::square_fused(&mut b, &c_inv_fq12);
-    let c_inv3 = SymFq12::mul_fused(&mut b, &c_inv2, &c_inv_fq12);
-    let c_inv5 = SymFq12::mul_fused(&mut b, &c_inv3, &c_inv2);
-    let c_inv7 = SymFq12::mul_fused(&mut b, &c_inv5, &c_inv2);
 
-    // 3. Fused 65-step optimal Ate Miller loop with 2T + Q no-y2 + 034 x 034 + w=4 NAF c
+    // Precompute 2B, 3B, 5B, 7B + pairing-line factors f_{d, pair} = f_{d,B}(A) * f_{d,delta}(-C)
+    let (b2_sym, lb_bb) = fused_g2_double_and_eval_at_g1(&mut b, &b_sym, &a_sym);
+    let (b3_sym, lb_2b_b) = fused_g2_add_and_eval_at_g1(&mut b, &b2_sym, &b_sym, &a_sym);
+    let (b5_sym, lb_3b_2b) = fused_g2_add_and_eval_at_g1(&mut b, &b3_sym, &b2_sym, &a_sym);
+    let (b7_sym, lb_5b_2b) = fused_g2_add_and_eval_at_g1(&mut b, &b5_sym, &b2_sym, &a_sym);
+
+    let neg_b3_sym = SymG2 {
+        x: b3_sym.x.clone(),
+        y: b3_sym.y.neg(),
+        value: -b3_sym.value,
+    };
+    let neg_b5_sym = SymG2 {
+        x: b5_sym.x.clone(),
+        y: b5_sym.y.neg(),
+        value: -b5_sym.value,
+    };
+    let neg_b7_sym = SymG2 {
+        x: b7_sym.x.clone(),
+        y: b7_sym.y.neg(),
+        value: -b7_sym.value,
+    };
+
+    let ld_dd = fused_eval_const_line_at_g1(&mut b, &delta_w4.ld_dd, &neg_c_sym);
+    let ld_2d_d = fused_eval_const_line_at_g1(&mut b, &delta_w4.ld_2d_d, &neg_c_sym);
+    let ld_3d_2d = fused_eval_const_line_at_g1(&mut b, &delta_w4.ld_3d_2d, &neg_c_sym);
+    let ld_5d_2d = fused_eval_const_line_at_g1(&mut b, &delta_w4.ld_5d_2d, &neg_c_sym);
+
+    let p2_sym = SymFq12::mul_fused(&mut b, &lb_bb, &ld_dd);
+    let p3_step_sym = SymFq12::mul_fused(&mut b, &lb_2b_b, &ld_2d_d);
+    let p5_step_sym = SymFq12::mul_fused(&mut b, &lb_3b_2b, &ld_3d_2d);
+    let p7_step_sym = SymFq12::mul_fused(&mut b, &lb_5b_2b, &ld_5d_2d);
+
+    let f3_pair = SymFq12::mul_fused(&mut b, &p2_sym, &p3_step_sym);
+    let f3_p2 = SymFq12::mul_fused(&mut b, &f3_pair, &p2_sym);
+    let f5_pair = SymFq12::mul_fused(&mut b, &f3_p2, &p5_step_sym);
+    let f5_p2 = SymFq12::mul_fused(&mut b, &f5_pair, &p2_sym);
+    let f7_pair = SymFq12::mul_fused(&mut b, &f5_p2, &p7_step_sym);
+
+    // Combine f_{d, pair} and c^{-d} into fc_d = f_{d, pair} * c^{-d} via exact linear-RHS
+    // constraints (sound since c * c_inv == 1 => c^d != 0):
+    //   fc_p5 * c5 == f5_pair,  fc_p7 * c7 == f7_pair,
+    //   fc_m3 * f3_pair == c3,  fc_m5 * f5_pair == c5,  fc_m7 * f7_pair == c7.
+    let c5_inv_val = c5
+        .fq12_val()
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("c^5 is zero".into()))?;
+    let c7_inv_val = c7
+        .fq12_val()
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("c^7 is zero".into()))?;
+    let f3_pair_inv_val = f3_pair
+        .fq12_val()
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("f3_pair is zero".into()))?;
+    let f5_pair_inv_val = f5_pair
+        .fq12_val()
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("f5_pair is zero".into()))?;
+    let f7_pair_inv_val = f7_pair
+        .fq12_val()
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("f7_pair is zero".into()))?;
+
+    let fc_p5 = SymFq12::alloc(&mut b, f5_pair.fq12_val() * c5_inv_val);
+    SymFq12::enforce_mul_eq_lin(&mut b, &fc_p5, &c5, &f5_pair);
+
+    let fc_p7 = SymFq12::alloc(&mut b, f7_pair.fq12_val() * c7_inv_val);
+    SymFq12::enforce_mul_eq_lin(&mut b, &fc_p7, &c7, &f7_pair);
+
+    let fc_m3 = SymFq12::alloc(&mut b, f3_pair_inv_val * c3.fq12_val());
+    SymFq12::enforce_mul_eq_lin(&mut b, &fc_m3, &f3_pair, &c3);
+
+    let fc_m5 = SymFq12::alloc(&mut b, f5_pair_inv_val * c5.fq12_val());
+    SymFq12::enforce_mul_eq_lin(&mut b, &fc_m5, &f5_pair, &c5);
+
+    let fc_m7 = SymFq12::alloc(&mut b, f7_pair_inv_val * c7.fq12_val());
+    SymFq12::enforce_mul_eq_lin(&mut b, &fc_m7, &f7_pair, &c7);
+
+    // 3. Fused 65-step optimal Ate Miller loop with w=4 NAF for (B, delta, c),
+    //    2T + Q no-y2, 034 x 034 sparse pairing, and iter-0 c_inv2 reuse.
     let mut t_sym = b_sym.clone();
     let mut f_sym = c_inv_fq12.clone();
-    let mut d_idx = 0usize;
 
-    for (&digit, &digit4) in naf.iter().rev().skip(1).zip(naf4.iter().rev().skip(1)) {
-        let f2 = SymFq12::square_fused(&mut b, &f_sym);
-
-        if digit == 0 {
-            let (t2, l_b) = fused_g2_double_and_eval_at_g1(&mut b, &t_sym, &a_sym);
-            t_sym = t2;
-            let l_d = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
-            d_idx += 1;
-            let l_pair = SymFq12::mul_fused(&mut b, &l_b, &l_d);
-            f_sym = SymFq12::mul_fused(&mut b, &f2, &l_pair);
+    for (iter_idx, (&digit4, d_step)) in naf4
+        .iter()
+        .rev()
+        .skip(1)
+        .zip(delta_w4.steps.iter())
+        .enumerate()
+    {
+        let f2 = if iter_idx == 0 {
+            c_inv2.clone()
         } else {
-            let q_add = if digit == 1 { &b_sym } else { &neg_b_sym };
-            let (t3, l_b_dbl, l_b_add) =
-                fused_g2_double_and_add_no_y2(&mut b, &t_sym, q_add, &a_sym);
-            t_sym = t3;
-            let l_d_dbl = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
-            d_idx += 1;
-            let l_d_add = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
-            d_idx += 1;
-            let l_pair_dbl = SymFq12::mul_fused(&mut b, &l_b_dbl, &l_d_dbl);
-            let l_pair_add = SymFq12::mul_fused(&mut b, &l_b_add, &l_d_add);
-            let f_dbl = SymFq12::mul_fused(&mut b, &f2, &l_pair_dbl);
-            f_sym = SymFq12::mul_fused(&mut b, &f_dbl, &l_pair_add);
-        }
+            SymFq12::square_fused(&mut b, &f_sym)
+        };
 
-        if digit4 != 0 {
-            let c_pow = match digit4 {
-                3 => &c_inv3,
-                5 => &c_inv5,
-                7 => &c_inv7,
-                -3 => &c3,
-                -5 => &c5,
-                -7 => &c7,
-                1 => &c_inv_fq12,
-                -1 => &c_fq12,
-                other => unreachable!("unexpected w=4 NAF digit {other}"),
-            };
-            f_sym = SymFq12::mul_fused(&mut b, &f_sym, c_pow);
+        match d_step {
+            DeltaW4Step::Double(l_d_line) => {
+                debug_assert_eq!(digit4, 0);
+                let (t2, l_b) = fused_g2_double_and_eval_at_g1(&mut b, &t_sym, &a_sym);
+                t_sym = t2;
+                let l_d = fused_eval_const_line_at_g1(&mut b, l_d_line, &neg_c_sym);
+                let l_pair = SymFq12::mul_fused(&mut b, &l_b, &l_d);
+                f_sym = SymFq12::mul_fused(&mut b, &f2, &l_pair);
+            }
+            DeltaW4Step::DoubleAndAdd(l_d_dbl_line, l_d_add_line) => {
+                let (q_add, fc_d) = match digit4 {
+                    5 => (&b5_sym, &fc_p5),
+                    7 => (&b7_sym, &fc_p7),
+                    -3 => (&neg_b3_sym, &fc_m3),
+                    -5 => (&neg_b5_sym, &fc_m5),
+                    -7 => (&neg_b7_sym, &fc_m7),
+                    1 => (&b_sym, &c_inv_fq12),
+                    -1 => (&neg_b_sym, &c_fq12),
+                    other => unreachable!("unexpected w=4 NAF digit {other}"),
+                };
+                let (t3, l_b_dbl, l_b_add) =
+                    fused_g2_double_and_add_no_y2(&mut b, &t_sym, q_add, &a_sym);
+                t_sym = t3;
+                let l_d_dbl = fused_eval_const_line_at_g1(&mut b, l_d_dbl_line, &neg_c_sym);
+                let l_d_add = fused_eval_const_line_at_g1(&mut b, l_d_add_line, &neg_c_sym);
+                let l_pair_dbl = SymFq12::mul_fused(&mut b, &l_b_dbl, &l_d_dbl);
+                let l_pair_add = SymFq12::mul_fused(&mut b, &l_b_add, &l_d_add);
+                let f_dbl = SymFq12::mul_fused(&mut b, &f2, &l_pair_dbl);
+                let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
+                f_sym = SymFq12::mul_fused(&mut b, &f_dbl, &l_add_fc);
+            }
         }
     }
 
@@ -2746,18 +3276,17 @@ fn compile_fused_groth16_core(
     let neg_q3_sym = fused_g2_neg_frobenius_p3_from_p(&mut b, &q1_sym, &b_sym);
 
     let (t_f1, l_b1) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &q1_sym, &a_sym);
-    let l_d1 = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
-    d_idx += 1;
+    let l_d1 = fused_eval_const_line_at_g1(&mut b, &delta_w4.frob1_line, &neg_c_sym);
     let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
     let f_1 = SymFq12::mul_fused(&mut b, &f_sym, &l_pair1);
 
     let l_b2 = fused_g2_add_with_target_and_eval_at_g1(&mut b, &t_f1, &q2_sym, &neg_q3_sym, &a_sym);
-    let l_d2 = fused_eval_const_line_at_g1(&mut b, &pw.delta_lines[d_idx], &neg_c_sym);
+    let l_d2 = fused_eval_const_line_at_g1(&mut b, &delta_w4.frob2_line, &neg_c_sym);
     let l_pair2 = SymFq12::mul_fused(&mut b, &l_b2, &l_d2);
     let f_end = SymFq12::mul_fused(&mut b, &f_1, &l_pair2);
 
     // 5. Final pairing identity: f_end * (M_const * w0^k) * c^(p^2) - c^p * c^(p^3) == 0
-    let mw0_k_sym = fused_select_scaled_w0_pow(&mut b, pw.k, pw.m_const, pw.w0);
+    let mw0_k_sym = fused_select_scaled_w0_pow(&mut b, k_w4, pw.m_const, pw.w0);
     let f_mw = SymFq12::mul_fused(&mut b, &f_end, &mw0_k_sym);
 
     let c_p = SymFq12::frobenius_fused(&mut b, &c_fq12, 1);
@@ -2778,8 +3307,8 @@ fn compile_fused_groth16_core(
         num_vars,
         num_gates,
         max_products_per_gate,
-        miller_loop_steps: naf.len() - 1,
-        k_residue: pw.k,
+        miller_loop_steps: naf4.len() - 1,
+        k_residue: k_w4,
     };
 
     Ok((rel, witness, metrics))
@@ -2810,15 +3339,15 @@ mod tests {
         rel.check_in_shape(&params)
             .expect("compressed fused verifier must fit Params::for_bn254_in_bn254");
 
-        // Verify M2 strict reduction below prior baseline (3,398,946 vars / 16,517 gates)
+        // Verify M2 strict reduction below prior 3x90 baseline (3,108,940 vars / 15,765 gates)
         assert!(
-            metrics.num_vars < 3_398_946,
-            "expected < 3,398,946 vars, got {}",
+            metrics.num_vars < 3_108_940,
+            "expected < 3,108,940 vars, got {}",
             metrics.num_vars
         );
         assert!(
-            metrics.num_gates < 16_517,
-            "expected < 16,517 gates, got {}",
+            metrics.num_gates < 15_765,
+            "expected < 15,765 gates, got {}",
             metrics.num_gates
         );
         assert!(

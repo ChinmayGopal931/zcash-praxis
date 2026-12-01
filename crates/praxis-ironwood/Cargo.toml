@@ -7,7 +7,9 @@ description = "Zcash Ironwood (NU6.3) witness encryption integration for Praxis 
 
 [dependencies]
 praxis-core = { path = "../praxis-core" }
+ark-bls12-377.workspace = true
 ark-bn254.workspace = true
+ark-bw6-761.workspace = true
 ark-ec.workspace = true
 ark-ff.workspace = true
 ark-groth16.workspace = true

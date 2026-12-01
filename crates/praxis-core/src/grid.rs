@@ -1,4 +1,4 @@
-use ark_bn254::Fr;
+use ark_ff::{FftField, PrimeField};
 
 use crate::kummer::HonestWeights;
 use crate::params::Params;
@@ -74,7 +74,11 @@ impl Cell {
     }
 
     /// `weight v x c = cellWeight (Uw v x) (Vw v x) c`.
-    pub fn weight(self, params: &Params, weights: &HonestWeights) -> Fr {
+    pub fn weight<F: PrimeField + FftField>(
+        self,
+        params: &Params,
+        weights: &HonestWeights<F>,
+    ) -> F {
         let e = self.exp(params);
         if matches!(self.leg.kind, LegKind::V) {
             weights.vw(e / 2)

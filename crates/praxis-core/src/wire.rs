@@ -1,6 +1,14 @@
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
-use ark_ec::{AffineRepr, CurveGroup, VariableBaseMSM, pairing::PairingOutput};
-use ark_ff::{BigInt, Field, One, Zero};
+use ark_bw6_761::{
+    BW6_761, Fq as Bw6Fq, Fr as Bw6Fr, G1Affine as Bw6G1Affine, G1Projective as Bw6G1Projective,
+    G2Affine as Bw6G2Affine, G2Projective as Bw6G2Projective,
+};
+use ark_ec::{
+    AffineRepr, CurveGroup, VariableBaseMSM,
+    pairing::PairingOutput,
+    short_weierstrass::{Affine, Projective, SWCurveConfig},
+};
+use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::Rng;
 use rayon::prelude::*;
@@ -14,10 +22,10 @@ use crate::enc::{
 use crate::error::{PraxisError, Result};
 use crate::forms::{FormOracle, Seed};
 use crate::grid::{Cell, Leg, LegKind, TieIdx, cell_list, leg_list};
-use crate::groups::{BilinearGroups, Bn254Groups};
+use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups};
 use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
-use crate::params::{Params, i128_to_fr};
+use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
 use crate::published::{CrossIdx, count_g1, count_g2};
 use crate::qap::poly_coeff;
 use crate::search::{c_x, find_t_auto_windowed};
@@ -27,13 +35,21 @@ use crate::stack::honest_tie_scalars;
 pub const WIRE_MAGIC: [u8; 4] = *b"ZCPX";
 /// Wire format version 1.
 pub const WIRE_VERSION: u16 = 1;
+/// Wire format version 2 (dual-curve header with explicit `CurveId`).
+pub const WIRE_VERSION_V2: u16 = 2;
 
 /// Compressed BN254 group element sizes in bytes (`ark-serialize` canonical compressed format).
 pub const BN254_G1_COMPRESSED_BYTES: usize = 32;
 pub const BN254_G2_COMPRESSED_BYTES: usize = 64;
 pub const BN254_GT_COMPRESSED_BYTES: usize = 384;
-/// Fixed framing header: magic (4) + version (2) + params_hash (32) + seed (32) + cm (32) = 102 bytes.
+/// Compressed BW6-761 group element sizes in bytes (`ark-serialize` canonical compressed format).
+pub const BW6_761_G1_COMPRESSED_BYTES: usize = 96;
+pub const BW6_761_G2_COMPRESSED_BYTES: usize = 96;
+pub const BW6_761_GT_COMPRESSED_BYTES: usize = 576;
+/// Fixed framing header (v1): magic (4) + version (2) + params_hash (32) + seed (32) + cm (32) = 102 bytes.
 pub const WIRE_HEADER_BYTES: usize = 4 + 2 + 32 + 32 + 32;
+/// Fixed framing header (v2): magic (4) + version (2) + curve_id (1) + params_hash_v2 (32) + seed (32) + cm (32) = 103 bytes.
+pub const WIRE_HEADER_BYTES_V2: usize = 4 + 2 + 1 + 32 + 32 + 32;
 /// Cap upfront Vec reservations on untrusted wire reads before reading elements from `r`.
 const INITIAL_WIRE_VEC_CAP: usize = 4096;
 
@@ -68,6 +84,44 @@ pub fn params_fingerprint(params: &Params) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Deterministic 256-bit fingerprint for `ZCPX` v2 incorporating `CurveId`, `label_bits`,
+/// `name_bits`, `seed_bits`, `message_bits`, and `t_bound`.
+pub fn params_fingerprint_v2(params: &Params, curve_id: CurveId) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"zcash-praxis/params/v2");
+    h.update(&[curve_id.as_u8()]);
+    for v in [
+        params.n_vars as u64,
+        params.gates_max as u64,
+        params.products_max as u64,
+        params.u as u64,
+        params.d_deg as u64,
+        params.mq as u64,
+        params.wr as u64,
+        params.e1 as u64,
+        params.e1p as u64,
+        params.n as u64,
+        params.m as u64,
+        params.c0,
+        params.ring_d as u64,
+        params.reserved as u64,
+        params.rows as u64,
+        params.cols as u64,
+        params.k1 as u64,
+        params.k2 as u64,
+        params.seed_bits as u64,
+        params.message_bits as u64,
+        params.label_bits as u64,
+        params.name_bits as u64,
+        params.g,
+    ] {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&params.t_bound.to_le_bytes());
+    h.update(params.beta_dec.as_bytes());
+    *h.finalize().as_bytes()
+}
+
 /// Exact serialized byte size of a compressed BN254 ciphertext for `params`,
 /// following `Praxis.g1Order` and `Praxis.g2Order` (`Praxis/Published.lean`).
 pub const fn wire_byte_len(params: &Params) -> usize {
@@ -75,6 +129,14 @@ pub const fn wire_byte_len(params: &Params) -> usize {
         + count_g1(params) * BN254_G1_COMPRESSED_BYTES
         + count_g2(params) * BN254_G2_COMPRESSED_BYTES
         + BN254_GT_COMPRESSED_BYTES
+}
+
+/// Exact serialized byte size of a compressed `ZCPX` v2 ciphertext for `params` and `curve_id`.
+pub const fn wire_byte_len_v2(params: &Params, curve_id: CurveId) -> usize {
+    WIRE_HEADER_BYTES_V2
+        + count_g1(params) * curve_id.g1_compressed_bytes()
+        + count_g2(params) * curve_id.g2_compressed_bytes()
+        + curve_id.gt_compressed_bytes()
 }
 
 fn write_g1<W: Write>(w: &mut W, pt: &G1Projective) -> Result<()> {
@@ -741,18 +803,22 @@ fn msm_g2(pts: &[G2Affine], scalars: &[Fr]) -> G2Projective {
     G2Projective::msm_unchecked(pts, scalars)
 }
 
-struct G2SubgroupChecker {
-    acc: G2Projective,
-    pts_buf: Vec<G2Affine>,
-    bigints_buf: Vec<BigInt<4>>,
+struct SubgroupChecker<P: SWCurveConfig> {
+    acc: Projective<P>,
+    pts_buf: Vec<Affine<P>>,
+    bigints_buf: Vec<<P::ScalarField as PrimeField>::BigInt>,
+    chunk_pts: usize,
+    label: &'static str,
 }
 
-impl G2SubgroupChecker {
-    fn new() -> Self {
+impl<P: SWCurveConfig> SubgroupChecker<P> {
+    fn with_chunk_and_label(chunk_pts: usize, label: &'static str) -> Self {
         Self {
-            acc: G2Projective::zero(),
-            pts_buf: Vec::with_capacity(DEC_G2_CHUNK_PTS),
-            bigints_buf: Vec::with_capacity(DEC_G2_CHUNK_PTS),
+            acc: Projective::<P>::zero(),
+            pts_buf: Vec::with_capacity(chunk_pts),
+            bigints_buf: Vec::with_capacity(chunk_pts),
+            chunk_pts,
+            label,
         }
     }
 
@@ -770,27 +836,30 @@ impl G2SubgroupChecker {
                     break v;
                 }
             };
-            self.bigints_buf
-                .push(BigInt::new([r as u64, (r >> 64) as u64, 0, 0]));
+            let mut bi = <P::ScalarField as PrimeField>::BigInt::default();
+            let limbs = bi.as_mut();
+            limbs[0] = r as u64;
+            limbs[1] = (r >> 64) as u64;
+            self.bigints_buf.push(bi);
         }
         if self.pts_buf.len() <= 4 {
-            for (&pt, bi) in self.pts_buf.iter().zip(self.bigints_buf.iter()) {
-                self.acc += pt.mul_bigint(bi.0);
+            for (pt, bi) in self.pts_buf.iter().zip(self.bigints_buf.iter()) {
+                self.acc += pt.mul_bigint(*bi);
             }
         } else {
-            self.acc += G2Projective::msm_bigint(&self.pts_buf, &self.bigints_buf);
+            self.acc += Projective::<P>::msm_bigint(&self.pts_buf, &self.bigints_buf);
         }
         self.pts_buf.clear();
     }
 
-    fn record_slice(&mut self, pts: &[G2Affine]) {
+    fn record_slice(&mut self, pts: &[Affine<P>]) {
         let mut slice = pts;
         while !slice.is_empty() {
-            let avail = DEC_G2_CHUNK_PTS - self.pts_buf.len();
+            let avail = self.chunk_pts - self.pts_buf.len();
             let take = avail.min(slice.len());
             self.pts_buf.extend_from_slice(&slice[..take]);
             slice = &slice[take..];
-            if self.pts_buf.len() == DEC_G2_CHUNK_PTS {
+            if self.pts_buf.len() == self.chunk_pts {
                 self.flush();
             }
         }
@@ -800,11 +869,194 @@ impl G2SubgroupChecker {
         self.flush();
         let aff = self.acc.into_affine();
         if !aff.is_in_correct_subgroup_assuming_on_curve() {
-            return Err(PraxisError::DecryptionError(
-                "G2 subgroup check failed".into(),
-            ));
+            return Err(PraxisError::DecryptionError(format!(
+                "{} subgroup check failed",
+                self.label
+            )));
         }
-        self.acc = G2Projective::zero();
+        self.acc = Projective::<P>::zero();
+        Ok(())
+    }
+}
+
+type G2SubgroupChecker = SubgroupChecker<ark_bn254::g2::Config>;
+
+impl G2SubgroupChecker {
+    fn new() -> Self {
+        Self::with_chunk_and_label(DEC_G2_CHUNK_PTS, "G2")
+    }
+}
+
+const BW6_SUBGROUP_TRIALS: usize = 128;
+const BW6_SUBGROUP_PAR_BLOCKS: usize = 16;
+
+/// Batched streaming subgroup checker using 128 independent binary subset-sum
+/// accumulators (`w = 5` Four-Russians batching) so that ANY active-slot wrong-subgroup
+/// component of prime order `ell | h` (including `2`, `3`, `13`, `127`, and larger cofactor
+/// primes, as well as cancelling pairs `(P0 + T, P1 - T)`) is caught with soundness error
+/// `<= 2^{-128}`.
+struct Bw6SubgroupChecker<P: SWCurveConfig> {
+    accs: Vec<Projective<P>>,
+    pts_buf: Vec<Affine<P>>,
+    masks_buf: Vec<u128>,
+    table_proj: Vec<Projective<P>>,
+    chunk_pts: usize,
+    label: &'static str,
+}
+
+impl<P: SWCurveConfig> Bw6SubgroupChecker<P>
+where
+    Projective<P>: Send + Sync,
+    Affine<P>: Send + Sync,
+{
+    fn with_chunk_and_label(chunk_pts: usize, label: &'static str) -> Self {
+        Self {
+            accs: vec![Projective::<P>::zero(); BW6_SUBGROUP_TRIALS],
+            pts_buf: Vec::with_capacity(chunk_pts),
+            masks_buf: Vec::with_capacity(chunk_pts),
+            table_proj: Vec::new(),
+            chunk_pts,
+            label,
+        }
+    }
+
+    fn flush(&mut self) {
+        let len = self.pts_buf.len();
+        if len == 0 {
+            return;
+        }
+        let mut rng = rand::thread_rng();
+        self.masks_buf.clear();
+        self.masks_buf.reserve(len);
+        for _ in 0..len {
+            self.masks_buf.push(rng.r#gen::<u128>());
+        }
+
+        let n_blocks = len / 5;
+        if n_blocks > 0 {
+            let table_len = n_blocks * 32;
+            self.table_proj.resize(table_len, Projective::<P>::zero());
+            let pts_buf = &self.pts_buf;
+            let fill_block = |(b, tbl): (usize, &mut [Projective<P>])| {
+                let p0 = pts_buf[5 * b];
+                let p1 = pts_buf[5 * b + 1];
+                let p2 = pts_buf[5 * b + 2];
+                let p3 = pts_buf[5 * b + 3];
+                let p4 = pts_buf[5 * b + 4];
+                tbl[0] = Projective::<P>::zero();
+                tbl[1] = p0.into();
+                tbl[2] = p1.into();
+                let mut t3 = tbl[1];
+                t3 += &p1;
+                tbl[3] = t3;
+                tbl[4] = p2.into();
+                for k in 1..4 {
+                    let mut v = tbl[k];
+                    v += &p2;
+                    tbl[4 + k] = v;
+                }
+                tbl[8] = p3.into();
+                for k in 1..8 {
+                    let mut v = tbl[k];
+                    v += &p3;
+                    tbl[8 + k] = v;
+                }
+                tbl[16] = p4.into();
+                for k in 1..16 {
+                    let mut v = tbl[k];
+                    v += &p4;
+                    tbl[16 + k] = v;
+                }
+            };
+            if n_blocks >= BW6_SUBGROUP_PAR_BLOCKS {
+                self.table_proj
+                    .par_chunks_exact_mut(32)
+                    .enumerate()
+                    .for_each(fill_block);
+            } else {
+                self.table_proj
+                    .chunks_exact_mut(32)
+                    .enumerate()
+                    .for_each(fill_block);
+            }
+
+            let table_aff = if n_blocks >= BW6_SUBGROUP_PAR_BLOCKS {
+                let mut aff = vec![Affine::<P>::zero(); table_len];
+                aff.par_chunks_mut(256 * 32)
+                    .zip(self.table_proj.par_chunks(256 * 32))
+                    .for_each(|(dst, src)| {
+                        let norm = Projective::<P>::normalize_batch(src);
+                        dst.copy_from_slice(&norm);
+                    });
+                aff
+            } else {
+                Projective::<P>::normalize_batch(&self.table_proj)
+            };
+
+            let masks_blocks = &self.masks_buf[..n_blocks * 5];
+            let update_acc = |(bit, acc): (usize, &mut Projective<P>)| {
+                let mut local = *acc;
+                for (b, m) in masks_blocks.chunks_exact(5).enumerate() {
+                    let idx = (((m[0] >> bit) & 1)
+                        | (((m[1] >> bit) & 1) << 1)
+                        | (((m[2] >> bit) & 1) << 2)
+                        | (((m[3] >> bit) & 1) << 3)
+                        | (((m[4] >> bit) & 1) << 4)) as usize;
+                    if idx != 0 {
+                        local += &table_aff[b * 32 + idx];
+                    }
+                }
+                *acc = local;
+            };
+            if n_blocks >= BW6_SUBGROUP_PAR_BLOCKS {
+                self.accs.par_iter_mut().enumerate().for_each(update_acc);
+            } else {
+                self.accs.iter_mut().enumerate().for_each(update_acc);
+            }
+        }
+
+        for (&pt, &mask) in self.pts_buf[n_blocks * 5..]
+            .iter()
+            .zip(self.masks_buf[n_blocks * 5..].iter())
+        {
+            for (bit, acc) in self.accs.iter_mut().enumerate() {
+                if (mask >> bit) & 1 != 0 {
+                    *acc += &pt;
+                }
+            }
+        }
+
+        self.pts_buf.clear();
+    }
+
+    fn record_slice(&mut self, pts: &[Affine<P>]) {
+        let mut slice = pts;
+        while !slice.is_empty() {
+            let avail = self.chunk_pts - self.pts_buf.len();
+            let take = avail.min(slice.len());
+            self.pts_buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if self.pts_buf.len() == self.chunk_pts {
+                self.flush();
+            }
+        }
+    }
+
+    fn verify_and_reset(&mut self) -> Result<()> {
+        self.flush();
+        let affs = Projective::<P>::normalize_batch(&self.accs);
+        let ok = affs
+            .par_iter()
+            .all(|aff| aff.is_in_correct_subgroup_assuming_on_curve());
+        for acc in &mut self.accs {
+            *acc = Projective::<P>::zero();
+        }
+        if !ok {
+            return Err(PraxisError::DecryptionError(format!(
+                "{} subgroup check failed",
+                self.label
+            )));
+        }
         Ok(())
     }
 }
@@ -1055,7 +1307,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
         .try_into()
         .expect("eval_lam_batch returns 3 vectors");
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
-    let r_field = coins.search.r_field(p);
+    let r_field: Vec<Fr> = coins.search.r_field(p);
 
     let legs = leg_list(p);
     let cells = cell_list(p);
@@ -1726,6 +1978,1800 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     Ok(Some(kdf.mask_msg::<Bn254Groups>(&key_gt, &cm)))
 }
 
+fn write_header_v2<W: Write>(
+    w: &mut W,
+    params: &Params,
+    curve_id: CurveId,
+    header: &Header,
+) -> Result<()> {
+    let io_err = |e: std::io::Error| PraxisError::EncryptionError(format!("write failed: {e}"));
+    w.write_all(&WIRE_MAGIC).map_err(io_err)?;
+    w.write_all(&WIRE_VERSION_V2.to_le_bytes())
+        .map_err(io_err)?;
+    w.write_all(&[curve_id.as_u8()]).map_err(io_err)?;
+    w.write_all(&params_fingerprint_v2(params, curve_id))
+        .map_err(io_err)?;
+    w.write_all(&header.seed).map_err(io_err)?;
+    w.write_all(&header.cm).map_err(io_err)?;
+    Ok(())
+}
+
+fn read_header_v2<R: Read>(r: &mut R, params: &Params, expected_curve: CurveId) -> Result<Header> {
+    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
+
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(io_err)?;
+    if magic != WIRE_MAGIC {
+        return Err(PraxisError::DecryptionError(
+            "invalid ciphertext magic".into(),
+        ));
+    }
+
+    let mut ver_bytes = [0u8; 2];
+    r.read_exact(&mut ver_bytes).map_err(io_err)?;
+    let ver = u16::from_le_bytes(ver_bytes);
+    if ver != WIRE_VERSION_V2 {
+        return Err(PraxisError::DecryptionError(format!(
+            "unsupported wire version {ver}"
+        )));
+    }
+
+    let mut curve_byte = [0u8; 1];
+    r.read_exact(&mut curve_byte).map_err(io_err)?;
+    let curve_id = CurveId::from_u8(curve_byte[0]).map_err(|_| {
+        PraxisError::DecryptionError(format!("unsupported curve id {}", curve_byte[0]))
+    })?;
+    if curve_id != expected_curve {
+        return Err(PraxisError::DecryptionError(format!(
+            "ciphertext curve id {:?} does not match expected {:?}",
+            curve_id, expected_curve
+        )));
+    }
+
+    let mut fp = [0u8; 32];
+    r.read_exact(&mut fp).map_err(io_err)?;
+    if fp != params_fingerprint_v2(params, expected_curve) {
+        return Err(PraxisError::DecryptionError(
+            "ciphertext Params fingerprint mismatch".into(),
+        ));
+    }
+
+    let mut seed = [0u8; 32];
+    let mut cm = [0u8; 32];
+    r.read_exact(&mut seed).map_err(io_err)?;
+    r.read_exact(&mut cm).map_err(io_err)?;
+    Ok(Header { seed, cm })
+}
+
+/// Stream a BN254 Praxis ciphertext in `ZCPX` v2 format (`CurveId::Bn254`).
+pub fn write_ciphertext_bn254_v2<W: Write>(
+    w: &mut W,
+    params: &Params,
+    ct: &Ciphertext<Bn254Groups>,
+) -> Result<()> {
+    params.validate_bn254()?;
+    if !ct.check_counts(params) {
+        return Err(PraxisError::EncryptionError(
+            "ciphertext element counts do not match Params".into(),
+        ));
+    }
+    write_header_v2(w, params, CurveId::Bn254, &ct.header)?;
+
+    for row in &ct.l1 {
+        for pt in row {
+            write_g1(w, pt)?;
+        }
+    }
+    for row in &ct.l2 {
+        for pt in row {
+            write_g1(w, pt)?;
+        }
+    }
+    for pt in &ct.tot_l1 {
+        write_g1(w, pt)?;
+    }
+    for pt in &ct.tot_l2 {
+        write_g1(w, pt)?;
+    }
+    for pt in &ct.qp {
+        write_g1(w, pt)?;
+    }
+    for pt in ct.rp.iter().flatten() {
+        write_g1(w, pt)?;
+    }
+    for pt in &ct.gy {
+        write_g1(w, pt)?;
+    }
+
+    write_sector_g2(w, &ct.g2_plain)?;
+    write_sector_g2(w, &ct.g2_alpha)?;
+
+    ct.gt
+        .0
+        .serialize_compressed(w)
+        .map_err(|e| PraxisError::EncryptionError(format!("GT serialize failed: {e}")))?;
+
+    Ok(())
+}
+
+/// Read a BN254 Praxis ciphertext in `ZCPX` v2 format (`CurveId::Bn254`).
+pub fn read_ciphertext_bn254_v2<R: Read>(
+    r: &mut R,
+    params: &Params,
+) -> Result<Ciphertext<Bn254Groups>> {
+    params.validate_bn254()?;
+    let header = read_header_v2(r, params, CurveId::Bn254)?;
+
+    let n_cols = params.n_vars + 1;
+    let mut l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        let mut row = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
+        for _ in 0..n_cols {
+            row.push(read_g1(r)?);
+        }
+        l1.push(row);
+    }
+    let mut l2 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        let mut row = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
+        for _ in 0..n_cols {
+            row.push(read_g1(r)?);
+        }
+        l2.push(row);
+    }
+    let mut tot_l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        tot_l1.push(read_g1(r)?);
+    }
+    let mut tot_l2 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        tot_l2.push(read_g1(r)?);
+    }
+    let mut qp = Vec::with_capacity(params.e1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.e1 {
+        qp.push(read_g1(r)?);
+    }
+    let rp_len = params.u.saturating_mul(params.e1p);
+    let mut rp = Vec::with_capacity(rp_len.min(INITIAL_WIRE_VEC_CAP));
+    for s in 0..rp_len {
+        if s % params.u == 0 {
+            rp.push(None);
+        } else {
+            rp.push(Some(read_g1(r)?));
+        }
+    }
+    let mut gy = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..n_cols {
+        gy.push(read_g1(r)?);
+    }
+
+    let g2_plain = read_sector_g2(r, params)?;
+    let g2_alpha = read_sector_g2(r, params)?;
+
+    let gt_fq12 = <ark_bn254::Fq12 as CanonicalDeserialize>::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
+    if gt_fq12.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+    let gt = PairingOutput::<Bn254>(gt_fq12);
+
+    Ok(Ciphertext {
+        l1,
+        l2,
+        tot_l1,
+        tot_l2,
+        qp,
+        rp,
+        gy,
+        g2_plain,
+        g2_alpha,
+        gt,
+        header,
+    })
+}
+
+const BW6_G1_ENC_CHUNK_ELEMS: usize = 32_768; // 3 MiB serialized G1 wire chunk
+const BW6_G2_ENC_CHUNK_ELEMS: usize = 32_768; // 3 MiB serialized G2 wire chunk
+
+#[inline]
+fn validate_bw6_g1_affine(aff: Bw6G1Affine) -> Result<Bw6G1Affine> {
+    if !aff.is_on_curve() {
+        return Err(PraxisError::DecryptionError(
+            "BW6-761 G1 point is not on curve".into(),
+        ));
+    }
+    // Fast-path O(1) rejection for pure 2-torsion points `(x, 0)` (note: mixed 2-torsion
+    // points `P + T2` have `y != 0` and are caught with `<= 2^{-128}` soundness error by
+    // `Bw6SubgroupChecker`'s 128 independent binary subset-sum accumulators).
+    if !aff.is_zero() && aff.y.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "BW6-761 G1 2-torsion point is not in subgroup".into(),
+        ));
+    }
+    Ok(aff)
+}
+
+#[inline]
+fn validate_bw6_g2_affine(aff: Bw6G2Affine) -> Result<Bw6G2Affine> {
+    if !aff.is_on_curve() {
+        return Err(PraxisError::DecryptionError(
+            "BW6-761 G2 point is not on curve".into(),
+        ));
+    }
+    if !aff.is_zero() && aff.y.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "BW6-761 G2 2-torsion point is not in subgroup".into(),
+        ));
+    }
+    Ok(aff)
+}
+
+fn write_g1_bw6<W: Write>(w: &mut W, pt: &Bw6G1Projective) -> Result<()> {
+    pt.into_affine()
+        .serialize_compressed(w)
+        .map_err(|e| PraxisError::EncryptionError(format!("BW6-761 G1 serialize failed: {e}")))
+}
+
+fn read_g1_bw6<R: Read>(r: &mut R) -> Result<Bw6G1Projective> {
+    let aff = Bw6G1Affine::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}")))?;
+    Ok(aff.into())
+}
+
+fn write_g2_bw6<W: Write>(w: &mut W, pt: &Bw6G2Projective) -> Result<()> {
+    pt.into_affine()
+        .serialize_compressed(w)
+        .map_err(|e| PraxisError::EncryptionError(format!("BW6-761 G2 serialize failed: {e}")))
+}
+
+fn read_g2_bw6<R: Read>(r: &mut R) -> Result<Bw6G2Projective> {
+    let aff = Bw6G2Affine::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}")))?;
+    Ok(aff.into())
+}
+
+fn write_sector_g2_bw6<W: Write>(w: &mut W, sec: &SectorG2<Bw6G2Projective>) -> Result<()> {
+    for row in &sec.r1 {
+        for pt in row {
+            write_g2_bw6(w, pt)?;
+        }
+    }
+    for row in &sec.r2 {
+        for pt in row {
+            write_g2_bw6(w, pt)?;
+        }
+    }
+    for pt in &sec.tot_r1 {
+        write_g2_bw6(w, pt)?;
+    }
+    for pt in &sec.tot_r2 {
+        write_g2_bw6(w, pt)?;
+    }
+    for row in &sec.qb {
+        for pt in row {
+            write_g2_bw6(w, pt)?;
+        }
+    }
+    for row in &sec.rb {
+        for pt in row {
+            write_g2_bw6(w, pt)?;
+        }
+    }
+    for pt in &sec.sc {
+        write_g2_bw6(w, pt)?;
+    }
+    for row in &sec.gb {
+        for pt in row {
+            write_g2_bw6(w, pt)?;
+        }
+    }
+    for row in &sec.gm {
+        for pt in row {
+            write_g2_bw6(w, pt)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_sector_g2_bw6<R: Read>(r: &mut R, params: &Params) -> Result<SectorG2<Bw6G2Projective>> {
+    let n_legs = leg_list(params).len();
+    let n_cells = cell_list(params).len();
+    let n_cols = params.n_vars + 1;
+
+    let mut read_vec = |len: usize| -> Result<Vec<Bw6G2Projective>> {
+        let mut out = Vec::with_capacity(len.min(INITIAL_WIRE_VEC_CAP));
+        for _ in 0..len {
+            out.push(read_g2_bw6(r)?);
+        }
+        Ok(out)
+    };
+
+    let mut r1 = Vec::with_capacity(n_legs.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..n_legs {
+        r1.push(read_vec(n_cols)?);
+    }
+    let mut r2 = Vec::with_capacity(n_legs.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..n_legs {
+        r2.push(read_vec(n_cols)?);
+    }
+    let tot_r1 = read_vec(n_legs)?;
+    let tot_r2 = read_vec(n_legs)?;
+
+    let mut qb = Vec::with_capacity(n_cells.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..n_cells {
+        qb.push(read_vec(params.mq)?);
+    }
+    let mut rb = Vec::with_capacity(n_cells.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..n_cells {
+        rb.push(read_vec(params.wr)?);
+    }
+    let sc = read_vec(n_legs)?;
+
+    let mut gb_vec = Vec::with_capacity(5);
+    for _ in 0..5 {
+        gb_vec.push(read_vec(2 * params.n - 1)?);
+    }
+    let gb: [Vec<Bw6G2Projective>; 5] = gb_vec.try_into().unwrap();
+
+    let mut gm_vec = Vec::with_capacity(3);
+    for _ in 0..3 {
+        gm_vec.push(read_vec(params.n - 1)?);
+    }
+    let gm: [Vec<Bw6G2Projective>; 3] = gm_vec.try_into().unwrap();
+
+    Ok(SectorG2 {
+        r1,
+        r2,
+        tot_r1,
+        tot_r2,
+        qb,
+        rb,
+        sc,
+        gb,
+        gm,
+    })
+}
+
+/// Stream a BW6-761 Praxis ciphertext to any `Write` sink in canonical `ZCPX` v2 format.
+pub fn write_ciphertext_bw6_761<W: Write>(
+    w: &mut W,
+    params: &Params,
+    ct: &Ciphertext<Bw6761Groups>,
+) -> Result<()> {
+    params.validate_bw6_761()?;
+    if params.curve_id()? != CurveId::Bw6761 {
+        return Err(PraxisError::InvalidParams(
+            "Params.curve_id must be Bw6761".into(),
+        ));
+    }
+    if !ct.check_counts(params) {
+        return Err(PraxisError::EncryptionError(
+            "ciphertext element counts do not match Params".into(),
+        ));
+    }
+
+    write_header_v2(w, params, CurveId::Bw6761, &ct.header)?;
+
+    for row in &ct.l1 {
+        for pt in row {
+            write_g1_bw6(w, pt)?;
+        }
+    }
+    for row in &ct.l2 {
+        for pt in row {
+            write_g1_bw6(w, pt)?;
+        }
+    }
+    for pt in &ct.tot_l1 {
+        write_g1_bw6(w, pt)?;
+    }
+    for pt in &ct.tot_l2 {
+        write_g1_bw6(w, pt)?;
+    }
+    for pt in &ct.qp {
+        write_g1_bw6(w, pt)?;
+    }
+    for pt in ct.rp.iter().flatten() {
+        write_g1_bw6(w, pt)?;
+    }
+    for pt in &ct.gy {
+        write_g1_bw6(w, pt)?;
+    }
+
+    write_sector_g2_bw6(w, &ct.g2_plain)?;
+    write_sector_g2_bw6(w, &ct.g2_alpha)?;
+
+    ct.gt
+        .0
+        .serialize_compressed(w)
+        .map_err(|e| PraxisError::EncryptionError(format!("GT serialize failed: {e}")))?;
+
+    Ok(())
+}
+
+/// Read a BW6-761 Praxis ciphertext from any `Read` source in `ZCPX` v2 format,
+/// validating magic, version, `CurveId`, parameter fingerprint, and exact per-point
+/// on-curve and prime-order subgroup membership on EVERY `G1` and `G2` element in
+/// the stream (`Validate::Yes`), plus non-zero `GT`.
+///
+/// Unlike [`decrypt_streaming_bw6_761`], which skips unconsumed slots (`skip_exact`)
+/// for constant-RAM streaming, this buffered reader validates every group element
+/// in the ciphertext.
+pub fn read_ciphertext_bw6_761<R: Read>(
+    r: &mut R,
+    params: &Params,
+) -> Result<Ciphertext<Bw6761Groups>> {
+    params.validate_bw6_761()?;
+    if params.curve_id()? != CurveId::Bw6761 {
+        return Err(PraxisError::InvalidParams(
+            "Params.curve_id must be Bw6761".into(),
+        ));
+    }
+    let header = read_header_v2(r, params, CurveId::Bw6761)?;
+
+    let n_cols = params.n_vars + 1;
+    let mut l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        let mut row = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
+        for _ in 0..n_cols {
+            row.push(read_g1_bw6(r)?);
+        }
+        l1.push(row);
+    }
+    let mut l2 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        let mut row = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
+        for _ in 0..n_cols {
+            row.push(read_g1_bw6(r)?);
+        }
+        l2.push(row);
+    }
+    let mut tot_l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        tot_l1.push(read_g1_bw6(r)?);
+    }
+    let mut tot_l2 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.k1 {
+        tot_l2.push(read_g1_bw6(r)?);
+    }
+    let mut qp = Vec::with_capacity(params.e1.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..params.e1 {
+        qp.push(read_g1_bw6(r)?);
+    }
+    let rp_len = params.u.saturating_mul(params.e1p);
+    let mut rp = Vec::with_capacity(rp_len.min(INITIAL_WIRE_VEC_CAP));
+    for s in 0..rp_len {
+        if s % params.u == 0 {
+            rp.push(None);
+        } else {
+            rp.push(Some(read_g1_bw6(r)?));
+        }
+    }
+    let mut gy = Vec::with_capacity(n_cols.min(INITIAL_WIRE_VEC_CAP));
+    for _ in 0..n_cols {
+        gy.push(read_g1_bw6(r)?);
+    }
+
+    let g2_plain = read_sector_g2_bw6(r, params)?;
+    let g2_alpha = read_sector_g2_bw6(r, params)?;
+
+    let gt_fq6 = <ark_bw6_761::Fq6 as CanonicalDeserialize>::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
+    if gt_fq6.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+    let gt = PairingOutput::<BW6_761>(gt_fq6);
+
+    Ok(Ciphertext {
+        l1,
+        l2,
+        tot_l1,
+        tot_l2,
+        qp,
+        rp,
+        gy,
+        g2_plain,
+        g2_alpha,
+        gt,
+        header,
+    })
+}
+
+struct Bw6G1BatchWriter<'a, W: Write> {
+    w: &'a mut W,
+    exps: Vec<Bw6Fr>,
+    proj: Vec<Bw6G1Projective>,
+    z: Vec<Bw6Fq>,
+    out: Vec<u8>,
+}
+
+impl<'a, W: Write> Bw6G1BatchWriter<'a, W> {
+    fn new(w: &'a mut W) -> Self {
+        Self {
+            w,
+            exps: Vec::new(),
+            proj: Vec::new(),
+            z: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.exps.is_empty() {
+            return Ok(());
+        }
+        Bw6761Groups::batch_enc1_compressed_into(
+            &self.exps,
+            &mut self.proj,
+            &mut self.z,
+            &mut self.out,
+        )
+        .map_err(|e| PraxisError::EncryptionError(format!("BW6-761 G1 serialize failed: {e}")))?;
+        self.w
+            .write_all(&self.out)
+            .map_err(|e| PraxisError::EncryptionError(format!("BW6-761 G1 write failed: {e}")))?;
+        self.exps.clear();
+        Ok(())
+    }
+
+    fn push(&mut self, exp: Bw6Fr) -> Result<()> {
+        self.exps.push(exp);
+        if self.exps.len() == BW6_G1_ENC_CHUNK_ELEMS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn extend_from_slice(&mut self, mut slice: &[Bw6Fr]) -> Result<()> {
+        while !slice.is_empty() {
+            let avail = BW6_G1_ENC_CHUNK_ELEMS - self.exps.len();
+            let take = avail.min(slice.len());
+            self.exps.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if self.exps.len() == BW6_G1_ENC_CHUNK_ELEMS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_scaled(&mut self, scale: Bw6Fr, mut base: &[Bw6Fr]) -> Result<()> {
+        while !base.is_empty() {
+            let avail = BW6_G1_ENC_CHUNK_ELEMS - self.exps.len();
+            let take = avail.min(base.len());
+            let chunk = &base[..take];
+            let start = self.exps.len();
+            self.exps.resize(start + take, Bw6Fr::zero());
+            if take >= PAR_FILL_THRESHOLD {
+                self.exps[start..]
+                    .par_iter_mut()
+                    .zip(chunk.par_iter())
+                    .for_each(|(dst, &b)| *dst = scale * b);
+            } else {
+                for (dst, &b) in self.exps[start..].iter_mut().zip(chunk.iter()) {
+                    *dst = scale * b;
+                }
+            }
+            base = &base[take..];
+            if self.exps.len() == BW6_G1_ENC_CHUNK_ELEMS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Bw6G2BatchWriter<'a, W: Write> {
+    w: &'a mut W,
+    exps: Vec<Bw6Fr>,
+    proj: Vec<Bw6G2Projective>,
+    z: Vec<Bw6Fq>,
+    out: Vec<u8>,
+}
+
+impl<'a, W: Write> Bw6G2BatchWriter<'a, W> {
+    fn new(w: &'a mut W) -> Self {
+        Self {
+            w,
+            exps: Vec::new(),
+            proj: Vec::new(),
+            z: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.exps.is_empty() {
+            return Ok(());
+        }
+        Bw6761Groups::batch_enc2_compressed_into(
+            &self.exps,
+            &mut self.proj,
+            &mut self.z,
+            &mut self.out,
+        )
+        .map_err(|e| PraxisError::EncryptionError(format!("BW6-761 G2 serialize failed: {e}")))?;
+        self.w
+            .write_all(&self.out)
+            .map_err(|e| PraxisError::EncryptionError(format!("BW6-761 G2 write failed: {e}")))?;
+        self.exps.clear();
+        Ok(())
+    }
+
+    fn push(&mut self, exp: Bw6Fr) -> Result<()> {
+        self.exps.push(exp);
+        if self.exps.len() == BW6_G2_ENC_CHUNK_ELEMS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn extend_from_slice(&mut self, mut slice: &[Bw6Fr]) -> Result<()> {
+        while !slice.is_empty() {
+            let avail = BW6_G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let take = avail.min(slice.len());
+            self.exps.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if self.exps.len() == BW6_G2_ENC_CHUNK_ELEMS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_scaled(&mut self, scale: Bw6Fr, mut base: &[Bw6Fr]) -> Result<()> {
+        while !base.is_empty() {
+            let avail = BW6_G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let take = avail.min(base.len());
+            let chunk = &base[..take];
+            let start = self.exps.len();
+            self.exps.resize(start + take, Bw6Fr::zero());
+            if take >= PAR_FILL_THRESHOLD {
+                self.exps[start..]
+                    .par_iter_mut()
+                    .zip(chunk.par_iter())
+                    .for_each(|(dst, &b)| *dst = scale * b);
+            } else {
+                for (dst, &b) in self.exps[start..].iter_mut().zip(chunk.iter()) {
+                    *dst = scale * b;
+                }
+            }
+            base = &base[take..];
+            if self.exps.len() == BW6_G2_ENC_CHUNK_ELEMS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_r1_v_row(
+        &mut self,
+        s_a: Bw6Fr,
+        s_b: Bw6Fr,
+        s_m: Bw6Fr,
+        r_plus_a: &[Bw6Fr],
+        b_minus_y: &[Bw6Fr],
+        mask_v: &[Bw6Fr],
+    ) -> Result<()> {
+        let len = r_plus_a.len();
+        let mut offset = 0usize;
+        while offset < len {
+            let avail = BW6_G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let take = avail.min(len - offset);
+            let end = offset + take;
+            let start = self.exps.len();
+            self.exps.resize(start + take, Bw6Fr::zero());
+            if take >= PAR_FILL_THRESHOLD {
+                self.exps[start..]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(k, dst)| {
+                        let j = offset + k;
+                        *dst = s_a * r_plus_a[j] + s_b * b_minus_y[j] + s_m * mask_v[j];
+                    });
+            } else {
+                for (dst, j) in self.exps[start..].iter_mut().zip(offset..end) {
+                    *dst = s_a * r_plus_a[j] + s_b * b_minus_y[j] + s_m * mask_v[j];
+                }
+            }
+            offset = end;
+            if self.exps.len() == BW6_G2_ENC_CHUNK_ELEMS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_r1_eo_row(
+        &mut self,
+        s_a: Bw6Fr,
+        s_b: Bw6Fr,
+        s_m1: Bw6Fr,
+        s_m2: Bw6Fr,
+        r_plus_a: &[Bw6Fr],
+        b_minus_y: &[Bw6Fr],
+        mask_eo1: &[Bw6Fr],
+        mask_eo2: &[Bw6Fr],
+    ) -> Result<()> {
+        let len = r_plus_a.len();
+        let mut offset = 0usize;
+        while offset < len {
+            let avail = BW6_G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let take = avail.min(len - offset);
+            let end = offset + take;
+            let start = self.exps.len();
+            self.exps.resize(start + take, Bw6Fr::zero());
+            if take >= PAR_FILL_THRESHOLD {
+                self.exps[start..]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(k, dst)| {
+                        let j = offset + k;
+                        *dst = s_a * r_plus_a[j]
+                            + s_b * b_minus_y[j]
+                            + s_m1 * mask_eo1[j]
+                            + s_m2 * mask_eo2[j];
+                    });
+            } else {
+                for (dst, j) in self.exps[start..].iter_mut().zip(offset..end) {
+                    *dst = s_a * r_plus_a[j]
+                        + s_b * b_minus_y[j]
+                        + s_m1 * mask_eo1[j]
+                        + s_m2 * mask_eo2[j];
+                }
+            }
+            offset = end;
+            if self.exps.len() == BW6_G2_ENC_CHUNK_ELEMS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deser_g1_chunk_unchecked_bw6(raw: &[u8]) -> Result<Vec<Bw6G1Affine>> {
+    debug_assert_eq!(raw.len() % BW6_761_G1_COMPRESSED_BYTES, 0);
+    if raw.len() < PAR_FOLD_THRESHOLD * BW6_761_G1_COMPRESSED_BYTES {
+        return raw
+            .chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
+            .map(|slot| {
+                let aff = Bw6G1Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
+                    PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}"))
+                })?;
+                validate_bw6_g1_affine(aff)
+            })
+            .collect();
+    }
+    raw.par_chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
+        .map(|slot| {
+            let aff = Bw6G1Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
+                PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}"))
+            })?;
+            validate_bw6_g1_affine(aff)
+        })
+        .collect()
+}
+
+fn deser_g2_chunk_unchecked_bw6(raw: &[u8]) -> Result<Vec<Bw6G2Affine>> {
+    debug_assert_eq!(raw.len() % BW6_761_G2_COMPRESSED_BYTES, 0);
+    if raw.len() < PAR_FOLD_THRESHOLD * BW6_761_G2_COMPRESSED_BYTES {
+        return raw
+            .chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
+            .map(|slot| {
+                let aff = Bw6G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
+                    PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}"))
+                })?;
+                validate_bw6_g2_affine(aff)
+            })
+            .collect();
+    }
+    raw.par_chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
+        .map(|slot| {
+            let aff = Bw6G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
+                PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}"))
+            })?;
+            validate_bw6_g2_affine(aff)
+        })
+        .collect()
+}
+
+fn msm_g1_bw6(pts: &[Bw6G1Affine], scalars: &[Bw6Fr]) -> Bw6G1Projective {
+    debug_assert_eq!(pts.len(), scalars.len());
+    if pts.is_empty() {
+        return Bw6G1Projective::zero();
+    }
+    if pts.len() <= 4 {
+        let mut acc = Bw6G1Projective::zero();
+        for (&pt, &s) in pts.iter().zip(scalars.iter()) {
+            if !s.is_zero() {
+                if s.is_one() {
+                    acc += &pt;
+                } else {
+                    acc += Bw6G1Projective::from(pt) * s;
+                }
+            }
+        }
+        return acc;
+    }
+    Bw6G1Projective::msm_unchecked(pts, scalars)
+}
+
+fn msm_g2_bw6(pts: &[Bw6G2Affine], scalars: &[Bw6Fr]) -> Bw6G2Projective {
+    debug_assert_eq!(pts.len(), scalars.len());
+    if pts.is_empty() {
+        return Bw6G2Projective::zero();
+    }
+    if pts.len() <= 4 {
+        let mut acc = Bw6G2Projective::zero();
+        for (&pt, &s) in pts.iter().zip(scalars.iter()) {
+            if !s.is_zero() {
+                if s.is_one() {
+                    acc += &pt;
+                } else {
+                    acc += Bw6G2Projective::from(pt) * s;
+                }
+            }
+        }
+        return acc;
+    }
+    Bw6G2Projective::msm_unchecked(pts, scalars)
+}
+
+fn fold_g1_row_bw6_761<R: Read>(
+    r: &mut R,
+    x: &[Bw6Fr],
+    chunk_buf: &mut [u8],
+    decoded_affs: &mut Vec<Bw6G1Affine>,
+    decoded_scalars: &mut Vec<Bw6Fr>,
+    g1_checker: &mut Bw6SubgroupChecker<ark_bw6_761::g1::Config>,
+) -> Result<Bw6G1Projective> {
+    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
+    let n_cols = x.len();
+    let mut acc = Bw6G1Projective::zero();
+    let mut offset = 0usize;
+    while offset < n_cols {
+        let chunk_cols = (n_cols - offset).min(DEC_ROW_FOLD_CHUNK_PTS);
+        let byte_len = chunk_cols * BW6_761_G1_COMPRESSED_BYTES;
+        r.read_exact(&mut chunk_buf[..byte_len]).map_err(io_err)?;
+        let raw = &chunk_buf[..byte_len];
+        let x_slice = &x[offset..offset + chunk_cols];
+        decoded_affs.clear();
+        decoded_scalars.clear();
+        if chunk_cols < PAR_FOLD_THRESHOLD {
+            for (slot, &xi) in raw
+                .chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
+                .zip(x_slice.iter())
+            {
+                if !xi.is_zero() {
+                    let aff = Bw6G1Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
+                        PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}"))
+                    })?;
+                    let aff = validate_bw6_g1_affine(aff)?;
+                    decoded_affs.push(aff);
+                    decoded_scalars.push(xi);
+                }
+            }
+            g1_checker.record_slice(decoded_affs);
+            for (&aff, &xi) in decoded_affs.iter().zip(decoded_scalars.iter()) {
+                if xi.is_one() {
+                    acc += &aff;
+                } else {
+                    acc += Bw6G1Projective::from(aff) * xi;
+                }
+            }
+        } else {
+            let pairs: Vec<(Bw6G1Affine, Bw6Fr)> = raw
+                .par_chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
+                .zip(x_slice.par_iter())
+                .filter_map(|(slot, &xi)| {
+                    if xi.is_zero() {
+                        None
+                    } else {
+                        Some(
+                            Bw6G1Affine::deserialize_compressed_unchecked(slot)
+                                .map_err(|e| {
+                                    PraxisError::DecryptionError(format!(
+                                        "BW6-761 G1 deserialize failed: {e}"
+                                    ))
+                                })
+                                .and_then(validate_bw6_g1_affine)
+                                .map(|aff| (aff, xi)),
+                        )
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for &(aff, xi) in &pairs {
+                decoded_affs.push(aff);
+                decoded_scalars.push(xi);
+            }
+            g1_checker.record_slice(decoded_affs);
+            let chunk_acc = pairs
+                .par_iter()
+                .fold(Bw6G1Projective::zero, |mut a, &(aff, xi)| {
+                    if xi.is_one() {
+                        a += &aff;
+                    } else {
+                        a += Bw6G1Projective::from(aff) * xi;
+                    }
+                    a
+                })
+                .reduce(Bw6G1Projective::zero, |a, b| a + b);
+            acc += chunk_acc;
+        }
+        offset += chunk_cols;
+    }
+    Ok(acc)
+}
+
+fn fold_g2_row_bw6_761<R: Read>(
+    r: &mut R,
+    x: &[Bw6Fr],
+    chunk_buf: &mut [u8],
+    decoded_affs: &mut Vec<Bw6G2Affine>,
+    decoded_scalars: &mut Vec<Bw6Fr>,
+    g2_checker: &mut Bw6SubgroupChecker<ark_bw6_761::g2::Config>,
+) -> Result<Bw6G2Projective> {
+    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
+    let n_cols = x.len();
+    let mut acc = Bw6G2Projective::zero();
+    let mut offset = 0usize;
+    while offset < n_cols {
+        let chunk_cols = (n_cols - offset).min(DEC_ROW_FOLD_CHUNK_PTS);
+        let byte_len = chunk_cols * BW6_761_G2_COMPRESSED_BYTES;
+        r.read_exact(&mut chunk_buf[..byte_len]).map_err(io_err)?;
+        let raw = &chunk_buf[..byte_len];
+        let x_slice = &x[offset..offset + chunk_cols];
+        decoded_affs.clear();
+        decoded_scalars.clear();
+        if chunk_cols < PAR_FOLD_THRESHOLD {
+            for (slot, &xj) in raw
+                .chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
+                .zip(x_slice.iter())
+            {
+                if !xj.is_zero() {
+                    let aff = Bw6G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
+                        PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}"))
+                    })?;
+                    let aff = validate_bw6_g2_affine(aff)?;
+                    decoded_affs.push(aff);
+                    decoded_scalars.push(xj);
+                }
+            }
+            g2_checker.record_slice(decoded_affs);
+            for (&aff, &xj) in decoded_affs.iter().zip(decoded_scalars.iter()) {
+                if xj.is_one() {
+                    acc += &aff;
+                } else {
+                    acc += Bw6G2Projective::from(aff) * xj;
+                }
+            }
+        } else {
+            let pairs: Vec<(Bw6G2Affine, Bw6Fr)> = raw
+                .par_chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
+                .zip(x_slice.par_iter())
+                .filter_map(|(slot, &xj)| {
+                    if xj.is_zero() {
+                        None
+                    } else {
+                        Some(
+                            Bw6G2Affine::deserialize_compressed_unchecked(slot)
+                                .map_err(|e| {
+                                    PraxisError::DecryptionError(format!(
+                                        "BW6-761 G2 deserialize failed: {e}"
+                                    ))
+                                })
+                                .and_then(validate_bw6_g2_affine)
+                                .map(|aff| (aff, xj)),
+                        )
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for &(aff, xj) in &pairs {
+                decoded_affs.push(aff);
+                decoded_scalars.push(xj);
+            }
+            g2_checker.record_slice(decoded_affs);
+            let chunk_acc = pairs
+                .par_iter()
+                .fold(Bw6G2Projective::zero, |mut a, &(aff, xj)| {
+                    if xj.is_one() {
+                        a += &aff;
+                    } else {
+                        a += Bw6G2Projective::from(aff) * xj;
+                    }
+                    a
+                })
+                .reduce(Bw6G2Projective::zero, |a, b| a + b);
+            acc += chunk_acc;
+        }
+        offset += chunk_cols;
+    }
+    Ok(acc)
+}
+
+/// True streaming BW6-761 encryption directly to any `Write` sink using `SparsePublicParams<Bw6Fr>`,
+/// producing the exact byte-for-byte canonical `ZCPX` v2 stream without holding the full
+/// ciphertext in RAM or materializing dense QAP polynomials.
+pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: Kdf>(
+    w: &mut W,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    seed: Seed,
+    coins: &Coins<Bw6Fr>,
+) -> Result<Header> {
+    let p = &pp.params;
+    p.validate_bounds()?;
+    if p.curve_id()? != CurveId::Bw6761 {
+        return Err(PraxisError::InvalidParams(
+            "Params.curve_id must be Bw6761".into(),
+        ));
+    }
+    coins.check_valid_sparse(pp)?;
+    let n_cols = p.n_vars + 1;
+
+    let qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
+
+    let key_cell = Cell {
+        k1: 0,
+        leg: Leg {
+            kind: LegKind::E,
+            k2: 0,
+        },
+    };
+    let kappa = gamma_cell_raw(p, pp.beta, coins, key_cell) * qap_ev.l_rho_tau;
+    let gt = Bw6761Groups::enc_t(coins.s.alpha * kappa);
+    let key_gt = Bw6761Groups::enc_t(kappa);
+    let cm = kdf.mask_msg::<Bw6761Groups>(&key_gt, msg);
+    let header = Header { seed, cm };
+
+    write_header_v2(w, p, CurveId::Bw6761, &header)?;
+
+    // Stream G1 in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY
+    let mut g1_writer = Bw6G1BatchWriter::new(w);
+    let y_slice = &coins.y[..n_cols];
+    let sum_y: Bw6Fr = y_slice.iter().copied().sum();
+    let mut tot_l1_exps = Vec::with_capacity(p.k1);
+    for k1 in 0..p.k1 {
+        let pk1 = pi_at_raw(pp.beta, coins, k1);
+        tot_l1_exps.push(pk1 * sum_y);
+        g1_writer.push_scaled(pk1, y_slice)?;
+    }
+
+    let mut l2_base = vec![Bw6Fr::zero(); n_cols];
+    if n_cols >= PAR_FILL_THRESHOLD {
+        l2_base
+            .par_iter_mut()
+            .zip(y_slice.par_iter())
+            .zip(qap_ev.a_tau.par_iter())
+            .for_each(|((dst, &yi), &ai)| {
+                *dst = coins.s.om12 * yi + coins.s.om22 * ai;
+            });
+    } else {
+        for i in 0..n_cols {
+            l2_base[i] = coins.s.om12 * y_slice[i] + coins.s.om22 * qap_ev.a_tau[i];
+        }
+    }
+    let sum_l2_base: Bw6Fr = l2_base.iter().copied().sum();
+    let mut tot_l2_exps = Vec::with_capacity(p.k1);
+    for k1 in 0..p.k1 {
+        let pk1 = pi_at_raw(pp.beta, coins, k1);
+        tot_l2_exps.push(pk1 * sum_l2_base);
+        g1_writer.push_scaled(pk1, &l2_base)?;
+    }
+    drop(l2_base);
+
+    g1_writer.extend_from_slice(&tot_l1_exps)?;
+    g1_writer.extend_from_slice(&tot_l2_exps)?;
+
+    let mut tau_pow = Bw6Fr::one();
+    for _ in 0..p.e1 {
+        g1_writer.push(coins.s.zeta * tau_pow)?;
+        tau_pow *= coins.s.tau;
+    }
+
+    tau_pow = Bw6Fr::one();
+    for s in 0..(p.u * p.e1p) {
+        if s % p.u != 0 {
+            g1_writer.push(coins.s.zeta_p * tau_pow)?;
+        }
+        tau_pow *= coins.s.tau;
+    }
+
+    g1_writer.push_scaled(coins.s.zeta4, y_slice)?;
+    g1_writer.flush()?;
+    drop(g1_writer);
+
+    // Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
+    let u = coins.s.u;
+    let b_prime = -pp.beta;
+    let [lam_neg_u, lam_bprime_u, lam_betam1_u]: [Vec<Bw6Fr>; 3] = form_oracle
+        .eval_lam_batch(
+            p,
+            &seed,
+            &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u],
+        )
+        .try_into()
+        .expect("eval_lam_batch returns 3 vectors");
+    let eps_inv = coins.s.eps.inverse().expect("eps != 0");
+    let r_field: Vec<Bw6Fr> = coins.search.r_field(p);
+
+    let legs = leg_list(p);
+    let cells = cell_list(p);
+    let om22_inv = coins.s.om22.inverse().expect("om22 != 0");
+    let om12_div_om22 = coins.s.om12 * om22_inv;
+    let zeta_inv = coins.s.zeta.inverse().expect("zeta != 0");
+    let zeta_p_inv = coins.s.zeta_p.inverse().expect("zeta' != 0");
+    let zeta4_inv = coins.s.zeta4.inverse().expect("zeta4 != 0");
+    let kummer_at_u = u.pow([p.n as u64]) - p.c0_field::<Bw6Fr>();
+    let tau_e1 = coins.s.tau.pow([p.e1 as u64]);
+    let tau_u_e1p = coins.s.tau.pow([(p.u * p.e1p) as u64]);
+
+    let mut r_plus_a = vec![Bw6Fr::zero(); n_cols];
+    let mut b_minus_y = vec![Bw6Fr::zero(); n_cols];
+    let mut mask_v_base = vec![Bw6Fr::zero(); n_cols];
+    let mut mask_eo1 = vec![Bw6Fr::zero(); n_cols];
+    let mut mask_eo2 = vec![Bw6Fr::zero(); n_cols];
+    if n_cols >= PAR_FILL_THRESHOLD {
+        r_plus_a
+            .par_iter_mut()
+            .zip(r_field.par_iter())
+            .zip(qap_ev.a_tau.par_iter())
+            .for_each(|((dst, &r), &a)| *dst = r + a);
+        b_minus_y
+            .par_iter_mut()
+            .zip(qap_ev.b_tau.par_iter())
+            .zip(y_slice.par_iter())
+            .for_each(|((dst, &b), &y)| *dst = b - y);
+        mask_v_base
+            .par_iter_mut()
+            .zip(lam_bprime_u.par_iter())
+            .zip(lam_betam1_u.par_iter())
+            .for_each(|((dst, &lb), &lm)| *dst = coins.s.c3 * lb - coins.s.c1 * lm);
+        mask_eo1
+            .par_iter_mut()
+            .zip(lam_neg_u.par_iter())
+            .zip(lam_bprime_u.par_iter())
+            .for_each(|((dst, &ln), &lb)| *dst = coins.s.c1 * ln + coins.s.c2 * lb);
+        mask_eo2
+            .par_iter_mut()
+            .zip(lam_betam1_u.par_iter())
+            .zip(lam_neg_u.par_iter())
+            .for_each(|((dst, &lm), &ln)| *dst = coins.s.c2 * lm + coins.s.c3 * ln);
+    } else {
+        for j in 0..n_cols {
+            r_plus_a[j] = r_field[j] + qap_ev.a_tau[j];
+            b_minus_y[j] = qap_ev.b_tau[j] - y_slice[j];
+            mask_v_base[j] = coins.s.c3 * lam_bprime_u[j] - coins.s.c1 * lam_betam1_u[j];
+            mask_eo1[j] = coins.s.c1 * lam_neg_u[j] + coins.s.c2 * lam_bprime_u[j];
+            mask_eo2[j] = coins.s.c2 * lam_betam1_u[j] + coins.s.c3 * lam_neg_u[j];
+        }
+    }
+    let sum_r_plus_a: Bw6Fr = r_plus_a.iter().copied().sum();
+    let sum_b_minus_y: Bw6Fr = b_minus_y.iter().copied().sum();
+    let sum_mask_v: Bw6Fr = mask_v_base.iter().copied().sum();
+    let sum_mask_eo1: Bw6Fr = mask_eo1.iter().copied().sum();
+    let sum_mask_eo2: Bw6Fr = mask_eo2.iter().copied().sum();
+
+    let mut g2_writer = Bw6G2BatchWriter::new(w);
+    for sector_scale in [Bw6Fr::one(), coins.s.alpha] {
+        let mut tot_r1 = Vec::with_capacity(legs.len());
+        let mut tot_r2 = Vec::with_capacity(legs.len());
+        for &leg in &legs {
+            let lscale = leg_scale_raw(p, coins, leg);
+            let x_exp = leg.exp(p) as u64;
+            let ux = u.pow([x_exp]);
+            let bp_ux = (b_prime * u).pow([x_exp]);
+            let s_a = sector_scale * lscale;
+            let s_b = -(s_a * om12_div_om22);
+            let s_m1 = sector_scale * ux;
+            match leg.kind {
+                LegKind::V => {
+                    tot_r1.push(s_a * sum_r_plus_a + s_b * sum_b_minus_y + s_m1 * sum_mask_v);
+                    g2_writer.push_r1_v_row(s_a, s_b, s_m1, &r_plus_a, &b_minus_y, &mask_v_base)?;
+                }
+                LegKind::E | LegKind::O => {
+                    let s_m2 = -(sector_scale * eps_inv * bp_ux);
+                    tot_r1.push(
+                        s_a * sum_r_plus_a
+                            + s_b * sum_b_minus_y
+                            + s_m1 * sum_mask_eo1
+                            + s_m2 * sum_mask_eo2,
+                    );
+                    g2_writer.push_r1_eo_row(
+                        s_a, s_b, s_m1, s_m2, &r_plus_a, &b_minus_y, &mask_eo1, &mask_eo2,
+                    )?;
+                }
+            }
+        }
+        for &leg in &legs {
+            let lscale = leg_scale_raw(p, coins, leg);
+            let s_r2 = sector_scale * lscale * om22_inv;
+            tot_r2.push(s_r2 * sum_b_minus_y);
+            g2_writer.push_scaled(s_r2, &b_minus_y)?;
+        }
+        g2_writer.extend_from_slice(&tot_r1)?;
+        g2_writer.extend_from_slice(&tot_r2)?;
+
+        for &cell in &cells {
+            let g_cl = gamma_cell_raw(p, pp.beta, coins, cell);
+            let base = sector_scale * g_cl * qap_ev.z_cell(cell.is_key_cell()) * zeta_inv;
+            let mut t_pow = Bw6Fr::one();
+            for _ in 0..p.mq {
+                g2_writer.push(base * t_pow)?;
+                t_pow *= tau_e1;
+            }
+        }
+
+        for &cell in &cells {
+            let g_cl = gamma_cell_raw(p, pp.beta, coins, cell);
+            let base = sector_scale * g_cl * qap_ev.z0_tau * zeta_p_inv;
+            let mut t_pow = Bw6Fr::one();
+            for _ in 0..p.wr {
+                g2_writer.push(base * t_pow)?;
+                t_pow *= tau_u_e1p;
+            }
+        }
+
+        for &leg in &legs {
+            g2_writer.push(sector_scale * leg_scale_raw(p, coins, leg))?;
+        }
+
+        for cross in CrossIdx::ALL {
+            let base = sector_scale * coins.s.pi * cross_val(coins, cross) * zeta4_inv;
+            let mut u_pow = Bw6Fr::one();
+            for _ in 0..(2 * p.n - 1) {
+                g2_writer.push(base * u_pow)?;
+                u_pow *= u;
+            }
+        }
+
+        for tie in TieIdx::ALL {
+            let base = sector_scale * coins.s.pi * c_tie(coins, tie) * kummer_at_u * zeta4_inv;
+            let mut u_pow = Bw6Fr::one();
+            for _ in 0..(p.n - 1) {
+                g2_writer.push(base * u_pow)?;
+                u_pow *= u;
+            }
+        }
+    }
+    g2_writer.flush()?;
+    drop(g2_writer);
+
+    gt.0.serialize_compressed(w)
+        .map_err(|e| PraxisError::EncryptionError(format!("GT serialize failed: {e}")))?;
+
+    Ok(header)
+}
+
+/// Randomized streaming BW6-761 encryption directly to a `Write` sink in `ZCPX` v2 format.
+pub fn encrypt_streaming_bw6_761<W: Write, H: FormOracle<Bw6Fr>, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+) -> Result<Header> {
+    let mut seed = [0u8; 32];
+    rng.fill_bytes(&mut seed);
+    let coins = Coins::sample_valid_sparse(pp, rng);
+    encrypt_streaming_bw6_761_with_coins(w, pp, form_oracle, kdf, msg, seed, &coins)
+}
+
+/// True constant-memory streaming BW6-761 decryption directly from any `Read` source
+/// in `ZCPX` v2 format, verifying on-curve membership and `<= 2^{-128}` soundness-error
+/// batched subgroup membership on BOTH `G1` and `G2` via 128 independent binary
+/// subset-sum accumulators (`Bw6SubgroupChecker`).
+///
+/// Note: To preserve constant-RAM streaming and witness-independent skipping, unconsumed
+/// slots (`totL1`, `totL2`, `totR1`, `totR2`, `x_i == 0` columns in `L1`/`L2`/`GY`/`R1`/`R2`,
+/// and zero-weight `QB`/`RB`/`GB`/`GM` entries) are skipped via `skip_exact` without point
+/// validation. Use [`read_ciphertext_bw6_761`] when every group element in the stream must
+/// be validated deterministically.
+pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Bw6Fr],
+) -> Result<Option<Msg>> {
+    let p = &pp.params;
+    p.validate_bounds()?;
+    if p.curve_id()? != CurveId::Bw6761 {
+        return Err(PraxisError::InvalidParams(
+            "Params.curve_id must be Bw6761".into(),
+        ));
+    }
+    if !pp.relation.is_witness(x) {
+        return Err(PraxisError::InvalidWitness(
+            "x is not a valid witness for relation".into(),
+        ));
+    }
+
+    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
+    let header = read_header_v2(r, p, CurveId::Bw6761)?;
+    let seed = header.seed;
+    let cm = header.cm;
+
+    let weights = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
+    let wk = weights.w_key();
+    if wk.is_zero() {
+        return Ok(None);
+    }
+    let quot = pp.qap.honest_quot(p, &pp.relation, x)?;
+    let (_tp, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
+    let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
+
+    let n_cols = p.n_vars + 1;
+    let x_slice = &x[..n_cols];
+    let legs = leg_list(p);
+    let cells = cell_list(p);
+    let mut skip_scratch = [0u8; 4096];
+
+    // 1. Stream G1 block with on-curve + <= 2^{-128} batched 128-bit binary subset-sum subgroup verification
+    let mut g1_chunk_buf =
+        vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BW6_761_G1_COMPRESSED_BYTES];
+    let mut g1_checker =
+        Bw6SubgroupChecker::<ark_bw6_761::g1::Config>::with_chunk_and_label(DEC_G1_CHUNK_PTS, "G1");
+    let mut g1_decoded_affs = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
+    let mut g1_decoded_scalars = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
+
+    let mut l1_x = Vec::with_capacity(p.k1);
+    for _ in 0..p.k1 {
+        l1_x.push(fold_g1_row_bw6_761(
+            r,
+            x_slice,
+            &mut g1_chunk_buf,
+            &mut g1_decoded_affs,
+            &mut g1_decoded_scalars,
+            &mut g1_checker,
+        )?);
+    }
+    let mut l2_x = Vec::with_capacity(p.k1);
+    for _ in 0..p.k1 {
+        l2_x.push(fold_g1_row_bw6_761(
+            r,
+            x_slice,
+            &mut g1_chunk_buf,
+            &mut g1_decoded_affs,
+            &mut g1_decoded_scalars,
+            &mut g1_checker,
+        )?);
+    }
+    skip_exact(r, 2 * p.k1 * BW6_761_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
+
+    let mut hk_qp = vec![Bw6G1Projective::zero(); p.mq];
+    let mut ho_qp = vec![Bw6G1Projective::zero(); p.mq];
+    let mut g1_raw_buf = vec![0u8; p.e1.min(DEC_G1_CHUNK_PTS) * BW6_761_G1_COMPRESSED_BYTES];
+    let mut g1_scalars = Vec::with_capacity(p.e1.min(DEC_G1_CHUNK_PTS));
+    for start in (0..p.e1).step_by(DEC_G1_CHUNK_PTS) {
+        let len = (p.e1 - start).min(DEC_G1_CHUNK_PTS);
+        let byte_len = len * BW6_761_G1_COMPRESSED_BYTES;
+        r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
+        let pts = deser_g1_chunk_unchecked_bw6(&g1_raw_buf[..byte_len])?;
+        g1_checker.record_slice(&pts);
+        for j in 0..p.mq {
+            g1_scalars.clear();
+            let mut any_nz = false;
+            for a in start..start + len {
+                let ck = poly_coeff(&quot.hk, a + p.e1 * j);
+                if !ck.is_zero() {
+                    any_nz = true;
+                }
+                g1_scalars.push(-ck);
+            }
+            if any_nz {
+                hk_qp[j] += msm_g1_bw6(&pts, &g1_scalars);
+            }
+
+            g1_scalars.clear();
+            let mut any_nz_ho = false;
+            for a in start..start + len {
+                let co = poly_coeff(&quot.ho, a + p.e1 * j);
+                if !co.is_zero() {
+                    any_nz_ho = true;
+                }
+                g1_scalars.push(-co);
+            }
+            if any_nz_ho {
+                ho_qp[j] += msm_g1_bw6(&pts, &g1_scalars);
+            }
+        }
+    }
+
+    let mut r_rp = vec![Bw6G1Projective::zero(); p.wr];
+    let mut a_cursor = 0usize;
+    let mut remaining_rp = (p.u - 1) * p.e1p;
+    let mut a_indices = Vec::with_capacity(remaining_rp.min(DEC_G1_CHUNK_PTS));
+    while remaining_rp > 0 {
+        let len = remaining_rp.min(DEC_G1_CHUNK_PTS);
+        let byte_len = len * BW6_761_G1_COMPRESSED_BYTES;
+        if g1_raw_buf.len() < byte_len {
+            g1_raw_buf.resize(byte_len, 0);
+        }
+        r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
+        let pts = deser_g1_chunk_unchecked_bw6(&g1_raw_buf[..byte_len])?;
+        g1_checker.record_slice(&pts);
+        a_indices.clear();
+        for _ in 0..len {
+            while a_cursor.is_multiple_of(p.u) {
+                a_cursor += 1;
+            }
+            a_indices.push(a_cursor);
+            a_cursor += 1;
+        }
+        for (j, acc) in r_rp.iter_mut().enumerate().take(p.wr) {
+            g1_scalars.clear();
+            let mut any_nz = false;
+            for &a in &a_indices {
+                let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
+                if !c.is_zero() {
+                    any_nz = true;
+                }
+                g1_scalars.push(-c);
+            }
+            if any_nz {
+                *acc += msm_g1_bw6(&pts, &g1_scalars);
+            }
+        }
+        remaining_rp -= len;
+    }
+
+    let gy_x = fold_g1_row_bw6_761(
+        r,
+        x_slice,
+        &mut g1_chunk_buf,
+        &mut g1_decoded_affs,
+        &mut g1_decoded_scalars,
+        &mut g1_checker,
+    )?;
+    g1_checker.verify_and_reset()?;
+    drop(g1_chunk_buf);
+    drop(g1_decoded_affs);
+    drop(g1_decoded_scalars);
+    drop(g1_raw_buf);
+    drop(g1_scalars);
+    drop(a_indices);
+
+    let mut g1_lam_proj = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
+    for k1 in 0..p.k1 {
+        g1_lam_proj.push(l1_x[k1]);
+        g1_lam_proj.push(l2_x[k1]);
+    }
+    for j in 0..p.mq {
+        g1_lam_proj.push(hk_qp[j]);
+        g1_lam_proj.push(ho_qp[j]);
+    }
+    g1_lam_proj.extend_from_slice(&r_rp);
+    g1_lam_proj.push(gy_x);
+    let g1_lam_aff = Bw6G1Projective::normalize_batch(&g1_lam_proj);
+    let g1_psi_aff: Vec<Bw6G1Affine> = (0..p.k1).map(|k1| g1_lam_aff[2 * k1]).collect();
+    drop(g1_lam_proj);
+
+    // 2. Stream Plain then Alpha G2 sectors with on-curve + <= 2^{-128} batched 128-bit binary subset-sum subgroup verification
+    let mut g2_chunk_buf =
+        vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BW6_761_G2_COMPRESSED_BYTES];
+    let mut g2_checker =
+        Bw6SubgroupChecker::<ark_bw6_761::g2::Config>::with_chunk_and_label(DEC_G2_CHUNK_PTS, "G2");
+    let mut decoded_affs = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
+    let mut decoded_scalars = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
+    let mut g2_raw_buf = Vec::new();
+    let mut g2_col_pts = Vec::new();
+    let mut g2_scalars = Vec::new();
+
+    let mut eval_sector = |r: &mut R| -> Result<(PairingOutput<BW6_761>, PairingOutput<BW6_761>)> {
+        let mut r1_x = Vec::with_capacity(legs.len());
+        for _ in 0..legs.len() {
+            r1_x.push(fold_g2_row_bw6_761(
+                r,
+                x_slice,
+                &mut g2_chunk_buf,
+                &mut decoded_affs,
+                &mut decoded_scalars,
+                &mut g2_checker,
+            )?);
+        }
+        let mut r2_x = Vec::with_capacity(legs.len());
+        for _ in 0..legs.len() {
+            r2_x.push(fold_g2_row_bw6_761(
+                r,
+                x_slice,
+                &mut g2_chunk_buf,
+                &mut decoded_affs,
+                &mut decoded_scalars,
+                &mut g2_checker,
+            )?);
+        }
+        skip_exact(
+            r,
+            2 * legs.len() * BW6_761_G2_COMPRESSED_BYTES,
+            &mut skip_scratch,
+        )?;
+
+        let mut qb_key = vec![Bw6G2Projective::zero(); p.mq];
+        let mut qb_other = vec![Bw6G2Projective::zero(); p.mq];
+        if !cells.is_empty() {
+            debug_assert!(cells[0].is_key_cell());
+            let key_bytes = p.mq * BW6_761_G2_COMPRESSED_BYTES;
+            g2_raw_buf.resize(key_bytes, 0);
+            r.read_exact(&mut g2_raw_buf[..key_bytes]).map_err(io_err)?;
+            let key_pts = deser_g2_chunk_unchecked_bw6(&g2_raw_buf[..key_bytes])?;
+            g2_checker.record_slice(&key_pts);
+            for (j, &pt) in key_pts.iter().enumerate() {
+                if wk.is_one() {
+                    qb_key[j] += &pt;
+                } else {
+                    qb_key[j] += Bw6G2Projective::from(pt) * wk;
+                }
+            }
+
+            let cells_per_chunk = (DEC_G2_CHUNK_PTS / p.mq.max(1)).max(1);
+            let mut skip_bytes = 0usize;
+            g2_raw_buf.clear();
+            g2_scalars.clear();
+            let flush_qb = |raw: &mut Vec<u8>,
+                            weights_buf: &mut Vec<Bw6Fr>,
+                            col_pts: &mut Vec<Bw6G2Affine>,
+                            checker: &mut Bw6SubgroupChecker<ark_bw6_761::g2::Config>,
+                            qb_other: &mut [Bw6G2Projective]|
+             -> Result<()> {
+                if weights_buf.is_empty() {
+                    return Ok(());
+                }
+                let pts = deser_g2_chunk_unchecked_bw6(raw)?;
+                checker.record_slice(&pts);
+                for (j, slot) in qb_other.iter_mut().enumerate().take(p.mq) {
+                    col_pts.clear();
+                    for c_idx in 0..weights_buf.len() {
+                        col_pts.push(pts[c_idx * p.mq + j]);
+                    }
+                    *slot += msm_g2_bw6(col_pts, weights_buf);
+                }
+                raw.clear();
+                weights_buf.clear();
+                Ok(())
+            };
+
+            for &cell in &cells[1..] {
+                let w = cell.weight(p, &weights);
+                if w.is_zero() {
+                    skip_bytes += key_bytes;
+                } else {
+                    if skip_bytes > 0 {
+                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                        skip_bytes = 0;
+                    }
+                    let old_len = g2_raw_buf.len();
+                    g2_raw_buf.resize(old_len + key_bytes, 0);
+                    r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
+                    g2_scalars.push(w);
+                    if g2_scalars.len() == cells_per_chunk {
+                        flush_qb(
+                            &mut g2_raw_buf,
+                            &mut g2_scalars,
+                            &mut g2_col_pts,
+                            &mut g2_checker,
+                            &mut qb_other,
+                        )?;
+                    }
+                }
+            }
+            flush_qb(
+                &mut g2_raw_buf,
+                &mut g2_scalars,
+                &mut g2_col_pts,
+                &mut g2_checker,
+                &mut qb_other,
+            )?;
+            if skip_bytes > 0 {
+                skip_exact(r, skip_bytes, &mut skip_scratch)?;
+            }
+        }
+
+        let mut rb_sum = vec![Bw6G2Projective::zero(); p.wr];
+        {
+            let cell_bytes = p.wr * BW6_761_G2_COMPRESSED_BYTES;
+            let cells_per_chunk = (DEC_G2_CHUNK_PTS / p.wr.max(1)).max(1);
+            let mut skip_bytes = 0usize;
+            g2_raw_buf.clear();
+            g2_scalars.clear();
+            let flush_rb = |raw: &mut Vec<u8>,
+                            weights_buf: &mut Vec<Bw6Fr>,
+                            col_pts: &mut Vec<Bw6G2Affine>,
+                            checker: &mut Bw6SubgroupChecker<ark_bw6_761::g2::Config>,
+                            rb_sum: &mut [Bw6G2Projective]|
+             -> Result<()> {
+                if weights_buf.is_empty() {
+                    return Ok(());
+                }
+                let pts = deser_g2_chunk_unchecked_bw6(raw)?;
+                checker.record_slice(&pts);
+                for (j, slot) in rb_sum.iter_mut().enumerate().take(p.wr) {
+                    col_pts.clear();
+                    for c_idx in 0..weights_buf.len() {
+                        col_pts.push(pts[c_idx * p.wr + j]);
+                    }
+                    *slot += msm_g2_bw6(col_pts, weights_buf);
+                }
+                raw.clear();
+                weights_buf.clear();
+                Ok(())
+            };
+
+            for &cell in &cells {
+                let w = cell.weight(p, &weights);
+                if w.is_zero() {
+                    skip_bytes += cell_bytes;
+                } else {
+                    if skip_bytes > 0 {
+                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                        skip_bytes = 0;
+                    }
+                    let old_len = g2_raw_buf.len();
+                    g2_raw_buf.resize(old_len + cell_bytes, 0);
+                    r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
+                    g2_scalars.push(w);
+                    if g2_scalars.len() == cells_per_chunk {
+                        flush_rb(
+                            &mut g2_raw_buf,
+                            &mut g2_scalars,
+                            &mut g2_col_pts,
+                            &mut g2_checker,
+                            &mut rb_sum,
+                        )?;
+                    }
+                }
+            }
+            flush_rb(
+                &mut g2_raw_buf,
+                &mut g2_scalars,
+                &mut g2_col_pts,
+                &mut g2_checker,
+                &mut rb_sum,
+            )?;
+            if skip_bytes > 0 {
+                skip_exact(r, skip_bytes, &mut skip_scratch)?;
+            }
+        }
+
+        let sc_bytes = legs.len() * BW6_761_G2_COMPRESSED_BYTES;
+        g2_raw_buf.resize(sc_bytes, 0);
+        r.read_exact(&mut g2_raw_buf[..sc_bytes]).map_err(io_err)?;
+        let sc_aff = deser_g2_chunk_unchecked_bw6(&g2_raw_buf[..sc_bytes])?;
+        g2_checker.record_slice(&sc_aff);
+
+        let mut acc_gy_g2 = Bw6G2Projective::zero();
+        {
+            let mut skip_bytes = 0usize;
+            g2_raw_buf.clear();
+            g2_scalars.clear();
+            let gb_gm_scalars = cross_scalars
+                .iter()
+                .flat_map(|row| row.iter().take(2 * p.n - 1))
+                .chain(tie_quot.iter().flat_map(|row| row.iter().take(p.n - 1)));
+            for &c in gb_gm_scalars {
+                if c.is_zero() {
+                    skip_bytes += BW6_761_G2_COMPRESSED_BYTES;
+                } else {
+                    if skip_bytes > 0 {
+                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                        skip_bytes = 0;
+                    }
+                    let old_len = g2_raw_buf.len();
+                    g2_raw_buf.resize(old_len + BW6_761_G2_COMPRESSED_BYTES, 0);
+                    r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
+                    g2_scalars.push(-c);
+                    if g2_scalars.len() == DEC_G2_CHUNK_PTS {
+                        let pts = deser_g2_chunk_unchecked_bw6(&g2_raw_buf)?;
+                        g2_checker.record_slice(&pts);
+                        acc_gy_g2 += msm_g2_bw6(&pts, &g2_scalars);
+                        g2_raw_buf.clear();
+                        g2_scalars.clear();
+                    }
+                }
+            }
+            if !g2_scalars.is_empty() {
+                let pts = deser_g2_chunk_unchecked_bw6(&g2_raw_buf)?;
+                g2_checker.record_slice(&pts);
+                acc_gy_g2 += msm_g2_bw6(&pts, &g2_scalars);
+                g2_raw_buf.clear();
+                g2_scalars.clear();
+            }
+            if skip_bytes > 0 {
+                skip_exact(r, skip_bytes, &mut skip_scratch)?;
+            }
+        }
+
+        g2_checker.verify_and_reset()?;
+
+        let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
+        let mut g2_psi = Vec::with_capacity(p.k1);
+
+        for k1 in 0..p.k1 {
+            let mut acc_r1 = Bw6G2Projective::zero();
+            let mut acc_r2 = Bw6G2Projective::zero();
+            let mut acc_sc = Bw6G2Projective::zero();
+            for (l_idx, &leg) in legs.iter().enumerate() {
+                let w = Cell { k1, leg }.weight(p, &weights);
+                if !w.is_zero() {
+                    if w.is_one() {
+                        acc_r1 += r1_x[l_idx];
+                        acc_r2 += r2_x[l_idx];
+                        acc_sc += &sc_aff[l_idx];
+                    } else {
+                        acc_r1 += r1_x[l_idx] * w;
+                        acc_r2 += r2_x[l_idx] * w;
+                        acc_sc += Bw6G2Projective::from(sc_aff[l_idx]) * w;
+                    }
+                }
+            }
+            g2_lam.push(acc_r1);
+            g2_lam.push(acc_r2);
+            g2_psi.push(acc_sc);
+        }
+
+        for j in 0..p.mq {
+            g2_lam.push(qb_key[j]);
+            g2_lam.push(qb_other[j]);
+        }
+        for slot in rb_sum.iter().take(p.wr) {
+            g2_lam.push(*slot);
+        }
+        g2_lam.push(acc_gy_g2);
+
+        let lam_val = Bw6761Groups::multi_pairing_g1_affine(&g1_lam_aff, &g2_lam);
+        let psi_val = Bw6761Groups::multi_pairing_g1_affine(&g1_psi_aff, &g2_psi);
+        Ok((lam_val, psi_val))
+    };
+
+    let (lam0, psi0) = eval_sector(r)?;
+    let (lam1, psi1) = eval_sector(r)?;
+
+    let gt_fq6 = <ark_bw6_761::Fq6 as CanonicalDeserialize>::deserialize_compressed(r)
+        .map_err(|e| PraxisError::DecryptionError(format!("GT deserialize failed: {e}")))?;
+    if gt_fq6.is_zero() {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+    let gt = PairingOutput::<BW6_761>(gt_fq6);
+    if Bw6761Groups::gt_is_invalid(&lam0)
+        || Bw6761Groups::gt_is_invalid(&lam1)
+        || Bw6761Groups::gt_is_invalid(&psi0)
+        || Bw6761Groups::gt_is_invalid(&psi1)
+    {
+        return Err(PraxisError::DecryptionError(
+            "GT element must be non-zero".into(),
+        ));
+    }
+
+    let cx = c_x(p, x);
+    let h_prime = Bw6761Groups::gt_sub(
+        &Bw6761Groups::gt_sub(&lam1, &Bw6761Groups::gt_scalar_mul(&gt, wk)),
+        &Bw6761Groups::gt_scalar_mul(&psi1, i128_to_field::<Bw6Fr>(cx)),
+    );
+    let Some(t) = find_t_auto_windowed::<Bw6761Groups>(&h_prime, &psi1, p.n_vars, p.g, p.t_bound)
+    else {
+        return Ok(None);
+    };
+    let key_gt = Bw6761Groups::gt_scalar_mul(
+        &Bw6761Groups::gt_sub(
+            &lam0,
+            &Bw6761Groups::gt_scalar_mul(&psi0, i128_to_field::<Bw6Fr>(cx + t)),
+        ),
+        wk.inverse().expect("wk != 0"),
+    );
+
+    Ok(Some(kdf.mask_msg::<Bw6761Groups>(&key_gt, &cm)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2189,5 +4235,715 @@ mod tests {
 
         let res = read_ciphertext_bn254(&mut header_only.as_slice(), &max_safe_params);
         assert!(matches!(res, Err(PraxisError::DecryptionError(_))));
+    }
+
+    type ToyBw6StreamSetup = (
+        Params,
+        SparsePublicParams<Bw6Fr>,
+        Vec<Bw6Fr>,
+        Msg,
+        Seed,
+        Coins<Bw6Fr>,
+        Vec<u8>,
+    );
+
+    fn setup_toy_bw6_sparse_stream() -> ToyBw6StreamSetup {
+        use crate::qap::SparseQap;
+
+        let params = Params::toy_bw6_761();
+        let mut rel = Relation::<Bw6Fr>::new(params.n_vars, params.gates_max);
+        rel.gates[0].add_product(vec![(1, Bw6Fr::one())], vec![(2, Bw6Fr::one())]);
+        rel.gates[0].linear = vec![(3, Bw6Fr::one())];
+        let witness = Relation::<Bw6Fr>::witness_from_bits(&[true, true, true, false]);
+
+        let pts = RowPoints::<Bw6Fr>::construct(&params).unwrap();
+        let sparse_qap = SparseQap::<Bw6Fr>::new(&params, pts).unwrap();
+        let pp = SparsePublicParams::<Bw6Fr>::setup(params.clone(), rel, sparse_qap).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0xB761_DEAD);
+        let seed = [0x42u8; 32];
+        let coins = Coins::<Bw6Fr>::sample_valid_sparse(&pp, &mut rng);
+        let msg = *b"bw6-761-zcpx-v2-subgroup-vector!";
+        let mut bytes = Vec::new();
+        encrypt_streaming_bw6_761_with_coins(
+            &mut bytes,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+        assert_eq!(bytes.len(), wire_byte_len_v2(&params, CurveId::Bw6761));
+        (params, pp, witness, msg, seed, coins, bytes)
+    }
+
+    fn find_wrong_subgroup_bw6_g1_point() -> Bw6G1Affine {
+        // Clear small factors (4 * 127) and reject 2-torsion so the point lies in the large-prime
+        // cofactor component and cannot trivially cancel in a 128-bit RLC; 2-torsion `(1, 0)` is
+        // separately tested below.
+        for k in 2u64..10_000 {
+            let x = Bw6Fq::from(k);
+            if let Some(q) = Bw6G1Affine::get_point_from_x_unchecked(x, false)
+                && q.is_on_curve()
+                && !q.y.is_zero()
+                && !q.is_in_correct_subgroup_assuming_on_curve()
+                && !(q.into_group() * Bw6Fr::from(4u64 * 127u64))
+                    .into_affine()
+                    .is_in_correct_subgroup_assuming_on_curve()
+            {
+                return q;
+            }
+        }
+        panic!("failed to find wrong-subgroup BW6-761 G1 point");
+    }
+
+    fn find_wrong_subgroup_bw6_g2_point() -> Bw6G2Affine {
+        for k in 1u64..10_000 {
+            let x = Bw6Fq::from(k);
+            if let Some(q) = Bw6G2Affine::get_point_from_x_unchecked(x, false)
+                && q.is_on_curve()
+                && !q.y.is_zero()
+                && !q.is_in_correct_subgroup_assuming_on_curve()
+                && !(q.into_group() * Bw6Fr::from(3u64 * 13u64))
+                    .into_affine()
+                    .is_in_correct_subgroup_assuming_on_curve()
+            {
+                return q;
+            }
+        }
+        panic!("failed to find wrong-subgroup BW6-761 G2 point");
+    }
+
+    #[test]
+    fn bw6_761_v2_streaming_matches_buffered_and_roundtrips() {
+        use crate::{decrypt, encrypt_with_coins, qap::SparseQap};
+
+        let params = Params::toy_bw6_761();
+        let mut rel = Relation::<Bw6Fr>::new(params.n_vars, params.gates_max);
+        rel.gates[0].add_product(vec![(1, Bw6Fr::one())], vec![(2, Bw6Fr::one())]);
+        rel.gates[0].linear = vec![(3, Bw6Fr::one())];
+        let witness = Relation::<Bw6Fr>::witness_from_bits(&[true, true, true, false]);
+
+        let pts = RowPoints::<Bw6Fr>::construct(&params).unwrap();
+        let dense_qap = QapData::<Bw6Fr>::from_relation(&params, pts.clone(), &rel).unwrap();
+        let sparse_qap = SparseQap::<Bw6Fr>::new(&params, pts).unwrap();
+        let pp_dense =
+            PublicParams::<Bw6Fr>::setup(params.clone(), rel.clone(), dense_qap).unwrap();
+        let pp_sparse =
+            SparsePublicParams::<Bw6Fr>::setup(params.clone(), rel, sparse_qap).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0x7610_ABCD);
+        let seed = [0x91u8; 32];
+        let coins = Coins::<Bw6Fr>::sample_valid(&pp_dense, &mut rng);
+        let msg = *b"bw6-761-streaming-vs-buffered!!!";
+
+        let ct = encrypt_with_coins::<Bw6761Groups, _, _>(
+            &pp_dense,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+        let mut buffered_bytes = Vec::new();
+        write_ciphertext_bw6_761(&mut buffered_bytes, &params, &ct).unwrap();
+        assert_eq!(
+            buffered_bytes.len(),
+            wire_byte_len_v2(&params, CurveId::Bw6761)
+        );
+
+        let mut streamed_bytes = Vec::new();
+        encrypt_streaming_bw6_761_with_coins(
+            &mut streamed_bytes,
+            &pp_sparse,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+        assert_eq!(streamed_bytes, buffered_bytes);
+
+        let decoded = read_ciphertext_bw6_761(&mut streamed_bytes.as_slice(), &params).unwrap();
+        let dec_buf = decrypt::<Bw6761Groups, _, _>(
+            &pp_dense,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &decoded,
+            &witness,
+        )
+        .unwrap()
+        .expect("buffered BW6-761 decrypt must succeed");
+        assert_eq!(dec_buf, msg);
+
+        let dec_stream = decrypt_streaming_bw6_761(
+            &mut streamed_bytes.as_slice(),
+            &pp_sparse,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &witness,
+        )
+        .unwrap()
+        .expect("streaming BW6-761 decrypt must succeed");
+        assert_eq!(dec_stream, msg);
+    }
+
+    #[test]
+    fn bw6_761_v2_rejects_off_curve_and_wrong_subgroup_g1_and_g2() {
+        use ark_ec::short_weierstrass::SWFlags;
+        use ark_serialize::CanonicalSerializeWithFlags;
+
+        let (params, pp, witness, _msg, _seed, _coins, bytes) = setup_toy_bw6_sparse_stream();
+        let g1_start = WIRE_HEADER_BYTES_V2;
+        let g2_start = WIRE_HEADER_BYTES_V2 + count_g1(&params) * BW6_761_G1_COMPRESSED_BYTES;
+
+        // 1. Off-curve G1
+        let bad_x_g1 = (1u64..10_000)
+            .map(Bw6Fq::from)
+            .find(|&x| Bw6G1Affine::get_ys_from_x_unchecked(x).is_none())
+            .expect("must find off-curve G1 x");
+        let mut bad_g1_bytes = Vec::with_capacity(BW6_761_G1_COMPRESSED_BYTES);
+        bad_x_g1
+            .serialize_with_flags(&mut bad_g1_bytes, SWFlags::YIsPositive)
+            .unwrap();
+        let mut off_g1 = bytes.clone();
+        off_g1[g1_start..g1_start + BW6_761_G1_COMPRESSED_BYTES].copy_from_slice(&bad_g1_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut off_g1.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        // 2. Off-curve G2
+        let bad_x_g2 = (1u64..10_000)
+            .map(Bw6Fq::from)
+            .find(|&x| Bw6G2Affine::get_ys_from_x_unchecked(x).is_none())
+            .expect("must find off-curve G2 x");
+        let mut bad_g2_bytes = Vec::with_capacity(BW6_761_G2_COMPRESSED_BYTES);
+        bad_x_g2
+            .serialize_with_flags(&mut bad_g2_bytes, SWFlags::YIsPositive)
+            .unwrap();
+        let mut off_g2 = bytes.clone();
+        off_g2[g2_start..g2_start + BW6_761_G2_COMPRESSED_BYTES].copy_from_slice(&bad_g2_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut off_g2.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        // 3. Exact 2-torsion `(1, 0)` G1 point and single & cancelling (Q, -Q) wrong-subgroup G1 points
+        assert!(witness[0].is_one() && witness[1].is_one());
+        let t2 = Bw6G1Affine::new_unchecked(Bw6Fq::from(1u64), Bw6Fq::from(0u64));
+        assert!(t2.is_on_curve() && !t2.is_in_correct_subgroup_assuming_on_curve());
+        let mut t2_bytes = Vec::with_capacity(BW6_761_G1_COMPRESSED_BYTES);
+        t2.serialize_compressed(&mut t2_bytes).unwrap();
+        let mut t2_g1 = bytes.clone();
+        t2_g1[g1_start..g1_start + BW6_761_G1_COMPRESSED_BYTES].copy_from_slice(&t2_bytes);
+        t2_g1[g1_start + BW6_761_G1_COMPRESSED_BYTES..g1_start + 2 * BW6_761_G1_COMPRESSED_BYTES]
+            .copy_from_slice(&t2_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut t2_g1.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        let q1 = find_wrong_subgroup_bw6_g1_point();
+        let mut q1_bytes = Vec::with_capacity(BW6_761_G1_COMPRESSED_BYTES);
+        let mut neg_q1_bytes = Vec::with_capacity(BW6_761_G1_COMPRESSED_BYTES);
+        q1.serialize_compressed(&mut q1_bytes).unwrap();
+        (-q1).serialize_compressed(&mut neg_q1_bytes).unwrap();
+
+        let mut single_g1 = bytes.clone();
+        single_g1[g1_start..g1_start + BW6_761_G1_COMPRESSED_BYTES].copy_from_slice(&q1_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut single_g1.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        let mut cancel_g1 = single_g1;
+        cancel_g1
+            [g1_start + BW6_761_G1_COMPRESSED_BYTES..g1_start + 2 * BW6_761_G1_COMPRESSED_BYTES]
+            .copy_from_slice(&neg_q1_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut cancel_g1.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        // 4. Single & cancelling (Q, -Q) wrong-subgroup G2 points
+        let q2 = find_wrong_subgroup_bw6_g2_point();
+        let mut q2_bytes = Vec::with_capacity(BW6_761_G2_COMPRESSED_BYTES);
+        let mut neg_q2_bytes = Vec::with_capacity(BW6_761_G2_COMPRESSED_BYTES);
+        q2.serialize_compressed(&mut q2_bytes).unwrap();
+        (-q2).serialize_compressed(&mut neg_q2_bytes).unwrap();
+
+        let mut single_g2 = bytes.clone();
+        single_g2[g2_start..g2_start + BW6_761_G2_COMPRESSED_BYTES].copy_from_slice(&q2_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut single_g2.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        let mut cancel_g2 = single_g2;
+        cancel_g2
+            [g2_start + BW6_761_G2_COMPRESSED_BYTES..g2_start + 2 * BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&neg_q2_bytes);
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut cancel_g2.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bw6_761_v2_rejects_cross_curve_v1_and_fingerprint_mismatch() {
+        let (params, pp, witness, _msg, _seed, _coins, bytes) = setup_toy_bw6_sparse_stream();
+
+        // Cross-curve CurveId byte mutation
+        let mut wrong_curve = bytes.clone();
+        wrong_curve[6] = CurveId::Bn254.as_u8();
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut wrong_curve.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        // v1 stream rejected by v2 decryptor
+        let mut v1_version = bytes.clone();
+        v1_version[4..6].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut v1_version.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        // Fingerprint mismatch
+        let mut bad_fp = bytes.clone();
+        bad_fp[7] ^= 0x01;
+        assert!(
+            decrypt_streaming_bw6_761(
+                &mut bad_fp.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .is_err()
+        );
+
+        // BN254 v2 stream rejected by read_ciphertext_bw6_761
+        let bn_params = Params::toy_bn254();
+        let mut bn_rel = Relation::new(bn_params.n_vars, bn_params.gates_max);
+        bn_rel.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
+        bn_rel.gates[0].linear = vec![(3, Fr::one())];
+        let bn_pts = RowPoints::construct_bn254(&bn_params).unwrap();
+        let bn_qap = QapData::from_relation(&bn_params, bn_pts, &bn_rel).unwrap();
+        let bn_pp = PublicParams::setup(bn_params.clone(), bn_rel, bn_qap).unwrap();
+        let mut rng = StdRng::seed_from_u64(0x1111);
+        let bn_ct = encrypt::<Bn254Groups, _, _, _>(
+            &bn_pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &[0xAAu8; 32],
+            &mut rng,
+        )
+        .unwrap();
+        let mut bn_v2_bytes = Vec::new();
+        write_ciphertext_bn254_v2(&mut bn_v2_bytes, &bn_params, &bn_ct).unwrap();
+        assert!(read_ciphertext_bw6_761(&mut bn_v2_bytes.as_slice(), &params).is_err());
+        let bn_dec = read_ciphertext_bn254_v2(&mut bn_v2_bytes.as_slice(), &bn_params).unwrap();
+        assert_eq!(bn_dec.header, bn_ct.header);
+    }
+
+    fn bw6_g1_two_torsion_points() -> [Bw6G1Affine; 3] {
+        use ark_ec::scalar_mul::glv::GLVConfig;
+        let omega = ark_bw6_761::g1::Config::ENDO_COEFFS[0];
+        let omega2 = omega * omega;
+        let pts = [
+            Bw6G1Affine::new_unchecked(Bw6Fq::from(1u64), Bw6Fq::zero()),
+            Bw6G1Affine::new_unchecked(omega, Bw6Fq::zero()),
+            Bw6G1Affine::new_unchecked(omega2, Bw6Fq::zero()),
+        ];
+        for pt in &pts {
+            assert!(pt.is_on_curve());
+            assert!(!pt.is_zero());
+            assert!((pt.into_group() + pt.into_group()).is_zero());
+            assert!(!pt.is_in_correct_subgroup_assuming_on_curve());
+        }
+        assert_ne!(pts[0], pts[1]);
+        assert_ne!(pts[1], pts[2]);
+        assert_ne!(pts[0], pts[2]);
+        pts
+    }
+
+    fn find_bw6_g1_order_127_point() -> Bw6G1Affine {
+        const H1_DIV_127: [u64; 6] = [
+            0xf2608c183060c184,
+            0x59b9caddc7af5ebd,
+            0xd12e95d63b24f420,
+            0xcd2b034799ac949b,
+            0xa7a8402bafc92876,
+            0x015cecbde2e6605d,
+        ];
+        for k in 2u64..10_000 {
+            if let Some(p) = Bw6G1Affine::get_point_from_x_unchecked(Bw6Fq::from(k), false) {
+                let q = p
+                    .mul_bigint(Bw6Fr::MODULUS)
+                    .into_affine()
+                    .mul_bigint(H1_DIV_127)
+                    .into_affine();
+                if !q.is_zero() {
+                    assert!((q.into_group() * Bw6Fr::from(127u64)).is_zero());
+                    assert!(!q.is_in_correct_subgroup_assuming_on_curve());
+                    return q;
+                }
+            }
+        }
+        panic!("failed to find BW6-761 G1 order-127 torsion point");
+    }
+
+    fn find_bw6_g2_order_3_point() -> Bw6G2Affine {
+        const H2_DIV_3: [u64; 6] = [
+            0xbf4c800000000027,
+            0x2bb936acb0000013,
+            0x420971c27271b404,
+            0xed723581bedf3dc4,
+            0x6427f1e41199064f,
+            0x39b3261130189a27,
+        ];
+        for k in 1u64..10_000 {
+            if let Some(p) = Bw6G2Affine::get_point_from_x_unchecked(Bw6Fq::from(k), false) {
+                let q = p
+                    .mul_bigint(Bw6Fr::MODULUS)
+                    .into_affine()
+                    .mul_bigint(H2_DIV_3)
+                    .into_affine();
+                if !q.is_zero() {
+                    assert!((q.into_group() * Bw6Fr::from(3u64)).is_zero());
+                    assert!(!q.is_in_correct_subgroup_assuming_on_curve());
+                    return q;
+                }
+            }
+        }
+        panic!("failed to find BW6-761 G2 order-3 torsion point");
+    }
+
+    fn find_bw6_g2_order_13_point() -> Bw6G2Affine {
+        const H2_DIV_13: [u64; 6] = [
+            0x8e9b800000000009,
+            0xf665d18a50000004,
+            0xd4299067f3068c00,
+            0x5e2e0c5904a9abca,
+            0xefba72e5dcad28d7,
+            0x0d50ba03f7682392,
+        ];
+        for k in 1u64..10_000 {
+            if let Some(p) = Bw6G2Affine::get_point_from_x_unchecked(Bw6Fq::from(k), false) {
+                let q = p
+                    .mul_bigint(Bw6Fr::MODULUS)
+                    .into_affine()
+                    .mul_bigint(H2_DIV_13)
+                    .into_affine();
+                if !q.is_zero() {
+                    assert!((q.into_group() * Bw6Fr::from(13u64)).is_zero());
+                    assert!(!q.is_in_correct_subgroup_assuming_on_curve());
+                    return q;
+                }
+            }
+        }
+        panic!("failed to find BW6-761 G2 order-13 torsion point");
+    }
+
+    #[test]
+    fn bw6_761_v2_rejects_mixed_2_torsion_and_small_cofactors_deterministically() {
+        use crate::grid::{cell_list, leg_list};
+        use crate::qap::SparseQap;
+
+        let (params, pp, witness, msg, _seed, _coins, bytes) = setup_toy_bw6_sparse_stream();
+        let n_cols = params.n_vars + 1;
+        let n_legs = leg_list(&params).len();
+        let n_cells = cell_list(&params).len();
+        let g1_start = WIRE_HEADER_BYTES_V2;
+        let g2_start = WIRE_HEADER_BYTES_V2 + count_g1(&params) * BW6_761_G1_COMPRESSED_BYTES;
+        let sc_start = g2_start
+            + (2 * n_legs * n_cols + 2 * n_legs + n_cells * params.mq + n_cells * params.wr)
+                * BW6_761_G2_COMPRESSED_BYTES;
+
+        assert!(witness[0].is_one() && witness[1].is_one());
+        let l1_0 = Bw6G1Affine::deserialize_compressed(
+            &bytes[g1_start..g1_start + BW6_761_G1_COMPRESSED_BYTES],
+        )
+        .unwrap();
+        let l1_1 = Bw6G1Affine::deserialize_compressed(
+            &bytes[g1_start + BW6_761_G1_COMPRESSED_BYTES
+                ..g1_start + 2 * BW6_761_G1_COMPRESSED_BYTES],
+        )
+        .unwrap();
+        let r1_0 = Bw6G2Affine::deserialize_compressed(
+            &bytes[g2_start..g2_start + BW6_761_G2_COMPRESSED_BYTES],
+        )
+        .unwrap();
+        let r1_1 = Bw6G2Affine::deserialize_compressed(
+            &bytes[g2_start + BW6_761_G2_COMPRESSED_BYTES
+                ..g2_start + 2 * BW6_761_G2_COMPRESSED_BYTES],
+        )
+        .unwrap();
+        let sc_0 = Bw6G2Affine::deserialize_compressed(
+            &bytes[sc_start..sc_start + BW6_761_G2_COMPRESSED_BYTES],
+        )
+        .unwrap();
+
+        let serialize_g1 = |pt: Bw6G1Affine| -> Vec<u8> {
+            let mut out = Vec::with_capacity(BW6_761_G1_COMPRESSED_BYTES);
+            pt.serialize_compressed(&mut out).unwrap();
+            out
+        };
+        let serialize_g2 = |pt: Bw6G2Affine| -> Vec<u8> {
+            let mut out = Vec::with_capacity(BW6_761_G2_COMPRESSED_BYTES);
+            pt.serialize_compressed(&mut out).unwrap();
+            out
+        };
+
+        let assert_stream_and_read_rejected = |label: &str, mutated: &[u8], trials: usize| {
+            assert!(
+                read_ciphertext_bw6_761(&mut &*mutated, &params).is_err(),
+                "{label}: read_ciphertext_bw6_761 must reject"
+            );
+            for t in 0..trials {
+                assert!(
+                    decrypt_streaming_bw6_761(
+                        &mut &*mutated,
+                        &pp,
+                        &Blake3FormOracle,
+                        &Blake3Kdf,
+                        &witness
+                    )
+                    .is_err(),
+                    "{label}: decrypt_streaming_bw6_761 unexpectedly passed at trial {t}"
+                );
+            }
+        };
+
+        // 1. All three G1 2-torsion points as mixed `P + T2` (`y != 0`) and cancelling `(P0 + T2, P1 - T2)`
+        for (idx, t2) in bw6_g1_two_torsion_points().into_iter().enumerate() {
+            let mixed = (l1_0.into_group() + t2).into_affine();
+            assert!(!mixed.y.is_zero(), "mixed P + T2 must have y != 0");
+            let mut single = bytes.clone();
+            single[g1_start..g1_start + BW6_761_G1_COMPRESSED_BYTES]
+                .copy_from_slice(&serialize_g1(mixed));
+            assert_stream_and_read_rejected(&format!("G1 mixed P + T2[{idx}]"), &single, 64);
+
+            let mut cancel = single;
+            let mixed_neg = (l1_1.into_group() - t2).into_affine();
+            cancel[g1_start + BW6_761_G1_COMPRESSED_BYTES
+                ..g1_start + 2 * BW6_761_G1_COMPRESSED_BYTES]
+                .copy_from_slice(&serialize_g1(mixed_neg));
+            assert_stream_and_read_rejected(
+                &format!("G1 cancelling (P0 + T2[{idx}], P1 - T2[{idx}])"),
+                &cancel,
+                64,
+            );
+        }
+
+        // 2. G1 order-127 torsion: `P + Q127` and cancelling `(P0 + Q127, P1 - Q127)`
+        let q127 = find_bw6_g1_order_127_point();
+        let mut g1_127 = bytes.clone();
+        g1_127[g1_start..g1_start + BW6_761_G1_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g1((l1_0.into_group() + q127).into_affine()));
+        assert_stream_and_read_rejected("G1 P + Q127", &g1_127, 64);
+        let mut g1_127_cancel = g1_127;
+        g1_127_cancel
+            [g1_start + BW6_761_G1_COMPRESSED_BYTES..g1_start + 2 * BW6_761_G1_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g1((l1_1.into_group() - q127).into_affine()));
+        assert_stream_and_read_rejected("G1 cancelling (P0 + Q127, P1 - Q127)", &g1_127_cancel, 64);
+
+        // 3. G2 order-3 torsion: `Sc[0] + Q3`, `R1[0][0] + Q3`, and cancelling `(R1[0][0] + Q3, R1[0][1] - Q3)`
+        let q3 = find_bw6_g2_order_3_point();
+        let mut sc_q3 = bytes.clone();
+        sc_q3[sc_start..sc_start + BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((sc_0.into_group() + q3).into_affine()));
+        assert_stream_and_read_rejected("G2 Sc + Q3", &sc_q3, 64);
+
+        let mut r1_q3 = bytes.clone();
+        r1_q3[g2_start..g2_start + BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((r1_0.into_group() + q3).into_affine()));
+        assert_stream_and_read_rejected("G2 R1 + Q3", &r1_q3, 64);
+        let mut r1_q3_cancel = r1_q3;
+        r1_q3_cancel
+            [g2_start + BW6_761_G2_COMPRESSED_BYTES..g2_start + 2 * BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((r1_1.into_group() - q3).into_affine()));
+        assert_stream_and_read_rejected("G2 cancelling (Q0 + Q3, Q1 - Q3)", &r1_q3_cancel, 64);
+
+        // 4. G2 order-13 torsion (pairing-corrupting!): `Sc[0] + Q13`, `R1[0][0] + Q13`, and cancelling pair
+        let q13 = find_bw6_g2_order_13_point();
+        let mut sc_q13 = bytes.clone();
+        sc_q13[sc_start..sc_start + BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((sc_0.into_group() + q13).into_affine()));
+        assert_stream_and_read_rejected("G2 Sc + Q13", &sc_q13, 64);
+
+        let mut r1_q13 = bytes.clone();
+        r1_q13[g2_start..g2_start + BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((r1_0.into_group() + q13).into_affine()));
+        assert_stream_and_read_rejected("G2 R1 + Q13", &r1_q13, 64);
+        let mut r1_q13_cancel = r1_q13;
+        r1_q13_cancel
+            [g2_start + BW6_761_G2_COMPRESSED_BYTES..g2_start + 2 * BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((r1_1.into_group() - q13).into_affine()));
+        assert_stream_and_read_rejected("G2 cancelling (Q0 + Q13, Q1 - Q13)", &r1_q13_cancel, 64);
+
+        // 5. Skipped-slot contrast (Challenge 2): unconsumed `x[4] == 0` slot with `[0xFF; 96]`
+        //    is skipped by `decrypt_streaming_bw6_761` (`skip_exact` / zero-weight) but rejected by
+        //    `read_ciphertext_bw6_761`.
+        assert!(witness[4].is_zero());
+        let mut skipped_mut = bytes;
+        let l1_x0_off = g1_start + 4 * BW6_761_G1_COMPRESSED_BYTES;
+        skipped_mut[l1_x0_off..l1_x0_off + BW6_761_G1_COMPRESSED_BYTES].fill(0xFF);
+        assert!(read_ciphertext_bw6_761(&mut skipped_mut.as_slice(), &params).is_err());
+        assert_eq!(
+            decrypt_streaming_bw6_761(
+                &mut skipped_mut.as_slice(),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness
+            )
+            .unwrap(),
+            Some(msg)
+        );
+
+        // 6. Exercise parallel Four-Russians `Bw6SubgroupChecker` path (`n_blocks >= 16`, >= 80 active pts)
+        let par_params = Params::for_bw6_761_circuit(24, 4, 4, 16, 4, 4, 2, 2, 2, 5).unwrap();
+        let mut par_rel = Relation::<Bw6Fr>::new(par_params.n_vars, par_params.gates_max);
+        par_rel.gates[0].add_product(vec![(1, Bw6Fr::one())], vec![(2, Bw6Fr::one())]);
+        par_rel.gates[0].linear = vec![(3, Bw6Fr::one())];
+        let mut par_bits = vec![true; par_params.n_vars];
+        par_bits[1] = false; // w[2] == 0 so x[1]*x[2] + x[3] == 0 with x[3] == 0
+        par_bits[2] = false;
+        let par_witness = Relation::<Bw6Fr>::witness_from_bits(&par_bits);
+        assert!(par_rel.is_witness(&par_witness));
+
+        let par_pts = RowPoints::<Bw6Fr>::construct(&par_params).unwrap();
+        let par_qap = SparseQap::<Bw6Fr>::new(&par_params, par_pts).unwrap();
+        let par_pp =
+            SparsePublicParams::<Bw6Fr>::setup(par_params.clone(), par_rel, par_qap).unwrap();
+        let mut par_rng = StdRng::seed_from_u64(0x761A_BEEF);
+        let par_coins = Coins::<Bw6Fr>::sample_valid_sparse(&par_pp, &mut par_rng);
+        let mut par_bytes = Vec::new();
+        encrypt_streaming_bw6_761_with_coins(
+            &mut par_bytes,
+            &par_pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            [0x5Au8; 32],
+            &par_coins,
+        )
+        .unwrap();
+        assert_eq!(
+            decrypt_streaming_bw6_761(
+                &mut par_bytes.as_slice(),
+                &par_pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &par_witness
+            )
+            .unwrap(),
+            Some(msg)
+        );
+        let par_g1_start = WIRE_HEADER_BYTES_V2;
+        let par_g2_start =
+            WIRE_HEADER_BYTES_V2 + count_g1(&par_params) * BW6_761_G1_COMPRESSED_BYTES;
+        let par_l1_0 = Bw6G1Affine::deserialize_compressed(
+            &par_bytes[par_g1_start..par_g1_start + BW6_761_G1_COMPRESSED_BYTES],
+        )
+        .unwrap();
+        let par_r1_0 = Bw6G2Affine::deserialize_compressed(
+            &par_bytes[par_g2_start..par_g2_start + BW6_761_G2_COMPRESSED_BYTES],
+        )
+        .unwrap();
+        let t2_0 = bw6_g1_two_torsion_points()[0];
+        let mut par_bad_g1 = par_bytes.clone();
+        par_bad_g1[par_g1_start..par_g1_start + BW6_761_G1_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g1((par_l1_0.into_group() + t2_0).into_affine()));
+        for t in 0..16 {
+            assert!(
+                decrypt_streaming_bw6_761(
+                    &mut par_bad_g1.as_slice(),
+                    &par_pp,
+                    &Blake3FormOracle,
+                    &Blake3Kdf,
+                    &par_witness
+                )
+                .is_err(),
+                "parallel G1 mixed P+T2 escaped at trial {t}"
+            );
+        }
+        let mut par_bad_g2 = par_bytes;
+        par_bad_g2[par_g2_start..par_g2_start + BW6_761_G2_COMPRESSED_BYTES]
+            .copy_from_slice(&serialize_g2((par_r1_0.into_group() + q13).into_affine()));
+        for t in 0..16 {
+            assert!(
+                decrypt_streaming_bw6_761(
+                    &mut par_bad_g2.as_slice(),
+                    &par_pp,
+                    &Blake3FormOracle,
+                    &Blake3Kdf,
+                    &par_witness
+                )
+                .is_err(),
+                "parallel G2 Q+Q13 escaped at trial {t}"
+            );
+        }
     }
 }

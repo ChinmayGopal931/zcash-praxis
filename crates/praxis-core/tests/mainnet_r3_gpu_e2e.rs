@@ -121,7 +121,7 @@ fn t1_f04_2_structural_invariants_and_bounds() {
     assert_eq!(p.e1p * p.wr, p.gates_max);
     assert!(p.d_deg <= p.e1 * p.mq);
     assert!(p.n_vars >= 1_000_000);
-    // Compressed BN254-in-BN254 profile must be strictly below the 3x90-bit baseline.
+    // Compressed BN254-in-BN254 profile (3x88-bit CRT + w=4 NAF) must be strictly below the legacy 3x90-bit baseline.
     assert!(p.n_vars < 3_398_946);
     assert!(p.gates_max > 0);
     assert!(p.gates_max < 16_517);

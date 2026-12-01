@@ -1,5 +1,5 @@
 use ark_bn254::Fr;
-use ark_ff::{One, PrimeField, Zero};
+use ark_ff::{Field, PrimeField};
 use rayon::prelude::*;
 
 use crate::kummer::KPoly;
@@ -9,13 +9,13 @@ use crate::params::Params;
 pub type Seed = [u8; 32];
 
 /// Ring element in `R_q = F_q[Y] / (Y^d + 1)`, represented by its `d` coefficients.
-pub type Rq = Vec<Fr>;
+pub type Rq<F = Fr> = Vec<F>;
 
 /// Negacyclic multiplication in `F_q[Y] / (Y^d + 1)`, mirroring `Praxis.rqMul` (`Praxis/Forms.lean`).
-pub fn rq_mul(a: &[Fr], b: &[Fr], d: usize) -> Rq {
+pub fn rq_mul<F: Field>(a: &[F], b: &[F], d: usize) -> Rq<F> {
     debug_assert_eq!(a.len(), d);
     debug_assert_eq!(b.len(), d);
-    let mut out = vec![Fr::zero(); d];
+    let mut out = vec![F::zero(); d];
     for (j, &aj) in a.iter().enumerate().take(d) {
         if aj.is_zero() {
             continue;
@@ -37,18 +37,18 @@ pub fn rq_mul(a: &[Fr], b: &[Fr], d: usize) -> Rq {
 /// - `const_col[row]` corresponds to `A(row, none)`
 /// - `mat[row][col]` corresponds to `A(row, some col)`
 #[derive(Clone, Debug)]
-pub struct FormMatrix {
-    pub const_col: Vec<Rq>,
-    pub mat: Vec<Vec<Rq>>,
+pub struct FormMatrix<F: Field = Fr> {
+    pub const_col: Vec<Rq<F>>,
+    pub mat: Vec<Vec<Rq<F>>>,
 }
 
 /// Random oracle `H_seed : Seed -> FormMatrix`, mirroring `Praxis.FormOracle`.
-pub trait FormOracle {
-    fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix;
+pub trait FormOracle<F: PrimeField = Fr> {
+    fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix<F>;
 
     /// Evaluate `z_of(expand_form_vecs(params, &self.sample_forms(params, seed)), x)`
     /// without necessarily materializing `FormMatrix` or `v`.
-    fn eval_z(&self, params: &Params, seed: &Seed, x: &[Fr]) -> KPoly {
+    fn eval_z(&self, params: &Params, seed: &Seed, x: &[F]) -> KPoly<F> {
         if params.n == 0 {
             return Vec::new();
         }
@@ -59,12 +59,12 @@ pub trait FormOracle {
 
     /// Evaluate `lam(expand_form_vecs(params, &self.sample_forms(params, seed)), s)`
     /// for every `s` in `s_points` without necessarily materializing `FormMatrix` or `v`.
-    fn eval_lam_batch(&self, params: &Params, seed: &Seed, s_points: &[Fr]) -> Vec<Vec<Fr>> {
+    fn eval_lam_batch(&self, params: &Params, seed: &Seed, s_points: &[F]) -> Vec<Vec<F>> {
         if s_points.is_empty() {
             return Vec::new();
         }
         if params.n == 0 {
-            return vec![vec![Fr::zero(); params.n_vars + 1]; s_points.len()];
+            return vec![vec![F::zero(); params.n_vars + 1]; s_points.len()];
         }
         let form_mat = self.sample_forms(params, seed);
         let v = expand_form_vecs(params, &form_mat);
@@ -75,7 +75,7 @@ pub trait FormOracle {
     }
 
     /// Evaluate `lam` at a single point `s`.
-    fn eval_lam(&self, params: &Params, seed: &Seed, s: Fr) -> Vec<Fr> {
+    fn eval_lam(&self, params: &Params, seed: &Seed, s: F) -> Vec<F> {
         self.eval_lam_batch(params, seed, &[s])
             .into_iter()
             .next()
@@ -88,12 +88,23 @@ pub trait FormOracle {
 pub struct Blake3FormOracle;
 
 impl Blake3FormOracle {
-    fn sample_rq_into(
+    /// Inherent default to BN254 `Fr` so `Blake3FormOracle.sample_forms(&p, &seed)` resolves without
+    /// turbofish type annotations.
+    pub fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix<Fr> {
+        <Self as FormOracle<Fr>>::sample_forms(self, params, seed)
+    }
+
+    /// Field-generic helper to sample a `FormMatrix<F>` explicitly.
+    pub fn sample_forms_for<F: PrimeField>(&self, params: &Params, seed: &Seed) -> FormMatrix<F> {
+        <Self as FormOracle<F>>::sample_forms(self, params, seed)
+    }
+
+    fn sample_rq_into<F: PrimeField>(
         seed: &Seed,
         row: usize,
         col: Option<usize>,
         d: usize,
-        poly_out: &mut [Fr],
+        poly_out: &mut [F],
         xof_buf: &mut Vec<u8>,
     ) {
         debug_assert_eq!(poly_out.len(), d);
@@ -114,26 +125,26 @@ impl Blake3FormOracle {
         let mut reader = hasher.finalize_xof();
         reader.fill(xof_buf);
         for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.chunks_exact(64)) {
-            *dst = Fr::from_le_bytes_mod_order(chunk);
+            *dst = F::from_le_bytes_mod_order(chunk);
         }
     }
 
-    fn sample_rq(seed: &Seed, row: usize, col: Option<usize>, d: usize) -> Rq {
-        let mut out = vec![Fr::zero(); d];
+    fn sample_rq<F: PrimeField>(seed: &Seed, row: usize, col: Option<usize>, d: usize) -> Rq<F> {
+        let mut out = vec![F::zero(); d];
         let mut xof_buf = Vec::with_capacity(d * 64);
         Self::sample_rq_into(seed, row, col, d, &mut out, &mut xof_buf);
         out
     }
 }
 
-enum ColSlot {
+enum ColSlot<F: Field> {
     Zero,
     Boolean(Vec<usize>),
-    General(Vec<(usize, Fr)>),
+    General(Vec<(usize, F)>),
 }
 
 #[inline]
-fn accumulate_slot(out_row: &mut [Fr], poly: &[Fr], slot: &ColSlot, d: usize) {
+fn accumulate_slot<F: Field>(out_row: &mut [F], poly: &[F], slot: &ColSlot<F>, d: usize) {
     match slot {
         ColSlot::Zero => {}
         ColSlot::Boolean(ones) => {
@@ -171,17 +182,17 @@ fn accumulate_slot(out_row: &mut [Fr], poly: &[Fr], slot: &ColSlot, d: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_lam_cols(
+fn eval_lam_cols<F: PrimeField>(
     seed: &Seed,
     d: usize,
     active_rows: usize,
-    s_points: &[Fr],
-    s_d_plus_1: &[Fr],
-    s_pow_offset: &[Vec<Fr>],
-    row_weights: &[Vec<Fr>],
+    s_points: &[F],
+    s_d_plus_1: &[F],
+    s_pow_offset: &[Vec<F>],
+    row_weights: &[Vec<F>],
     col_start: usize,
     col_count: usize,
-    slices: &mut [&mut [Fr]],
+    slices: &mut [&mut [F]],
 ) {
     const LEAF_COLS: usize = 16;
     if col_count == 0 {
@@ -189,8 +200,8 @@ fn eval_lam_cols(
     }
     if col_count <= LEAF_COLS {
         let num_pts = s_points.len();
-        let mut acc = vec![vec![Fr::zero(); d]; num_pts];
-        let mut poly = vec![Fr::zero(); d];
+        let mut acc = vec![vec![F::zero(); d]; num_pts];
+        let mut poly = vec![F::zero(); d];
         let mut xof_buf = Vec::with_capacity(d * 64);
 
         for local_j in 0..col_count {
@@ -202,7 +213,7 @@ fn eval_lam_cols(
             let j = col_start + local_j;
 
             for a in &mut acc {
-                a.fill(Fr::zero());
+                a.fill(F::zero());
             }
             for (row, rw) in row_weights.iter().enumerate().take(active_rows) {
                 Blake3FormOracle::sample_rq_into(seed, row, Some(j), d, &mut poly, &mut xof_buf);
@@ -218,7 +229,7 @@ fn eval_lam_cols(
             }
 
             for p_idx in 0..num_pts {
-                let mut cur = Fr::zero();
+                let mut cur = F::zero();
                 for (&sp, &av) in s_pow_offset[p_idx].iter().zip(acc[p_idx].iter()) {
                     cur += sp * av;
                 }
@@ -278,19 +289,19 @@ fn eval_lam_cols(
     );
 }
 
-impl FormOracle for Blake3FormOracle {
-    fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix {
+impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
+    fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix<F> {
         let d = params.ring_d;
-        let (const_col, mat): (Vec<Rq>, Vec<Vec<Rq>>) = (0..params.rows)
+        let (const_col, mat): (Vec<Rq<F>>, Vec<Vec<Rq<F>>>) = (0..params.rows)
             .into_par_iter()
             .map(|row| {
                 let c_rq = Self::sample_rq(seed, row, None, d);
-                let row_cols: Vec<Rq> = (0..params.cols)
+                let row_cols: Vec<Rq<F>> = (0..params.cols)
                     .into_par_iter()
                     .map_init(
                         || Vec::with_capacity(d * 64),
                         |xof_buf, col| {
-                            let mut out = vec![Fr::zero(); d];
+                            let mut out = vec![F::zero(); d];
                             Self::sample_rq_into(seed, row, Some(col), d, &mut out, xof_buf);
                             out
                         },
@@ -302,11 +313,11 @@ impl FormOracle for Blake3FormOracle {
         FormMatrix { const_col, mat }
     }
 
-    fn eval_z(&self, params: &Params, seed: &Seed, x: &[Fr]) -> KPoly {
+    fn eval_z(&self, params: &Params, seed: &Seed, x: &[F]) -> KPoly<F> {
         if params.n == 0 {
             return Vec::new();
         }
-        let mut z = vec![Fr::zero(); params.n];
+        let mut z = vec![F::zero(); params.n];
         if x.is_empty() {
             return z;
         }
@@ -360,7 +371,7 @@ impl FormOracle for Blake3FormOracle {
                 .par_chunks_exact_mut(d)
                 .enumerate()
                 .for_each_init(
-                    || (vec![Fr::zero(); d], Vec::with_capacity(d * 64)),
+                    || (vec![F::zero(); d], Vec::with_capacity(d * 64)),
                     |(poly, xof_buf), (row, out_row)| {
                         if x0.is_one() {
                             Self::sample_rq_into(seed, row, None, d, out_row, xof_buf);
@@ -384,8 +395,8 @@ impl FormOracle for Blake3FormOracle {
                     .fold(
                         || {
                             (
-                                vec![Fr::zero(); active_rows * d],
-                                vec![Fr::zero(); d],
+                                vec![F::zero(); active_rows * d],
+                                vec![F::zero(); d],
                                 Vec::<u8>::with_capacity(d * 64),
                             )
                         },
@@ -408,7 +419,7 @@ impl FormOracle for Blake3FormOracle {
                     )
                     .map(|(local_z, _, _)| local_z)
                     .reduce(
-                        || vec![Fr::zero(); active_rows * d],
+                        || vec![F::zero(); active_rows * d],
                         |mut a, b| {
                             for (dst, &src) in a.iter_mut().zip(b.iter()) {
                                 *dst += src;
@@ -420,7 +431,7 @@ impl FormOracle for Blake3FormOracle {
             }
 
             if !x0.is_zero() {
-                let mut poly = vec![Fr::zero(); d];
+                let mut poly = vec![F::zero(); d];
                 let mut xof_buf = Vec::with_capacity(d * 64);
                 for row in 0..active_rows {
                     Self::sample_rq_into(seed, row, None, d, &mut poly, &mut xof_buf);
@@ -441,18 +452,18 @@ impl FormOracle for Blake3FormOracle {
         z
     }
 
-    fn eval_lam_batch(&self, params: &Params, seed: &Seed, s_points: &[Fr]) -> Vec<Vec<Fr>> {
+    fn eval_lam_batch(&self, params: &Params, seed: &Seed, s_points: &[F]) -> Vec<Vec<F>> {
         if s_points.is_empty() {
             return Vec::new();
         }
         let n_cols = params.n_vars + 1;
         let num_pts = s_points.len();
-        let mut out = vec![vec![Fr::zero(); n_cols]; num_pts];
+        let mut out = vec![vec![F::zero(); n_cols]; num_pts];
         if params.n == 0 {
             return out;
         }
         for row in &mut out {
-            row[0] = Fr::one();
+            row[0] = F::one();
         }
         let d = params.ring_d;
         if d == 0 || params.rows == 0 {
@@ -465,17 +476,17 @@ impl FormOracle for Blake3FormOracle {
 
         let mut s_d_plus_1 = Vec::with_capacity(num_pts);
         let mut s_pow_offset = Vec::with_capacity(num_pts);
-        let mut row_weights = vec![vec![Fr::zero(); num_pts]; active_rows];
+        let mut row_weights = vec![vec![F::zero(); num_pts]; active_rows];
         for (p_idx, &s) in s_points.iter().enumerate() {
             let mut offsets = Vec::with_capacity(d);
-            let mut cur_off = Fr::one();
+            let mut cur_off = F::one();
             for _ in 0..d {
                 offsets.push(cur_off);
                 cur_off *= s;
             }
             // At loop exit, `cur_off == s^d`.
             let s_pow_d = cur_off;
-            s_d_plus_1.push(s_pow_d + Fr::one());
+            s_d_plus_1.push(s_pow_d + F::one());
             s_pow_offset.push(offsets);
 
             let mut cur_rw = s_pow_d;
@@ -486,8 +497,8 @@ impl FormOracle for Blake3FormOracle {
         }
 
         // Constant column c = 0
-        let mut const_acc = vec![vec![Fr::zero(); d]; num_pts];
-        let mut poly = vec![Fr::zero(); d];
+        let mut const_acc = vec![vec![F::zero(); d]; num_pts];
+        let mut poly = vec![F::zero(); d];
         let mut xof_buf = Vec::with_capacity(d * 64);
         for (row, rw) in row_weights.iter().enumerate().take(active_rows) {
             Self::sample_rq_into(seed, row, None, d, &mut poly, &mut xof_buf);
@@ -502,7 +513,7 @@ impl FormOracle for Blake3FormOracle {
             }
         }
         for p_idx in 0..num_pts {
-            let mut sum = Fr::zero();
+            let mut sum = F::zero();
             for (&sp, &cv) in s_pow_offset[p_idx].iter().zip(const_acc[p_idx].iter()) {
                 sum += sp * cv;
             }
@@ -513,7 +524,7 @@ impl FormOracle for Blake3FormOracle {
         let active_cols = params.cols.min(params.n_vars.div_ceil(d));
         if active_cols > 0 && params.n_vars > 0 {
             let slice_len = (active_cols * d).min(params.n_vars);
-            let mut slices: Vec<&mut [Fr]> =
+            let mut slices: Vec<&mut [F]> =
                 out.iter_mut().map(|v| &mut v[1..1 + slice_len]).collect();
             eval_lam_cols(
                 seed,
@@ -534,9 +545,9 @@ impl FormOracle for Blake3FormOracle {
 }
 
 /// Pack witness slice into `slotPoly x j`, mirroring `Praxis.slotPoly` (`Praxis/Forms.lean`).
-pub fn slot_poly(params: &Params, x: &[Fr], j: usize) -> Rq {
+pub fn slot_poly<F: Field>(params: &Params, x: &[F], j: usize) -> Rq<F> {
     let d = params.ring_d;
-    let mut out = vec![Fr::zero(); d];
+    let mut out = vec![F::zero(); d];
     for (s, slot) in out.iter_mut().enumerate().take(d) {
         let idx = 1 + d * j + s;
         if idx < params.n_vars + 1 {
@@ -547,12 +558,12 @@ pub fn slot_poly(params: &Params, x: &[Fr], j: usize) -> Rq {
 }
 
 /// Evaluate the `e`-th linear form `phi A e x`, mirroring `Praxis.phi` (`Praxis/Forms.lean`).
-pub fn phi(params: &Params, a: &FormMatrix, e: usize, x: &[Fr]) -> Fr {
+pub fn phi<F: Field>(params: &Params, a: &FormMatrix<F>, e: usize, x: &[F]) -> F {
     let d = params.ring_d;
     let block = e / d;
     let offset = e % d;
     if block == 0 {
-        if offset == 0 { x[0] } else { Fr::zero() }
+        if offset == 0 { x[0] } else { F::zero() }
     } else if block - 1 < params.rows {
         let row = block - 1;
         let mut acc = x[0] * a.const_col[row][offset];
@@ -563,7 +574,7 @@ pub fn phi(params: &Params, a: &FormMatrix, e: usize, x: &[Fr]) -> Fr {
         }
         acc
     } else {
-        Fr::zero()
+        F::zero()
     }
 }
 
@@ -572,13 +583,13 @@ pub fn phi(params: &Params, a: &FormMatrix, e: usize, x: &[Fr]) -> Fr {
 ///
 /// Computed directly from the negacyclic multiplication structure in `O(n * N)` rather than
 /// calling `phi` on unit vectors.
-pub fn expand_form_vecs(params: &Params, a: &FormMatrix) -> Vec<Vec<Fr>> {
+pub fn expand_form_vecs<F: Field>(params: &Params, a: &FormMatrix<F>) -> Vec<Vec<F>> {
     let d = params.ring_d;
     let n_cols = params.n_vars + 1;
-    let mut v = vec![vec![Fr::zero(); n_cols]; params.n];
+    let mut v = vec![vec![F::zero(); n_cols]; params.n];
 
     // Block 0: e = 0 has v[0][0] = 1, all other entries 0.
-    v[0][0] = Fr::from(1u64);
+    v[0][0] = F::one();
 
     // Blocks 1..=rows
     for row in 0..params.rows {
@@ -614,7 +625,7 @@ pub fn expand_form_vecs(params: &Params, a: &FormMatrix) -> Vec<Vec<Fr>> {
 mod tests {
     use super::*;
     use crate::kummer::{HonestWeights, lam, z_of};
-    use ark_ff::Field;
+    use ark_ff::{Field, One, Zero};
     use std::rc::Rc;
     use std::time::Instant;
 
@@ -784,7 +795,7 @@ mod tests {
             assert_eq!(got, &expected, "eval_lam_batch mismatch at s={s:?}");
             assert_eq!(oracle.eval_lam(&toy, &seed, s), expected);
         }
-        assert!(oracle.eval_lam_batch(&toy, &seed, &[]).is_empty());
+        assert!(FormOracle::<Fr>::eval_lam_batch(&oracle, &toy, &seed, &[]).is_empty());
 
         // 2. Multi-leaf column-parallel path (cols = 40 > 16, unaligned N = 79, d = 2)
         let wide = Params::for_bn254_circuit(79, 4, 4, 8, 2, 2, 2, 2, 2, 5).unwrap();

@@ -1,11 +1,10 @@
-use ark_bn254::Fr;
 use ark_ff::PrimeField;
 use rand::Rng;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use crate::groups::BilinearGroups;
-use crate::params::{Params, i128_to_fr};
+use crate::params::{Params, i128_to_field, u128_to_field};
 
 /// Uniform sample from `Fin g x (Fin N -> Fin g)`, mirroring `Praxis.SearchSample`
 /// (`Praxis/Search.lean` and `Praxis/Algebra/Definitions/Sampler.lean`).
@@ -44,24 +43,23 @@ impl SearchSample {
         out
     }
 
-    /// `rField w = centeredF w`, length `N + 1` in BN254 `Fr`.
-    pub fn r_field(&self, params: &Params) -> Vec<Fr> {
-        self.r_int(params).into_iter().map(i128_to_fr).collect()
+    /// `rField w = centeredF w`, length `N + 1` in prime field `F`.
+    pub fn r_field<F: PrimeField>(&self, params: &Params) -> Vec<F> {
+        self.r_int(params).into_iter().map(i128_to_field).collect()
     }
 }
 
 /// Exact integer floor `cX (toInt x) = floor(muX x)`, mirroring `Praxis.cX` (`Praxis/Search.lean`).
 ///
 /// Works for any `x` with `x[i] in {0, 1}` (or general small non-negative integer coordinates).
-pub fn c_x(params: &Params, x: &[Fr]) -> i128 {
+pub fn c_x<F: PrimeField>(params: &Params, x: &[F]) -> i128 {
     debug_assert_eq!(x.len(), params.n_vars + 1);
     let center_a = SearchSample::center_a(params);
     // Since g is odd, h = (g + 1) / 2 + 1 is an exact integer.
     let h = (params.g as i128 + 1) / 2 + 1;
     let mut sum_2x_minus_1: i128 = 0;
     for &xi in &x[1..] {
-        let limbs = xi.into_bigint().0;
-        let val = limbs[0] as i128;
+        let val = xi.into_bigint().as_ref()[0] as i128;
         sum_2x_minus_1 += 2 * val - 1;
     }
     let num = 2 * (center_a + h) + sum_2x_minus_1 * h;
@@ -95,7 +93,7 @@ where
     }
 
     let giant_neg = B::gt_neg(&cur);
-    let shift = B::gt_scalar_mul(base, i128_to_fr(max_abs as i128));
+    let shift = B::gt_scalar_mul(base, i128_to_field::<B::Scalar>(max_abs as i128));
     let mut gamma = B::gt_add(target, &shift);
 
     let max_steps = (span / (m as u128)) + 2;
@@ -200,7 +198,7 @@ where
     // Shift interval [-max_abs, max_abs] -> [0, W] where W = 2 * max_abs.
     // Solve `shifted = s * base` for `s in [0, W]`, then `t = s - max_abs`.
     let w = 2u128.saturating_mul(max_abs);
-    let shift = B::gt_scalar_mul(base, Fr::from(max_abs));
+    let shift = B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(max_abs));
     let shifted = B::gt_add(target, &shift);
 
     // Choose mean jump size ~ sqrt(W) / 2 and 32 jump buckets.
@@ -229,7 +227,7 @@ where
             }
         };
         *slot = j;
-        jump_elems.push(B::gt_scalar_mul(base, Fr::from(j)));
+        jump_elems.push(B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(j)));
     }
 
     // Distinguished point mask: store roughly 1 in 2^dp_bits steps so DP table stays tiny.
@@ -239,7 +237,7 @@ where
     // Tame kangaroo starts at W/2 (i.e., t = 0); Wild kangaroo starts at `shifted` (offset 0).
     // Interleave tame and wild steps so we terminate immediately on first DP collision.
     let mut tame_pos: u128 = w / 2;
-    let mut tame_pt = B::gt_scalar_mul(base, Fr::from(tame_pos));
+    let mut tame_pt = B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(tame_pos));
 
     let mut wild_dist: u128 = 0;
     let mut wild_pt = shifted.clone();
@@ -260,7 +258,7 @@ where
                     let s = tame_pos - other_val;
                     if s <= w
                         && let Some(t) = diff_u128_to_i128(s, max_abs)
-                        && B::gt_scalar_mul(base, i128_to_fr(t)) == *target
+                        && B::gt_scalar_mul(base, i128_to_field::<B::Scalar>(t)) == *target
                     {
                         return Some(t);
                     }
@@ -282,7 +280,7 @@ where
                     let s = other_val - wild_dist;
                     if s <= w
                         && let Some(t) = diff_u128_to_i128(s, max_abs)
-                        && B::gt_scalar_mul(base, i128_to_fr(t)) == *target
+                        && B::gt_scalar_mul(base, i128_to_field::<B::Scalar>(t)) == *target
                     {
                         return Some(t);
                     }
@@ -354,7 +352,7 @@ where
     };
 
     let w = 2u128.saturating_mul(max_abs);
-    let shift = B::gt_scalar_mul(base, Fr::from(max_abs));
+    let shift = B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(max_abs));
     let shifted = B::gt_add(target, &shift);
 
     const NUM_JUMPS: usize = 32;
@@ -381,7 +379,7 @@ where
             }
         };
         *slot = j;
-        jump_elems.push(B::gt_scalar_mul(base, Fr::from(j)));
+        jump_elems.push(B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(j)));
     }
 
     // Distinct large escape jumps around (2 * mean_jump)..=(8 * mean_jump) used to break
@@ -406,7 +404,7 @@ where
             }
         };
         escape_dists[idx] = d;
-        escape_points.push(B::gt_scalar_mul(base, Fr::from(d)));
+        escape_points.push(B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(d)));
     }
 
     let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32).clamp(1, 20);
@@ -446,9 +444,12 @@ where
                     offset
                 };
                 let mut pt = if is_tame {
-                    B::gt_scalar_mul(base, Fr::from(pos_or_dist))
+                    B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(pos_or_dist))
                 } else {
-                    B::gt_add(shifted, &B::gt_scalar_mul(base, Fr::from(offset)))
+                    B::gt_add(
+                        shifted,
+                        &B::gt_scalar_mul(base, u128_to_field::<B::Scalar>(offset)),
+                    )
                 };
                 let mut escapes_taken: usize = 0;
 
@@ -479,7 +480,8 @@ where
                                     let s_val = tame_pos - wild_dist;
                                     if s_val <= w
                                         && let Some(t) = diff_u128_to_i128(s_val, max_abs)
-                                        && B::gt_scalar_mul(base, i128_to_fr(t)) == *target
+                                        && B::gt_scalar_mul(base, i128_to_field::<B::Scalar>(t))
+                                            == *target
                                     {
                                         *answer.lock().unwrap() = Some(t);
                                         found_flag.store(true, Ordering::Relaxed);
@@ -580,6 +582,8 @@ where
 mod tests {
     use super::*;
     use crate::groups::{Bn254Groups, ExpGroups};
+    use crate::params::i128_to_fr;
+    use ark_bn254::Fr;
 
     #[test]
     fn bsgs_finds_positive_negative_and_zero_t() {

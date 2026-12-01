@@ -1,5 +1,4 @@
-use ark_bn254::Fr;
-use ark_ff::Zero;
+use ark_ff::{FftField, PrimeField};
 
 use crate::grid::TieIdx;
 use crate::kummer::{HonestWeights, quot_p, raw_mul, reduce_p, sigma};
@@ -11,23 +10,23 @@ use crate::params::Params;
 /// `tiePoly v (honestStack v x) s` and `tieQuot v (honestStack v x) s` is a
 /// scalar multiple of `x`. This returns `(tie_poly_scalars, tie_quot_scalars)`
 /// matching `Praxis/Stack.lean` (`tiePoly`, `Ties`, `tieQuot`).
-pub fn honest_tie_scalars(
+pub fn honest_tie_scalars<F: PrimeField + FftField>(
     params: &Params,
-    beta: Fr,
-    weights: &HonestWeights,
-) -> ([Vec<Fr>; 3], [Vec<Fr>; 3]) {
+    beta: F,
+    weights: &HonestWeights<F>,
+) -> ([Vec<F>; 3], [Vec<F>; 3]) {
     let n = params.n;
     let m = params.m;
 
     // polyU scalar coefficients: Uw[k] for k in 0..n
-    let poly_u: Vec<Fr> = (0..n).map(|k| weights.uw(k)).collect();
+    let poly_u: Vec<F> = (0..n).map(|k| weights.uw(k)).collect();
     // polyV scalar coefficients: Vw[k/2] for even k, 0 for odd k
-    let poly_v: Vec<Fr> = (0..n)
+    let poly_v: Vec<F> = (0..n)
         .map(|k| {
             if k % 2 == 0 {
                 weights.vw(k / 2)
             } else {
-                Fr::zero()
+                F::zero()
             }
         })
         .collect();
@@ -38,7 +37,7 @@ pub fn honest_tie_scalars(
     let sig_z_mp1 = sigma(beta, m + 1, &weights.z);
 
     let sub_vecs =
-        |a: Vec<Fr>, b: Vec<Fr>| -> Vec<Fr> { a.into_iter().zip(b).map(|(x, y)| x - y).collect() };
+        |a: Vec<F>, b: Vec<F>| -> Vec<F> { a.into_iter().zip(b).map(|(x, y)| x - y).collect() };
 
     // t1: polyU * sigma_m(z) - polyV * sigma_{m-1}(z)
     let t1 = sub_vecs(raw_mul(&poly_u, &sig_z_m), raw_mul(&poly_v, &sig_z_mm1));
@@ -51,7 +50,7 @@ pub fn honest_tie_scalars(
     let t3 = sub_vecs(raw_mul(&poly_v, &sig_z_mp1), raw_mul(&sig_u_mp1, &sig_z_m));
 
     // Sanity check: Ties condition (`reduceP n c0 (tiePoly s) == 0`) must hold identically.
-    let c0 = params.c0_fr();
+    let c0 = params.c0_field::<F>();
     debug_assert!(reduce_p(n, c0, &t1).iter().all(|c| c.is_zero()));
     debug_assert!(reduce_p(n, c0, &t2).iter().all(|c| c.is_zero()));
     debug_assert!(reduce_p(n, c0, &t3).iter().all(|c| c.is_zero()));

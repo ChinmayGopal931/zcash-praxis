@@ -23,15 +23,21 @@ pub use dec::decrypt;
 pub use enc::{Ciphertext, Coins, PublicParams, SparsePublicParams, encrypt, encrypt_with_coins};
 pub use error::{PraxisError, Result};
 pub use forms::{Blake3FormOracle, FormOracle, Seed};
-pub use groups::{BilinearGroups, Bn254Groups, ExpGroups};
+pub use groups::{
+    BilinearGroups, Bn254Groups, Bw6761Groups, ExpGroups, ExpGroupsBw6761, ExpGroupsFor,
+};
 pub use keys::{Blake3Kdf, Header, Kdf, Msg};
-pub use params::{MAX_SAFE_D_DEG, MAX_SAFE_GATES, MAX_SAFE_N, MAX_SAFE_VARS, Params};
+pub use params::{CurveId, MAX_SAFE_D_DEG, MAX_SAFE_GATES, MAX_SAFE_N, MAX_SAFE_VARS, Params};
 pub use qap::{QapData, QapTauEval, RowPoints, SparseQap};
 pub use relation::{Gate, Relation, SparseForm};
 pub use search::{find_t_auto, find_t_bsgs, find_t_kangaroo, find_t_kangaroo_parallel};
 pub use wire::{
-    decrypt_streaming_bn254, encrypt_streaming_bn254, encrypt_streaming_bn254_with_coins,
-    params_fingerprint, read_ciphertext_bn254, wire_byte_len, write_ciphertext_bn254,
+    WIRE_HEADER_BYTES, WIRE_HEADER_BYTES_V2, WIRE_VERSION, WIRE_VERSION_V2,
+    decrypt_streaming_bn254, decrypt_streaming_bw6_761, encrypt_streaming_bn254,
+    encrypt_streaming_bn254_with_coins, encrypt_streaming_bw6_761,
+    encrypt_streaming_bw6_761_with_coins, params_fingerprint, params_fingerprint_v2,
+    read_ciphertext_bn254, read_ciphertext_bn254_v2, read_ciphertext_bw6_761, wire_byte_len,
+    wire_byte_len_v2, write_ciphertext_bn254, write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
 };
 
 #[cfg(test)]

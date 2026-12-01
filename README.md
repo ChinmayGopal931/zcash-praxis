@@ -9,39 +9,45 @@ Practical Witness Encryption (**Praxis**) targeting **Zcash Ironwood (NU6.3)** c
 
 ## Architecture & Trust Model
 
-Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendly while Praxis requires a Type-3 bilinear pairing (`BilinearGroups q`), `zcash-praxis` keeps the Praxis witness encryption layer on **BN254** (inheriting `praxis-lean`'s `Params.main`, `Praxis.correctness`, and `Praxis.extraction`) and supports three complementary application architectures:
+Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendly while Praxis requires a Type-3 bilinear pairing (`BilinearGroups q`), `zcash-praxis` supports dual outer-curve backends — **BN254** (~100-bit target, inheriting `praxis-lean`'s `Params.main`, `Praxis.correctness`, `Praxis.extraction`, Metal GPU acceleration, and EVM interop) and **BW6-761** (~128-bit target for **zero-CRT native `BLS12-377` Groth16** verification) — across five complementary application architectures:
 
-1. **Cut-and-Choose Verifiable Witness Encryption (`vwe_swap.rs`, `ZVWE` v1 — Pre-Payment Buyer Verification):**
-   - Solves the buyer's fair-exchange dilemma (*"how do I know before paying that providing the proof will unlock the real adaptor key?"*).
-   - Locks a 255-bit Pallas adaptor secret `s` (`Y = s · SpendAuthG`) directly to an Architecture A pairing-verifier `Relation<Fr>` (zero `MQCommit`, zero shared secret, zero online seller/oracle) using non-interactive **Fiat-Shamir cut-and-choose with additive blinding** (`R_i + D_i == Y`).
-   - **Before paying a single zatoshi**, the buyer checks `R_i + D_i == Y` for all `k_total` rounds, verifies the unbiasable BLAKE3 Fiat-Shamir `OPEN`/`CLOSED` split, and deterministically replays BN254 `encrypt_streaming_bn254_with_coins` in parallel across all opened rounds (`Pr[seller cheat] <= 1 / C(k_total, k_open)`).
-   - **After paying**, the buyer decrypts the first honest closed ciphertext `CT_j → r_j`, recovers `s = r_j + d_j`, and verifies `s · SpendAuthG == Y` (automatically falling through to subsequent closed rounds if any individual closed ciphertext is corrupted).
-2. **Architecture A (Trustless Pairing-Verifier WE — `groth16_*`, `pallas_in_groth16`, `ironwood_in_groth16`, `arch_a_we`):**
-   - Proves authentic Zcash Ironwood cryptography (`P128Pow5T3` Poseidon, 1,024-table private Sinsemilla lookup, `CommitIvk`, `NoteCommit`, `DeriveNullifier`, Orchard `MerkleCRH`, and depth-32 Merkle + block finality) inside BN254 Groth16 R1CS, and compiles optimal Ate Groth16 pairing verifiers into Praxis Boolean quadratic `Relation<Fr>` gates.
+1. **Single-Ciphertext `zk-PoCE` (`zk_poce.rs`, `ZVP2` v1 — Constant-Round Pre-Payment VWE, `k = 1`):**
+   - Replaces `k = 40` Cut-and-Choose with a single-ciphertext (`k = 1`, `~20×` smaller wire size) non-interactive **Zero-Knowledge Proof of Correct Encryption** locking a 254-bit adaptor secret `r_sample` (`Y = (r_sample + d_offset) · G_adaptor`) across both **Pallas (`SpendAuthG`)** and **Secp256k1** (33B SEC1 & 64B EVM).
+   - Streams the `ZCPX` v1 ciphertext through BLAKE3 Fiat-Shamir RLC (`~225`-bit Schwartz–Zippel challenges `rho_1, rho_2`), validates every `G1`/`G2` point (including prime-order subgroup membership) and folds them via parallel Pippenger `VariableBaseMSM`, proves `ValidCoins` + factored `(e_1, e_2, kappa, alpha_kappa)` + `G_T^kappa` + BLAKE3 KDF in a reusable native-`Fr` `LegoGroth16` `Comm_slot` (`434,073` constraints, `19` slot vars, `16` public inputs), and binds `(Comm_slot, r_slot_pt, C_1, C_2, CT.gt, R)` via a 16-limb `128`-bit cross-group Sigma protocol.
+2. **BW6-761 / Native `BLS12-377` 2-Chain WE (`groth16_bls12_377.rs`, `ZCPX` v2):**
+   - Exploits the 2-chain identity `Fq_BLS12_377 == Fr_BW6_761` for **zero CRT overhead** (`377` contiguous Boolean wires/`FqVar`, `max_products_per_gate <= 12`, `0` carries) in `Relation<Bw6Fr>`.
+   - Enforces full on-curve/non-identity checks (`y * inv_y == 1`), `G1` `[x^2]P + φ(P) == O` and `G2` `[x]B == ψ(B)` subgroup checks with `dx_inv` guards, `w0`-free witness-assisted final exponentiation, `1`-gate `< r_BLS12_377` canonical public input checks, and both `PublicInputMode::Pinned` and `PublicInputMode::Dynamic` over `ZCPX` v2 streaming WE.
+3. **Cut-and-Choose Verifiable Witness Encryption (`vwe_swap.rs`, `ZVWE` v1 — Transparent Pre-Payment VWE):**
+   - Transparent alternative to `zk-PoCE` (zero CRS setup) locking a 255-bit Pallas adaptor secret `s` (`Y = s · SpendAuthG`) to an Architecture A pairing-verifier `Relation<Fr>` using non-interactive **Fiat-Shamir cut-and-choose with additive blinding** (`R_i + D_i == Y`).
+   - **Before paying**, the buyer checks `R_i + D_i == Y`, verifies the BLAKE3 Fiat-Shamir `OPEN`/`CLOSED` split, and deterministically replays BN254 `encrypt_streaming_bn254_with_coins` across all opened rounds (`Pr[seller cheat] <= 1 / C(k_total, k_open)`). **After paying**, the buyer decrypts the first honest closed ciphertext `CT_j → r_j` and recovers `s = r_j + d_j` (`s · SpendAuthG == Y`).
+4. **Architecture A (Trustless Pairing-Verifier WE — `groth16_*`, `pallas_in_groth16`, `ironwood_in_groth16`, `arch_a_we`):**
+   - Proves authentic Zcash Ironwood cryptography (`P128Pow5T3` Poseidon, 1,024-table private Sinsemilla lookup, `CommitIvk`, `NoteCommit`, `DeriveNullifier`, Orchard `MerkleCRH`, and depth-32 Merkle + block finality) inside BN254 Groth16 R1CS, and compiles optimal Ate Groth16 pairing verifiers into Praxis Boolean quadratic `Relation<Fr>` gates (with `groth16_fused` achieving **3×88-bit CRT + `w=4` NAF** in `2,966,182` vars / `15,149` gates).
    - `arch_a_we.rs` executes end-to-end streaming BN254 WE (`N = 2,816`, `8.76 MiB`) locked directly to a native-`Fr` `Fr2` pairing-verifier `Relation<Fr>` where the encryptor never sees the proof witness.
-3. **Architecture B & Hardened v2 Demo Apps (`usecases.rs`, `secure_apps.rs`, `ZPXE` v1):**
+5. **Architecture B & Hardened v2 Demo Apps (`usecases.rs`, `secure_apps.rs`, `ZPXE` v1):**
    - Compiles Ironwood-bound Boolean predicates (exact 64-bit `v_new >= min_price` inequalities + zero-aux-var Boolean `MQCommit`) directly into BN254 Praxis `Relation<Fr>` without a Groth16 pairing circuit in Praxis.
    - `secure_apps.rs` hardens both demo apps with strict **public/private file separation** (zero merchant secrets in `LISTING.zcpxe`, zero buyer spending keys in `BUYER_PROOF.json`), `zcashd`/`zebra` `ZcashRpcOrchardBundle` binding, serialized `TrustlessIronwoodPayCircuit` / `TrustlessIronwoodSwapCircuit` BN254 Groth16 proofs, `network`/`expiry_block_height`/`min_confirmations`/`listing_id` replay protection, full `ZPXE` manifest AAD authentication, and selectable `SecurityProfile` (`LaptopDemo` / `Hardened`).
 
 ### Security & Trust Comparison
 
-| Property | Hardened Marketplace (`secure_apps.rs`, Arch B) | Architecture A WE (`arch_a_we.rs`) | Cut-and-Choose VWE (`vwe_swap.rs`, `ZVWE` v1) |
-|---|---|---|---|
-| Arbitrary file encryption (hybrid AEAD) | Yes (`ZPXE` + manifest AAD) | Yes (`ZPXE` + manifest AAD) | Adaptor key `Y = s · SpendAuthG` (255-bit) |
-| Zero online merchant/oracle needed after paying | No (`market-settle` verifies Groth16 & issues unlock) | **Yes** (encryptor never sees witness) | **Yes** (zero interaction after `ZVWE` publish) |
-| Buyer verifies ciphertext isn't junk **before** paying | No | No | **Yes** (`1 - 1 / C(k, k/2)` soundness via replay) |
-| Buyer verifies secret unlocks exact key `Y = s·G` **before** paying | N/A | No | **Yes** (`R_i + D_i == Y` for all rounds) |
-| Laptop profile vs. production `Params::main_bn254()` | Interactive profiles (`N=256`); explicitly labeled | Interactive (`N=2,816`) | Interactive (`N=2,816`, configurable `--rounds`) |
+| Property | Hardened Marketplace (`secure_apps.rs`, Arch B) | Architecture A WE (`arch_a_we.rs`) | Cut-and-Choose VWE (`vwe_swap.rs`, `ZVWE` v1) | Single-Ciphertext `zk-PoCE` (`zk_poce.rs`, `ZVP2` v1) | BW6-761 / BLS12-377 2-Chain (`groth16_bls12_377.rs`, `ZCPX` v2) |
+|---|---|---|---|---|---|
+| Arbitrary file / secret encryption | Yes (`ZPXE` + manifest AAD) | Yes (`ZPXE` + manifest AAD) | Adaptor key `Y = s · SpendAuthG` (255-bit) | Adaptor key `Y = s · G` (Pallas or Secp256k1/EVM) | Yes (`ZCPX` v2 streaming WE, `0` CRT) |
+| Zero online merchant/oracle needed after paying | No (`market-settle` verifies Groth16 & issues unlock) | **Yes** (encryptor never sees witness) | **Yes** (zero interaction after `ZVWE` publish) | **Yes** (zero interaction after `ZVP2` publish) | **Yes** (encryptor never sees BLS12-377 witness) |
+| Buyer verifies ciphertext isn't junk **before** paying | No | No | **Yes** (`1 - 1 / C(k, k/2)` soundness via replay) | **Yes** (`~225`-bit RLC + `128`-bit `LegoGroth16` `Comm_slot`) | N/A (trustless WE layer; combinable with `zk-PoCE`) |
+| Buyer verifies secret unlocks exact key `Y = s·G` **before** paying | N/A | No | **Yes** (`R_i + D_i == Y` for all rounds) | **Yes** (16-limb Sigma + `Y = R + d·G`, `k = 1`) | N/A |
+| Profile / Outer Curve | BN254 interactive (`N=256`); explicitly labeled | BN254 (`N=2,816`) | BN254 (`N=2,816`, `--rounds`) | BN254 (`N=2,816`, `k = 1`, `<= 256 MiB` CT) | **BW6-761** (~128-bit target, `Pinned` / `Dynamic`) |
 
-> **Honest security note:** Interactive CLI/demo profiles (`LaptopDemo`, `Hardened`, `arch-a-demo`, `vwe-demo`) use laptop-sized Praxis `Params` (`N = 256..2,816`) for multi-second execution and explicitly print their parameter set. Full ~100-bit security requires `Params::main_bn254()` (`N = 391,693`, `gates_max = 1,694`, `U = 2,048`, `7.88 GiB` `ZCPX` wire size).
+> **Honest security note:** Interactive CLI/demo profiles (`LaptopDemo`, `Hardened`, `arch-a-demo`, `vwe-demo`, `zkpoce-*`, compact `bw6-demo`) use laptop-sized Praxis `Params` (`N = 256..2,816`) for multi-second execution and explicitly print their parameter set. Full ~100-bit BN254 security requires `Params::main_bn254()` (`N = 391,693`, `gates_max = 1,694`, `U = 2,048`, `7.90 GiB` `ZCPX` v1) or `Params::for_bn254_in_bn254()` (`N = 2,966,182`, `gates_max = 15,149`, `U = 256`, `59.64 GiB` `ZCPX` v1); ~128-bit BW6-761 security uses `Params::main_bw6_761()` (`N = 800,000`, `gates_max = 2,420`, `U = 512`, `39.06 GiB` `ZCPX` v2) or `bls12_377_groth16_params(1, Pinned)` (`N = 1,400,000`, `gates_max = 3,740`, `U = 64`, `68.28 GiB` `ZCPX` v2).
 
 ---
 
 ## Binary Wire Formats
 
-- **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`~7.88 GiB` at `Params::main_bn254()`), produced by coalesced `1–2 MiB` `rayon`-parallel streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) with 10-bit signed Booth comb tables and opened in constant RAM (`56.3 MiB` RSS for streaming forms at `Params.main`) by parallel streaming decryption (`decrypt_streaming_bn254`, using Pippenger `VariableBaseMSM`, mixed projective+affine folding, batched 128-bit RLC `G2` subgroup checks, and byte-skipping for unused or `x[i] == 0` entries).
+- **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`102`-byte header, `8,483,999,110` bytes = **`7.90 GiB`** at `Params::main_bn254()`), produced by coalesced `1–2 MiB` `rayon`-parallel streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) with 10-bit signed Booth comb tables and opened in constant RAM (`56.3 MiB` RSS for streaming forms at `Params.main`) by parallel streaming decryption (`decrypt_streaming_bn254`, using Pippenger `VariableBaseMSM`, mixed projective+affine folding, batched 128-bit RLC `G2` subgroup checks, and byte-skipping for unused or `x[i] == 0` entries).
+- **`ZCPX` v2 (`praxis-core::wire`)**: Dual-curve streaming ciphertext format (`WIRE_VERSION_V2 = 2`, **`103`-byte header** `WIRE_HEADER_BYTES_V2` with explicit `CurveId` byte `1 = Bn254` / `2 = Bw6761` and `params_fingerprint_v2`). Supports both BN254 and **BW6-761** (`G1 = 96 B`, `G2 = 96 B`, `GT = 576 B`, `39.06 GiB` at `Params::main_bw6_761()`), with `encrypt_streaming_bw6_761[_with_coins]` and `decrypt_streaming_bw6_761` using a 128-trial Four-Russians (`w = 5`) batched `Bw6SubgroupChecker` for BW6-761 `G1`/`G2` cofactor rejection.
+- **`ZVP2` v1 (`praxis-ironwood::zk_poce`)**: Single-ciphertext `zk-PoCE` bundle (`ZVP2` 4B magic + version `1` u32 LE + bounded JSON `ZkPoceBundleHeader` + `ZkPoceProof` holding `LegoGroth16` proof, `Comm_slot`, `r_slot_pt`, and 16-limb cross-group Sigma transcript + single raw `ZCPX` v1 ciphertext, `k = 1`, `4.61 MiB` for `vwe_arch_a_praxis_params()`). Enforces `MAX_ZVP2_HEADER_BYTES = 16 MiB`, `MAX_ZVP2_PROOF_BYTES = 16 MiB`, and `MAX_ZVP2_CT_BYTES = 256 MiB`.
 - **`ZPXE` v1 (`praxis-ironwood::envelope`)**: Hybrid authenticated envelope combining a UTF-8 JSON manifest (authenticated as AEAD AAD), BLAKE3 keyed XOF stream cipher + constant-time Encrypt-then-MAC for arbitrary-length files, and a trailing `ZCPX` stream encrypting the 256-bit DEK.
-- **`ZVWE` v1 (`praxis-ironwood::vwe_swap`)**: Compact binary Cut-and-Choose VWE bundle storing the JSON header (manifest, `Y`, all `(R_i, D_i, ct_blake3_i)` commitments, 64-byte `(r_i, round_seed_i)` openings for `OPEN`, and `d_j` offsets for `CLOSED`) followed by raw `ZCPX` ciphertexts only for `CLOSED` rounds.
+- **`ZVWE` v1 (`praxis-ironwood::vwe_swap`)**: Compact binary Cut-and-Choose VWE bundle storing the JSON header (manifest, `Y`, all `(R_i, D_i, ct_blake3_i)` commitments, 64-byte `(r_i, round_seed_i)` openings for `OPEN`, and `d_j` offsets for `CLOSED`) followed by raw `ZCPX` ciphertexts only for `CLOSED` rounds (`92.13 MiB` at `k = 40`).
 
 ---
 
@@ -49,34 +55,36 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 
 | Crate / Module | Responsibility | Formal Spec / Role |
 |---|---|---|
-| `praxis-core::params` | `Params`, `Params::main_bn254()`, `Params::for_bn254_in_bn254()`, `Params::for_bn254_circuit()`, `Params::validate_bn254()` (`Params.Valid` + `BetaLaws` + `KummerIrreducible`) | `praxis-lean/Praxis/{Params,Constants}.lean` |
-| `praxis-core::relation` | Generic Boolean quadratic-gate `Gate<F>`, `Relation<F>`, `InShape`, `Sat` | `praxis-lean/Praxis/Relation.lean` |
-| `praxis-core::qap` | Constructive `RowPoints::construct_bn254`, dense `QapData`, and scalable `O(D log D)` `SparseQap` (coset-factorized `Z_gates(X) = P_delta(X^U)`, `O(N)` factorial `Z0'`, coset FFTs, 2-piece CRT, `O(D)` `hk` linear division) | `praxis-lean/Praxis/{Domain,QAP}.lean` |
-| `praxis-core::forms` | Negacyclic ring `R_q = F_q[Y]/(Y^d + 1)`, parallel zero-expansion `Blake3FormOracle::{eval_z, eval_lam_batch, sample_forms}` (`56.3 MiB` peak RSS at `Params.main`), `phi` | `praxis-lean/Praxis/Forms.lean` |
-| `praxis-core::kummer` | Kummer field `F_q[X]/(X^n - c0)`, `sigma`, `kmul`, `Uw`, `Vw`, `lam`, `HonestWeights::compute_streaming` | `praxis-lean/Praxis/Kummer.lean` |
-| `praxis-core::grid`, `stack` | Grid `Leg`/`Cell` indexing, honest rank-1 `weight`, `w_key`, `tie_poly`/`tie_quot` | `praxis-lean/Praxis/{Grid,Stack}.lean` |
-| `praxis-core::search` | Centered grid sampler, `c_x`, BSGS (`find_t_bsgs`), multi-threaded Pollard's Kangaroo with zero-alloc `gt_u64_tag` and 2-stage sub-Gaussian `[-6σ_t, +6σ_t]` windowing (`find_t_auto_windowed`) | `praxis-lean/Praxis/Search.lean` |
-| `praxis-core::groups`, `gpu` | `BilinearGroups`, `ExpGroups`, `Bn254Groups` (10-bit signed Booth `G1`/`G2` comb tables, `multi_pairing`, zero-alloc `gt_u64_tag`), plus `--features gpu` Apple Silicon **Metal** backend (`Fq`/`Fq2` Montgomery, Booth batch encode, parallel `Fq12` Kangaroo) with automatic CPU fallback | `praxis-lean/Praxis/Setting.lean` |
-| `praxis-core::published`, `wire` | Canonical `ZCPX` wire format (`7.90 GiB` at `Params.main`), coalesced `1–2 MiB` parallel-serialized `encrypt_streaming_bn254[_with_coins]` & constant-RAM Pippenger-MSM `decrypt_streaming_bn254` | `praxis-lean/Praxis/Published.lean` |
-| `praxis-core::keys`, `enc`, `dec` | `Blake3Kdf`, `encrypt`, `decrypt`, and factored `2*K1 + 2*Mq + Wr + 1` (`418` pairings/sector at `Params.main`) `eval_lambda_comb` cross-checked against literal Lean `evalComb` | `praxis-lean/Praxis/{Keys,Enc,Dec}.lean` |
+| `praxis-core::params` | `CurveId::{Bn254, Bw6761}`, `Params::main_bn254()`, `Params::for_bn254_in_bn254()`, `Params::main_bw6_761()` (`2^46 * 3 \| (q - 1)`), `Params::for_{bn254,bw6_761}_circuit()`, `validate_for_field::<F>()`, `validate_{bn254,bw6_761}()` | `praxis-lean/Praxis/{Params,Constants}.lean` |
+| `praxis-core::relation` | Generic Boolean quadratic-gate `Gate<F>`, `Relation<F>`, `pad_to_params_for_field`, `InShape`, `Sat` | `praxis-lean/Praxis/Relation.lean` |
+| `praxis-core::qap` | Generic `RowPoints<F>::construct`, `QapData<F>`, `HonestQuotient<F>`, and `O(D log D)` `SparseQap<F>` (coset-factorized `Z_gates(X) = P_delta(X^U)`, `O(N)` factorial `Z0'`, coset & Mixed-Bluestein FFTs, 2-piece CRT, `O(D)` `hk` linear division) | `praxis-lean/Praxis/{Domain,QAP}.lean` |
+| `praxis-core::forms` | Generic negacyclic ring `Rq<F> = F[Y]/(Y^d + 1)`, parallel zero-expansion `Blake3FormOracle::{eval_z, eval_lam_batch, sample_forms_for}` (`56.3 MiB` peak RSS at `Params.main`), `phi` | `praxis-lean/Praxis/Forms.lean` |
+| `praxis-core::kummer` | Generic Kummer field `KPoly<F> = F[X]/(X^n - c0)`, `sigma`, `kmul`, `Uw`, `Vw`, `lam`, `HonestWeights<F>::compute_streaming` | `praxis-lean/Praxis/Kummer.lean` |
+| `praxis-core::grid`, `stack` | Generic grid `Leg`/`Cell` indexing, honest rank-1 `weight<F>`, `w_key`, `honest_tie_scalars<F>` | `praxis-lean/Praxis/{Grid,Stack}.lean` |
+| `praxis-core::search` | Generic centered grid sampler, `c_x<F>`, BSGS (`find_t_bsgs`), multi-threaded Pollard's Kangaroo with zero-alloc `gt_u64_tag` and 2-stage sub-Gaussian `[-6σ_t, +6σ_t]` windowing (`find_t_auto_windowed`) | `praxis-lean/Praxis/Search.lean` |
+| `praxis-core::groups`, `gpu` | `BilinearGroups`, `ExpGroupsFor<F>` (`ExpGroups`, `ExpGroupsBw6761`), `Bn254Groups`, `Bw6761Groups` (10-bit signed Booth `G1`/`G2` comb tables, `bw6_multi_pairing_affine`), plus `--features gpu` Apple Silicon **Metal** backend (`Fq`/`Fq2` Montgomery, Booth batch encode, parallel `Fq12` Kangaroo) with automatic CPU fallback | `praxis-lean/Praxis/Setting.lean` |
+| `praxis-core::published`, `wire` | Canonical `ZCPX` v1 (`7.90 GiB` BN254) and `ZCPX` v2 (`103 B` header, `CurveId`, `39.06 GiB` `main_bw6_761`), streaming `encrypt_streaming_{bn254,bw6_761}[_with_coins]` & constant-RAM Pippenger-MSM `decrypt_streaming_{bn254,bw6_761}` (Four-Russians `Bw6SubgroupChecker`) | `praxis-lean/Praxis/Published.lean` |
+| `praxis-core::keys`, `enc`, `dec` | `Blake3Kdf`, generic `encrypt_with_coins<B,H,K,R>`, `decrypt<B,H,K>`, and factored `2*K1 + 2*Mq + Wr + 1` `eval_lambda_comb` cross-checked against literal Lean `evalComb` | `praxis-lean/Praxis/{Keys,Enc,Dec}.lean` |
 | `praxis-ironwood::types`, `ironwood_crypto`, `poseidon_constants` | Deployed Ironwood Pallas bases (`NullifierK`, `ValueCommitV/R`, `SpendAuthG`, `CommitIvkR`, `NoteCommitR`, Sinsemilla `Q`s), exact `P128Pow5T3` Poseidon, `FullIronwoodActionWitness::satisfies_full_action_spec`, and `zcashd`/`zebra` `ZcashRpcOrchardBundle` JSON roundtrip | `zcash/ironwood/Zcash/Circuits/Action/{Spec,DeriveNullifier,RealBases}.lean`, `Poseidon/Constants.lean` |
 | `praxis-ironwood::sinsemilla`, `sinsemilla_generators` | All 1,024 deployed Pallas Sinsemilla generators `S[0..1024]` (`OnceLock` cached), Jacobian `incomplete_add` `⸭` (0 inversions), `CommitIvk`, `NoteCommit`, depth-32 `MerkleCRH` | `zcash/ironwood/Zcash/Circuits/Specs/{Sinsemilla,SinsemillaGenerators}.lean`, `Sinsemilla/Merkle.lean` |
-| `praxis-ironwood::compiler`, `bn254_verifier` | `BooleanRelationBuilder` + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets | `praxis-lean/Praxis/Relation.lean` |
-| `praxis-ironwood::k6_curve`, `groth16_pairing`, `groth16_fused`, `groth16_2chain` | Genuine Cocks–Pinch `k = 6` curve `Cp6` (`ScalarField = Fr_BN254`, 511-bit `Fp`, `ark-ec::Pairing` + `ark-groth16`) and Groth16 optimal Ate pairing verifiers: baseline (`groth16_pairing`), compressed 3×90-bit fused CRT (`groth16_fused`, `3.11M` vars / `15,765` gates), and `groth16_2chain` (`Cp6` `5×112`-bit CRT + native `Fr6` `Params.main` prototype) | Architecture A verifier |
+| `praxis-ironwood::compiler`, `bn254_verifier` | Generic `BooleanRelationBuilder<F: PrimeField = Fr>` (`new_for_field()`) + CRT-sound 4×64-bit non-native BN254 `Fq`/`Fq2`/`G1`/`G2` gadgets | `praxis-lean/Praxis/Relation.lean` |
+| `praxis-ironwood::k6_curve`, `groth16_pairing`, `groth16_fused`, `groth16_2chain` | Genuine Cocks–Pinch `k = 6` curve `Cp6` (`ScalarField = Fr_BN254`, 511-bit `Fp`, `ark-ec::Pairing` + `ark-groth16`) and BN254 Groth16 verifiers: baseline (`groth16_pairing`), compressed **3×88-bit CRT + `w=4` NAF** (`groth16_fused`, `2,966,182` vars / `15,149` gates), and `groth16_2chain` (`Cp6` `5×112`-bit CRT + native `Fr6` `Params.main` prototype) | Architecture A BN254 verifier |
+| `praxis-ironwood::groth16_bls12_377` | Native zero-CRT `BLS12-377` Groth16 optimal Ate pairing verifier in `Relation<Bw6Fr>` (`Fq_BLS12_377 == Fr_BW6_761`), `PublicInputMode::{Pinned, Dynamic}`, `G1`/`G2` subgroup & torsion checks, `1`-gate `< r` canonical public inputs, strict witness assignment, & `ZCPX` v2 WE | Architecture A BW6-761 2-chain verifier |
 | `praxis-ironwood::groth16_bridge`, `trustless_circuit` | Outer BN254 Groth16 circuits: `IronwoodActionStatementCircuit`, `TrustlessIronwoodPayCircuit`, and `TrustlessIronwoodSwapCircuit` (in-circuit depth-32 BN254 Poseidon Merkle inclusion + `v_new >= min_price` + block finality + `OnceLock` PK/VK caches) | Outer BN254 SNARK layer |
 | `praxis-ironwood::pallas_in_groth16`, `ironwood_in_groth16`, `merkle_folding` | Non-native Pallas `Fp` gadgets in BN254 R1CS (Sparse-MDS `P128Pow5T3` Poseidon, 32×32 Sinsemilla lookup, `CommitIvk`, `NoteCommit`, `DeriveNullifier`, `MerkleCRH`) + **Nova-style blinded-chain NIFS + LegoGroth16 committed-witness slot Decider** (`L ∈ {1, 2, 4}` levels/step) proving full depth-32 Orchard Actions on Apple Silicon | Non-native Pallas-in-BN254 + IVC Folding |
 | `praxis-ironwood::rpc`, `kat` | Live zero-dep `zcashd`/`zebra`/Crosslink PoS JSON-RPC 2.0 client (`ZcashRpcClient` + `MockZcashRpcServer`) + canonical Lean 4 differential KAT verifier (`kats/{praxis,ironwood}_lean_kats.json`, `scripts/lean-kats/*.lean`, `.github/workflows/lean-kats.yml`) | Light-client RPC & Formal KATs |
 | `praxis-ironwood::arch_a_we` | End-to-end Architecture A streaming BN254 WE (`N = 2,816`, `8.76 MiB`) locked directly to a native-`Fr` `Fr2` pairing-verifier `Relation<Fr>` (zero `MQCommit`, zero shared secret) | Architecture A WE |
 | `praxis-ironwood::envelope`, `mq_commit` | Hybrid `ZPXE` BLAKE3 Encrypt-then-MAC AEAD envelope (with manifest AAD) + zero-auxiliary-variable Boolean `MQ` one-way commitment | Hybrid WE layer |
 | `praxis-ironwood::usecases`, `secure_apps` | File-based Atomic Swap & Pay-to-Decrypt POCs (`usecases`) plus hardened v2 apps (`secure_apps`) with strict public/private file separation, pinned VK, RPC bundles, serialized Groth16 proofs, and replay/expiry/finality enforcement | Realistic Demo Apps |
-| `praxis-ironwood::vwe_swap` | Non-interactive Fiat-Shamir Cut-and-Choose VWE (`ZVWE` v1) with additive Pallas blinding (`R_i + D_i == Y`), fast-fail pre-payment checks, zero-alloc streaming BLAKE3 replay, and closed-round fallback resilience | Verifiable WE (VWE) |
-| `praxis-cli` (`zcash-praxis`) | Unified CLI for parameter inspection, benchmarks, Ironwood verification, Groth16 compilation, live `--rpc-url`/`--rpc-user`/`--rpc-pass` settlement, `vwe-*`, `market-*`, `swap-*`, `pay-*`, `demo-secure`, `vwe-demo`, and `arch-a-demo` | CLI binary |
+| `praxis-ironwood::zk_poce` | Single-ciphertext `zk-PoCE` (`ZVP2` v1, `k = 1`): streaming BLAKE3 RLC + parallel Pippenger MSM + `LegoGroth16` `Comm_slot` (`434,073` R1CS) + 16-limb Sigma across `PallasSpendAuthCurve` & pure-`ark-ff` `Secp256k1Curve` (33B SEC1 & 64B EVM) | Single-Ciphertext VWE (`ZVP2`) |
+| `praxis-ironwood::vwe_swap` | Non-interactive Fiat-Shamir Cut-and-Choose VWE (`ZVWE` v1) with additive Pallas blinding (`R_i + D_i == Y`), fast-fail pre-payment checks, zero-alloc streaming BLAKE3 replay, and closed-round fallback resilience | Cut-and-Choose VWE (`ZVWE`) |
+| `praxis-cli` (`zcash-praxis`) | Unified CLI for parameter inspection (`params-info`), benchmarks (`bench`), Ironwood verification, Groth16 compilation (`groth16-{compile,fused}`, `pallas-groth16`), `zkpoce-*`, `bw6-demo` (`groth16-bls12-377`), `vwe-*`, `market-*`, `rpc-{info,sync}`, `swap-*`, `pay-*`, `demo-secure`, and `arch-a-demo` | CLI binary |
 
 ---
 
 ## Performance & Circuit Evolution (`a7beb3f` → Present)
 
-Tracking verified Apple Silicon (10-core, `--release`) throughput, end-to-end `Params.main` runtimes, and Groth16 verifier circuit size from the initial commit (`a7beb3f`) through the latest optimization & mainnet-readiness milestones:
+Tracking verified Apple Silicon (10-core, `--release`) throughput, end-to-end `Params.main` runtimes, and Groth16 verifier circuit size from the initial commit (`a7beb3f`) through the latest optimization, `zk-PoCE`, and `BW6-761` milestones:
 
 ```mermaid
 xychart-beta
@@ -101,38 +109,43 @@ xychart-beta
 ```mermaid
 xychart-beta
     title "BN254 Groth16 Pairing Verifier — Quadratic Gates (Lower is Better)"
-    x-axis ["Baseline (49832fd)", "Fused 4x64 (7456c9f)", "Fused 3x90 (16109b9)", "Compressed 3x90 (M2)"]
+    x-axis ["Baseline (49832fd)", "Fused 4x64 (7456c9f)", "Fused 3x90 (16109b9)", "Compressed 3x88 (Latest)"]
     y-axis "Gates (thousands)" 0 --> 400
-    bar [385.5, 25.9, 16.5, 15.8]
+    bar [384.5, 25.9, 16.5, 15.1]
 ```
 
-| Milestone (Commit) | Key Upgrade | `arch-a-demo` Enc / Dec | `vwe-demo` Verify / Claim | `Params.main` Enc / Dec | BN254 Groth16 Verifier |
+| Milestone (Commit) | Key Upgrade | `arch-a-demo` Enc / Dec | VWE Verify / Claim | `Params.main` Enc / Dec | Groth16 Verifier |
 |---|---|---|---|---|---|
-| **1. Initial (`a7beb3f`–`49832fd`)** | Dense/Sparse QAP, baseline pairing verifier, 1-thread decrypt | `1.33` / `~1.06 MiB/s` | — | `~102 min` / `~360 min` | `43.92M` vars · `385,489` gates |
+| **1. Initial (`a7beb3f`–`49832fd`)** | Dense/Sparse QAP, baseline pairing verifier, 1-thread decrypt | `1.33` / `~1.06 MiB/s` | — | `~102 min` / `~360 min` | `43.74M` vars · `384,523` gates |
 | **2. Fused 4×64 (`7456c9f`)** | Symbolic-limb CRT Groth16 verifier | — | — | — | `~4.03M` vars (`10.9×`) · `~25.9k` gates (`14.9×`) |
 | **3. Fused 3×90 (`16109b9`)** | 3×90-bit CRT + native-`Fr` `k=6` prototype | — | — | — | `3.40M` vars (`12.9×`) · `16,517` gates (`23.3×`) |
-| **4. Parallel Dec + VWE (`b826234`–`cca8e58`)** | Rayon streaming decrypt (`3.1×`), `ZVWE` v1 | `1.33` / `3.30 MiB/s` | `7.11s` / `1.77s` | `~102 min` / `~282 min` | `3.40M` vars · `16,517` gates |
-| **5. 8-bit Comb + LTO (`2779b0e`)** | 8-bit fixed-base `G1`/`G2` comb tables + thin LTO | `7.29` / `3.15 MiB/s` | `1.27s` / `1.96s` | `~18.5 min` / `~276 min` | `3.40M` vars · `16,517` gates |
-| **6. Tier 1–3 Opts (`ed18978`)** | 10-bit Booth, Pippenger MSM, `O(D log D)` QAP, 0-exp forms (`56.3 MiB`), 2-stage `6σ_t` Kangaroo, Sparse-MDS Poseidon (`-58.3%`) | **`24.56`** / **`24.04 MiB/s`** (**18.5× / 22.7×**) | **`0.57s`** / **`0.23s`** (**12.5× / 7.7×**) | **`~5.5 min`** / **`~14.5 min`** (**18.5× / 24.8×**) | `3.40M` vars · `16,517` gates (`pallas`: `230k` R1CS, `3.3×`) |
-| **7. Mainnet Phases 1–4 (Latest)** | Compressed `groth16_fused` + `Params::for_bn254_in_bn254()`, `Cp6` `k=6` curve, Apple Silicon Metal GPU (`--features gpu`), LegoGroth16 folded depth-32 Orchard Action (`7.6ms` vfy), live/mock RPC & Lean 4 KATs | `24.56` / `24.04 MiB/s` (+ Metal GPU backend) | `0.57s` / `0.23s` | `~5.5 min` / `~14.5 min` | **`3.11M` vars · `15,765` gates** (**24.5× fewer gates**) |
+| **4. Parallel Dec + VWE (`b826234`–`cca8e58`)** | Rayon streaming decrypt (`3.1×`), `ZVWE` v1 | `1.33` / `3.30 MiB/s` | `7.11s` / `1.77s` (`k=6`) | `~102 min` / `~282 min` | `3.40M` vars · `16,517` gates |
+| **5. 8-bit Comb + LTO (`2779b0e`)** | 8-bit fixed-base `G1`/`G2` comb tables + thin LTO | `7.29` / `3.15 MiB/s` | `1.27s` / `1.96s` (`k=6`) | `~18.5 min` / `~276 min` | `3.40M` vars · `16,517` gates |
+| **6. Tier 1–3 Opts (`ed18978`)** | 10-bit Booth, Pippenger MSM, `O(D log D)` QAP, 0-exp forms (`56.3 MiB`), 2-stage `6σ_t` Kangaroo, Sparse-MDS Poseidon (`-58.3%`) | **`24.56`** / **`24.04 MiB/s`** (**18.5× / 22.7×**) | `0.57s` / `0.23s` (`k=6`) | **`~5.5 min`** / **`~14.5 min`** (**18.5× / 24.8×**) | `3.40M` vars · `16,517` gates (`pallas`: `230k` R1CS, `3.3×`) |
+| **7. Mainnet Phases 1–4 (`180cf44`)** | `Cp6` `k=6` curve, Apple Silicon Metal GPU (`--features gpu`), LegoGroth16 folded depth-32 Orchard Action (`7.6ms` vfy), live/mock RPC & Lean 4 KATs | `24.56` / `24.04 MiB/s` (+ Metal GPU backend) | `0.57s` / `0.23s` (`k=6`) | `~5.5 min` / `~14.5 min` | `3.11M` vars · `15,765` gates |
+| **8. `3×88` CRT, `zk-PoCE` & `BW6-761` (Latest)** | **3×88-bit CRT + `w=4` NAF** (`groth16_fused`), single-ciphertext **`zk-PoCE` (`ZVP2` v1, `k=1`, `20.0×` vs `k=40`)** on Pallas + Secp256k1/EVM, generic **`BW6-761` (`ZCPX` v2)** & **zero-CRT native `BLS12-377` Groth16** | `24.56` / `24.04 MiB/s` (+ `ZCPX` v2 BW6-761) | **`ZVP2` `1.50s` / `0.23s`** (`4.61 MiB`, `k=1`) | `~5.5 min` / `~14.5 min` | **BN254 `2.97M` vars · `15,149` gates** (`25.4×` fewer); **BW6-761 `1.39M` vars · `3,688` gates (`0` CRT)** |
 
 ---
 
 ## Verified Benchmarks & Circuit Metrics
 
-All numbers below are measured on Apple Silicon (10 cores / Apple M1 Max Metal GPU, `--release` with `lto = "thin"`, `codegen-units = 1`, `ark-ff/{parallel,asm}`, `ark-ec/parallel`, `ark-poly/parallel`, `blake3/rayon`, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM streaming decrypt, zero-expansion streaming forms, and `O(D log D)` `SparseQap`; **543/543 default `--include-ignored` tests & 561/561 `--features gpu` live Metal tests passing**, 0 `clippy` warnings):
+All numbers below are measured on Apple Silicon (10 cores / Apple M1 Max Metal GPU, `--release` with `lto = "thin"`, `codegen-units = 1`, `ark-ff/{parallel,asm}`, `ark-ec/parallel`, `ark-poly/parallel`, `blake3/rayon`, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM streaming decrypt, zero-expansion streaming forms, and `O(D log D)` `SparseQap`; **594/594 default (`593` default + `1` `--ignored`) & 613/613 `--features gpu --include-ignored` tests passing** (`276/276` `praxis-core --features gpu` non-ignored + `19/19` live Metal GPU tests), 0 `clippy` warnings):
 
 | Component / Benchmark | Measured Metric |
 |---|---|
-| `Params::main_bn254()` (`params-info`) | `N = 391,693`, `gates_max = 1,694`, `U = 2,048`, `D = 3,861,007`, `418` pairings/sector, `7.90 GiB` `ZCPX` |
-| `Params::for_bn254_in_bn254()` | `N = 3,108,940`, `gates_max = 15,765`, `U = 256`, `D = 7,144,782` — validated & fits compressed `groth16_fused` |
+| `Params::main_bn254()` (`params-info`) | `N = 391,693`, `gates_max = 1,694`, `U = 2,048`, `D = 3,861,007`, `418` pairings/sector, `7.90 GiB` `ZCPX` v1 (`8,483,999,110 B`) |
+| `Params::for_bn254_in_bn254()` (`params-info`) | `N = 2,966,182`, `gates_max = 15,149`, `U = 256`, `D = 6,844,328`, `59.64 GiB` `ZCPX` v1 — validated & fits compressed `groth16_fused` |
+| `Params::main_bw6_761()` (`params-info --curve bw6-761`) | `N = 800,000`, `gates_max = 2,420`, `U = 512`, `D = 2,039,042`, `n = 6,144`, `c0 = 15`, `2^46 * 3 \| (q - 1)`, `39.06 GiB` `ZCPX` v2 (`G1/G2 = 96 B`) |
+| `bls12_377_groth16_params` (`BW6-761`, `Pinned L=1`) | `N = 1,400,000`, `gates_max = 3,740`, `U = 64`, `D = 1,639,362`, `68.28 GiB` `ZCPX` v2 (`73,318,744,807 B`) |
 | `Params::main_bn254()` Forms & `SparseQap` | Streaming `eval_z` **`5.87s`**, `eval_lam_batch(3)` **`5.48s`** (**`56.3 MiB` peak RSS**, down from `57.8 GiB`); `SparseQap::new` **`4.89s`**, `honest_quot` **`12.13s`** |
-| Groth16 Pairing Verifier — Baseline (`groth16_pairing`) | `43,737,432` Boolean vars, `384,523` gates (`4.31s` compile) |
-| Groth16 Pairing Verifier — Compressed 3×90-bit Fused CRT (`groth16_fused`) | **`3,108,940` Boolean vars (14.1× fewer)**, **`15,765` gates (24.5× fewer**, `1.56s` compile with `Copy` `Fq90Var`, `G2` subgroup check included) |
-| `k = 6` 2-Chain Verifiers (`k6_curve`, `groth16_2chain`) | Genuine Cocks–Pinch `Cp6` (`ScalarField = Fr_BN254`, 511-bit `Fp`, `ark-groth16`): `7.59M` vars / `31,944` gates; native-`Fr` `Fr6` prototype: `279,654` vars / `1,098` gates (**fits `Params.main`**) |
+| Groth16 Pairing Verifier — Baseline (`groth16_pairing`) | `43,737,432` Boolean vars, `384,523` gates (`4.25s` compile) |
+| Groth16 Pairing Verifier — Compressed 3×88-bit Fused CRT (`groth16_fused`) | **`2,966,182` Boolean vars (`14.7×` fewer)**, **`15,149` gates (`25.4×` fewer**, `1.50s` compile, `max 132 prod/gate`, `w=4` NAF + `2T+Q` affine + `G2` subgroup check) |
+| `BLS12-377` Groth16 on `BW6-761` (`bw6-demo --json`) | **Zero CRT overhead**: `Pinned` (`1,390,882` vars, `3,688` gates, `1.83s` compile, `102.6ms` prove+verify); `Dynamic` (`1,847,932` vars, `5,025` gates, `2.32s` compile, `88.2ms` prove+verify); compact `ZCPX` v2 `2.78 MiB` (`405ms`/`266ms` enc, `1.53s`/`562ms` dec, `3/3` tampers caught) |
+| `k = 6` 2-Chain Verifiers (`k6_curve`, `groth16_2chain`) | Genuine Cocks–Pinch `Cp6` (`ScalarField = Fr_BN254`, 511-bit `Fp`, `ark-groth16`): `7.59M` vars / `31,944` gates; native-`Fr` `Fr6` prototype: `279,654` vars / `1,098` gates (**`71.4%` vars / `64.8%` gates of `Params.main`**) |
 | Non-Native Pallas `P128Pow5T3` + Sinsemilla in BN254 Groth16 (`pallas-groth16`) | **`230,081`** BN254 R1CS constraints (**-58.3%** via Sparse-MDS + fused row reduction), prove+verify **`5.15s`** (**3.3× faster**), bit-for-bit match with `pasta_curves::pallas` |
 | Full Depth-32 Folded Orchard Action (`merkle_folding`, LegoGroth16) | `L = 1` (`32` steps): `fold 16.2s`, wrap `301.2s`, **`verify 7.60ms`**, `8,285 B` proof (`5.23M` wrap constraints); `L = 2`: `5,213 B` (`8.5ms` vfy); `L = 4`: `3,677 B` (`7.0ms` vfy) |
-| Apple Silicon Metal GPU Backend (`praxis-core --features gpu`) | Live Metal compute shaders (`Fq`/`Fq2` Montgomery, 10-bit Booth `G1`/`G2` encode, parallel `Fq12` Kangaroo) verified bit-for-bit against CPU `Bn254Groups` + automatic CPU fallback (`561/561` GPU tests) |
+| Apple Silicon Metal GPU Backend (`praxis-core --features gpu`) | Live Metal compute shaders (`Fq`/`Fq2` Montgomery, 10-bit Booth `G1`/`G2` encode, parallel `Fq12` Kangaroo) verified bit-for-bit against CPU `Bn254Groups` + automatic CPU fallback (`276/276` `praxis-core` GPU tests, incl. `19/19` Metal GPU tests) |
+| Single-Ciphertext `zk-PoCE` (`zkpoce-demo --rounds 40 --json`) | **`4.61 MiB` `ZVP2`** vs. `92.13 MiB` `ZVWE` (`k=40`) — **`19.99×` smaller wire**, `434,073` `LegoGroth16` R1CS constraints, `225`-bit RLC + `128`-bit Sigma, lock **`7.85s`** (incl. CRS), pre-pay verify **`1.50s`**, claim **`225.6ms`**, **`4/4` seller cheats caught** (Pallas & Secp256k1/EVM) |
 | Architecture A Streaming BN254 WE (`arch-a-demo`, `N = 2,816`) | `8.76 MiB` (`ZPXE`+`ZCPX`), encrypt **`356.7ms` (`24.56 MiB/s`)**, parallel MSM decrypt **`364.4ms` (`24.04 MiB/s`, 6.2× faster!)** |
 | Parallel Streaming `ZCPX` (`bench`, `N = 256`, `0.86 MiB`) | Encrypt **`94.0ms` (`9.15 MiB/s`)**, parallel decrypt **`266.0ms` (`3.23 MiB/s`)**; BN254 `GT` **`535k ops/s`/core** (`~5.35M ops/s` on 10 cores); Kangaroo `|t| <= 150k` in **`2.16ms`** |
 | Hardened v2 Demo Apps (`demo-secure`) | App 1 Swap (`0.85 MiB`): **`1.36s`** (**4/4 attacks rejected**); App 2 Marketplace (`Hardened`, `0.98 MiB`): **`830ms`** (**5/5 attacks rejected**, pinned VK + finality enforcement) |
@@ -152,35 +165,66 @@ Extrapolating directly from our measured 10-core Apple Silicon rates (`24.56 MiB
 
 *(The 836 factored BN254 pairings themselves take `< 0.1s` on 10 cores, and `SparseQap::honest_quot` + streaming `HonestWeights` take `18s` total in `56.3 MiB` forms RSS; Stage-1 `[-6σ_t, +6σ_t]` Kangaroo succeeds with probability `> 1 - 10⁻⁵` and falls back to full `[-t_bound, +t_bound]` for 100% worst-case completeness.)*
 
-#### Cut-and-Choose VWE Overhead at 100-Bit Praxis Security
+#### Cut-and-Choose (`ZVWE`) vs. Implemented Single-Ciphertext `zk-PoCE` (`ZVP2`)
 
-Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_open = k_total / 2`, and wire size by `k_closed = k_total / 2`, while post-payment decryption remains **1×** (decrypting only the first honest closed ciphertext):
+Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_open = k_total / 2`, and wire size by `k_closed = k_total / 2`, while post-payment decryption remains **1×** (decrypting only the first honest closed ciphertext). By contrast, our implemented **single-ciphertext `zk-PoCE` (`ZVP2` v1, `k = 1`)** eliminates Cut-and-Choose wire/compute replication:
 
-| VWE Configuration | Soundness (`1 / C(k, k/2)`) | Small Circuit (`N = 256`, 100-bit Praxis) | Full `Params::main_bn254()` (`N = 391,693`) |
-|---|---|---|---|
-| **`k = 10`** (5 open / 5 closed, e.g. with slashing bond) | `1 / 252` (~8 bits) | Wire: **97 MiB** · 10-core: Enc **~8s**, Verify **~4s**, Dec **~1.4 min** | Wire: **39.5 GiB** · 10-core: **~55 min** enc · 64-core: **~8.7 min** enc · GPU: **~3–8 min** enc |
-| **`k = 40`** (20 open / 20 closed, standalone) | `< 2⁻³⁷` (`7.3×10⁻¹²`) | Wire: **388 MiB** · 10-core: Enc **~32s**, Verify **~16s**, Dec **~1.4 min** · 64-core: Enc **~5s**, Verify **~2.5s** | Wire: **158 GiB** · 10-core: **~3.7 hr** enc · 64-core: **~35 min** enc · GPU: **~15–40 min** enc (bandwidth-bound) |
-| **`k = 80`** (40 open / 40 closed, high security) | `< 2⁻⁷⁶` | Wire: **776 MiB** · 10-core: Enc **~64s**, Verify **~32s** · 64-core: Enc **~10s** | Wire: **316 GiB** (impractical without `zk-PoCE`) |
+| VWE Configuration | Soundness | Small Circuit (`N = 256`, 100-bit Praxis) | Medium / Arch A (`N = 2,816`) | Full `Params::main_bn254()` (`N = 391,693`) |
+|---|---|---|---|---|
+| **`ZVWE` `k = 10`** (5 open / 5 closed, e.g. with slashing bond) | `1 / 252` (~8 bits) | Wire: **97 MiB** · 10-core: Enc **~8s**, Verify **~4s**, Dec **~1.4 min** | `23.0 MiB` (`vwe_arch_a_praxis_params`) | Wire: **39.5 GiB** · 10-core: **~55 min** enc · 64-core: **~8.7 min** enc |
+| **`ZVWE` `k = 40`** (20 open / 20 closed, standalone) | `< 2⁻³⁷` (`7.3×10⁻¹²`) | Wire: **388 MiB** · 10-core: Enc **~32s**, Verify **~16s**, Dec **~1.4 min** | `92.13 MiB` (`12.56s` lock / `4.06s` vfy) | Wire: **158 GiB** · 10-core: **~3.7 hr** enc · 64-core: **~35 min** enc |
+| **`ZVWE` `k = 80`** (40 open / 40 closed, high security) | `< 2⁻⁷⁶` | Wire: **776 MiB** · 10-core: Enc **~64s**, Verify **~32s** · 64-core: **~10s** | `184.3 MiB` | Wire: **316 GiB** (superseded by `zk-PoCE`) |
+| **`ZVP2` `zk-PoCE` (`k = 1`, implemented for `N = 2,816`)** | **`225`-bit RLC + `128`-bit Sigma/Groth16** | *(Target: ~19.4 MiB + Groth16 proof)* | **`4.61 MiB`** (**`19.99×` smaller vs `k=40`**, `7.85s` lock / `1.50s` vfy) | Future scaling beyond `MAX_ZVP2_CT_BYTES = 256 MiB` (`~7.90 GiB` streaming `ZVP2`) |
 
-**Key takeaway:** With 10-bit signed Booth comb tables, coalesced streaming I/O, Pippenger MSM decrypt, zero-expansion streaming forms (`56.3 MiB` RSS), `O(D log D)` `SparseQap`, and 2-stage sub-Gaussian Kangaroo, **100-bit small-circuit Praxis (`N = 256`, `19.4 MiB`) encrypts in ~0.8 seconds** on a laptop CPU (and `k = 40` Cut-and-Choose VWE creates in **~32s** and pre-pay verifies in **~16s**). Full `Params::main_bn254()` (`7.90 GiB`) now encrypts in **~5.5 min** and decrypts in **~14.5 min** on a 10-core laptop CPU (**~52s** enc / **~2.3 min** dec on 64 cores), while full-size pre-payment verifiability favors either small `k` + an economic bond or replacing cut-and-choose with a **zk-PoCE** (`k = 1`, collapsing all 208M `G1`/`G2` elements into two Fiat-Shamir random linear combinations outside the SNARK and proving the scalar exponents + single `GT` KDF step in native `Fr_BN254` with `~2⁻²⁵⁴` Schwartz–Zippel soundness).
+**Key takeaway:** With 10-bit signed Booth comb tables, coalesced streaming I/O, Pippenger MSM decrypt, zero-expansion streaming forms (`56.3 MiB` RSS), `O(D log D)` `SparseQap`, and 2-stage sub-Gaussian Kangaroo, **100-bit small-circuit Praxis (`N = 256`, `19.4 MiB`) encrypts in ~0.8 seconds** on a laptop CPU, and our **single-ciphertext `zk-PoCE` (`ZVP2` v1, `k = 1`)** collapses `k = 40` Cut-and-Choose wire size by **`19.99×`** (`4.61 MiB` vs. `92.13 MiB`, verifying in **`1.50s`** with `225`-bit RLC + `128`-bit Sigma/LegoGroth16 soundness on Pallas and Secp256k1/EVM). Full `Params::main_bn254()` (`7.90 GiB`) encrypts in **~5.5 min** and decrypts in **~14.5 min** on a 10-core laptop CPU (**~52s** enc / **~2.3 min** dec on 64 cores), while **`BW6-761` (`ZCPX` v2)** adds a ~128-bit outer curve with **zero-CRT** native `BLS12-377` Groth16 verification (`3,688` gates in `Pinned` mode).
 
 ---
 
 ## Quickstart & CLI Reference
 
-### Run the Full Test Suite (543 Default / 561 GPU Tests)
+### Run the Full Test Suite (594 Default / 613 GPU Tests)
 
 ```bash
-# Full workspace release suite (including all E2E, RPC, Lean KAT, and depth-32 folding tests)
+# Default workspace release suite (593 non-ignored tests across praxis-core, praxis-ironwood, praxis-cli)
+cargo test --workspace --release
+
+# Full default suite including the 7.90 GiB Params::main_bn254() smoke test (594/594 tests)
 cargo test --workspace --release -- --include-ignored
 
-# Apple Silicon Metal GPU suite (bit-for-bit CPU parity + automatic CPU fallback)
+# Apple Silicon Metal GPU suite (adds 19 live Metal GPU tests; 612 non-ignored / 613 with --include-ignored)
 cargo test --workspace --features gpu --release
 ```
 
-### 1. Cut-and-Choose Verifiable Witness Encryption (`vwe-*`)
+Global RPC options (accepted before `<COMMAND>`, and per-subcommand on `rpc-info`, `rpc-sync`, `market-buy`, `market-settle`):
+`[--rpc-url <URL>] [--rpc-user <USER>] [--rpc-pass <PASS>] [--min-confirmations <N>]`
 
-Buyer verifies **before paying** that a valid proof will unlock the exact adaptor key `Y = s · SpendAuthG`:
+### 1. Single-Ciphertext `zk-PoCE` (`zkpoce-*`, `ZVP2` v1, `k = 1`)
+
+Buyer verifies **before paying** (via `225`-bit BLAKE3 RLC + parallel Pippenger MSM + `LegoGroth16` `Comm_slot` + 16-limb cross-group Sigma) that decrypting a single `ZVP2` ciphertext unlocks `Y = s · G` on **Pallas (`SpendAuthG`)** or **Secp256k1** (33B SEC1 & 64B EVM):
+
+```bash
+# Benchmark ZVP2 (k=1) vs. ZVWE (k=40) + 4 live seller-cheat checks (supports --json)
+cargo run --release --bin zcash-praxis -- zkpoce-demo --rounds 40 --json
+
+# 3-step file-based single-ciphertext workflow (Pallas or Secp256k1/EVM):
+zcash-praxis zkpoce-lock   --out swap.zvp2 --out-witness wit.json --out-key key.json \
+  --adaptor-curve secp256k1 --json
+zcash-praxis zkpoce-verify --in swap.zvp2 --adaptor-curve secp256k1 --json   # Buyer BEFORE paying!
+zcash-praxis zkpoce-claim  --in swap.zvp2 --witness wit.json --json           # Buyer AFTER paying!
+```
+
+### 2. BW6-761 / `BLS12-377` Native 2-Chain (`bw6-demo`, `groth16-bls12-377`)
+
+Proves real `BLS12-377` Groth16 (`L = 1`), compiles a **zero-CRT** native `Fr_BW6_761` `Relation`, strictly assigns the witness, checks 3/3 tampers, and runs a `ZCPX` v2 streaming WE roundtrip (`Pinned` or `Dynamic` public inputs):
+
+```bash
+cargo run --release --bin zcash-praxis -- bw6-demo --mode pinned --json
+cargo run --release --bin zcash-praxis -- groth16-bls12-377 --mode dynamic --out bw6.zcpx --json
+```
+
+### 3. Cut-and-Choose Verifiable Witness Encryption (`vwe-*`, `ZVWE` v1)
+
+Transparent CRS-free alternative where the buyer verifies **before paying** via deterministic cut-and-choose replay:
 
 ```bash
 # End-to-end interactive demo (pre-payment verification + 4 live seller-cheat tests + trustless claim)
@@ -192,7 +236,7 @@ zcash-praxis vwe-verify --in swap.zvwe                               # Buyer run
 zcash-praxis vwe-claim  --in swap.zvwe --witness wit.json            # Buyer runs AFTER paying!
 ```
 
-### 2. Hardened v2 Demo Apps & 4-File Marketplace (`demo-secure`, `market-*`)
+### 4. Hardened v2 Demo Apps & 4-File Marketplace (`demo-secure`, `market-*`)
 
 Strict public/private file separation, `zcashd`/`zebra` RPC Orchard bundle validation, serialized BN254 Groth16 proofs, and replay/expiry/finality protection:
 
@@ -218,7 +262,17 @@ zcash-praxis market-open --listing listing.zcpxe --amount 75000000 \
   --unlock unlock.json --out unlocked.bin
 ```
 
-### 3. Direct File-Based Swap & Pay-to-Decrypt POCs (`swap-*`, `pay-*`, `demo-usecases`)
+### 5. RPC / Light-Client Integration (`rpc-info`, `rpc-sync`)
+
+Query `zcashd` / `zebra` / Crosslink PoS JSON-RPC 2.0 endpoints and export finalized block snapshots or Orchard/Ironwood action bundles:
+
+```bash
+zcash-praxis rpc-info --rpc-url http://127.0.0.1:8232 --rpc-user user --rpc-pass pass --json
+zcash-praxis rpc-sync --rpc-url http://127.0.0.1:8232 --min-confirmations 6 \
+  --txid <64_HEX> --out-snapshot block.json --out-bundle bundle.json --json
+```
+
+### 6. Direct File-Based Swap & Pay-to-Decrypt POCs (`swap-*`, `pay-*`, `demo-usecases`)
 
 ```bash
 cargo run --release --bin zcash-praxis -- demo-usecases
@@ -234,13 +288,13 @@ zcash-praxis pay-buy     --merchant merchant.json --amount 75000000 --out-receip
 zcash-praxis pay-decrypt --in listing.zcpxe --receipt receipt.json --out unlocked.bin
 ```
 
-### 4. Core Verification, Compilation & Benchmark Commands
+### 7. Core Verification, Compilation & Benchmark Commands
 
 ```bash
-cargo run --release --bin zcash-praxis -- params-info       # Validate Params::main_bn254() & 7.88 GiB budget
+cargo run --release --bin zcash-praxis -- params-info [--curve <all|bn254|bw6-761>] [--json] # Validate BN254 (7.90 GiB) & BW6-761 (39.06 GiB)
 cargo run --release --bin zcash-praxis -- ironwood-verify   # Verify full NU6.3 Ironwood ActionSpec & cross-addr rule
 cargo run --release --bin zcash-praxis -- groth16-compile   # Full unfused BN254 Groth16 pairing verifier -> Relation
-cargo run --release --bin zcash-praxis -- groth16-fused     # Trustless Pay/Swap Groth16 + unfused vs. 3x90-bit vs. 2-chain
+cargo run --release --bin zcash-praxis -- groth16-fused     # Trustless Pay/Swap Groth16 + unfused vs. 3x88-bit vs. 2-chain
 cargo run --release --bin zcash-praxis -- pallas-groth16    # Non-native Pallas Poseidon + Sinsemilla in BN254 Groth16 + RPC JSON
 cargo run --release --bin zcash-praxis -- arch-a-demo       # End-to-end Architecture A Fr2 pairing-verifier WE (8.76 MiB)
 cargo run --release --bin zcash-praxis -- bench             # Streaming ZCPX throughput, GT ops/s & Kangaroo benchmark
@@ -251,9 +305,9 @@ cargo run --release --bin zcash-praxis -- demo-we           # Small streaming BN
 
 ## Next Steps for Mainnet Deployment
 
-1. **Single-Ciphertext `zk-PoCE` (`ZVP2`):** Replace `k = 40` Cut-and-Choose (`20×` wire size) with a single-ciphertext (`k = 1`) Fiat-Shamir RLC proof collapsing all `G1`/`G2` wire elements via two streaming Pippenger MSMs and proving the factored scalar exponent formulas + `GT`/adaptor-key binding in native `Fr` (`~2⁻²²⁵` soundness).
-2. **Dual Outer-Curve Support (`BN254` + `BW6-761`/`BLS12-377`) & Eagen Divisor-Witness Compression:**
-   - Keep **BN254** (for `praxis-lean` alignment, Metal GPU speed, and EVM EIP-196/197 cross-chain precompile interop) while further shrinking `groth16_fused.rs` via Eagen's divisor-witness pairing check (`3.11M → ~800k–1.0M` vars).
-   - Add a **BW6-761 + native BLS12-377** 2-chain backend (`Fr_BW6_761 == Fq_BLS12_377`) for zero-CRT native Groth16 verification and ~128-bit pairing security.
-3. **MPC Trusted Setup & External Security Audit:** Replace locally cached dev Groth16 / LegoGroth16 proving keys with an MPC ceremony (or transparent SRS) and perform an external cryptographic audit of the NIFS + LegoGroth16 Decider and Praxis wire protocol.
-4. **Live `zebrad`/`zcashd` Crosslink Testnet & CI `elan` Verification:** Run `praxis-cli --rpc-url ...` against a synced Crosslink testnet node and trigger `.github/workflows/lean-kats.yml` on GitHub Actions to cross-check live `elan` KATs from `psivesely/praxis-lean` and `zcash/ironwood`.
+1. **Scale `zk-PoCE` (`ZVP2`) Beyond 256 MiB to Full `Params::main_bn254()`:** Extend `zk_poce.rs` (currently bounded to `vwe_arch_a_praxis_params()` and `MAX_ZVP2_CT_BYTES = 256 MiB`) to stream `7.90 GiB` `Params::main_bn254()` ciphertexts (`N = 391,693`) with out-of-core `ZVP2` serialization and a production `LegoGroth16` `Comm_slot` setup.
+2. **Eagen Divisor-Witness Compression, Ironwood-in-BLS12-377 Outer SNARK & BW6-761 GPU Acceleration:**
+   - Further shrink BN254 `groth16_fused.rs` (`2.97M` vars / `15,149` gates) via Eagen's divisor-witness pairing check (`~800k–1.0M` vars) while keeping BN254's `praxis-lean` alignment, Metal GPU speed, and EVM EIP-196/197 precompile interop.
+   - Implement full Ironwood/Orchard outer SNARK circuits in `BLS12-377` R1CS and add Apple Silicon Metal / CUDA GPU kernels for `BW6-761` (`ZCPX` v2 `G1`/`G2`/`GT` & Four-Russians subgroup checking) to pair end-to-end with `groth16_bls12_377.rs`.
+3. **MPC Trusted Setup & External Security Audit:** Replace locally cached dev Groth16 / LegoGroth16 proving keys with an MPC ceremony (or transparent SRS) and perform an external cryptographic audit of the NIFS + LegoGroth16 Decider, `ZVP2` `zk-PoCE`, `groth16_bls12_377`, and Praxis `ZCPX` v1/v2 wire protocols.
+4. **Live `zebrad`/`zcashd` Crosslink Testnet & CI `elan` Verification:** Run `zcash-praxis --rpc-url ...` against a synced Crosslink testnet node and trigger `.github/workflows/lean-kats.yml` on GitHub Actions to cross-check live `elan` KATs from `psivesely/praxis-lean` and `zcash/ironwood`.
