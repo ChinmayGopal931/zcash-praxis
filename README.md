@@ -98,13 +98,13 @@ xychart-beta
 
 ```mermaid
 xychart-beta
-    title "Full Params.main (7.90 GiB) 10-Core CPU Runtime — Minutes (Lower is Better)"
-    x-axis ["Initial (a7beb3f)", "Parallel Dec (cca8e58)", "8-bit Comb+LTO (2779b0e)", "Tier 1-3 + 2-Stage Kangaroo (ed18978)"]
+    title "Full Params.main (7.90 GiB) Apple Silicon Runtime — Minutes (Lower is Better)"
+    x-axis ["Initial (a7beb3f)", "Parallel Dec (cca8e58)", "8-bit Comb+LTO (2779b0e)", "Tier 1-3 CPU (ed18978)", "Live Metal GPU E2E (Latest)"]
     y-axis "Minutes" 0 --> 380
-    bar [102, 102, 18.5, 5.5]
-    line [360, 282, 276, 14.5]
+    bar [102, 102, 18.5, 5.5, 2.92]
+    line [360, 282, 276, 14.5, 15.81]
 ```
-*(Bars: Encrypt minutes — **18.5× faster** · Line: Total Decrypt incl. Kangaroo — **24.8× faster**)*
+*(Bars: Encrypt minutes — **34.8× faster**, `2.92 min` live measured @ `46.26 MiB/s` · Line: Total Decrypt incl. 100-bit Kangaroo — **22.8× faster**, `15.81 min` live measured end-to-end)*
 
 ```mermaid
 xychart-beta
@@ -123,7 +123,7 @@ xychart-beta
 | **5. 8-bit Comb + LTO (`2779b0e`)** | 8-bit fixed-base `G1`/`G2` comb tables + thin LTO | `7.29` / `3.15 MiB/s` | `1.27s` / `1.96s` (`k=6`) | `~18.5 min` / `~276 min` | `3.40M` vars · `16,517` gates |
 | **6. Tier 1–3 Opts (`ed18978`)** | 10-bit Booth, Pippenger MSM, `O(D log D)` QAP, 0-exp forms (`56.3 MiB`), 2-stage `6σ_t` Kangaroo, Sparse-MDS Poseidon (`-58.3%`) | **`24.56`** / **`24.04 MiB/s`** (**18.5× / 22.7×**) | `0.57s` / `0.23s` (`k=6`) | **`~5.5 min`** / **`~14.5 min`** (**18.5× / 24.8×**) | `3.40M` vars · `16,517` gates (`pallas`: `230k` R1CS, `3.3×`) |
 | **7. Mainnet Phases 1–4 (`180cf44`)** | `Cp6` `k=6` curve, Apple Silicon Metal GPU (`--features gpu`), LegoGroth16 folded depth-32 Orchard Action (`7.6ms` vfy), live/mock RPC & Lean 4 KATs | `24.56` / `24.04 MiB/s` (+ Metal GPU backend) | `0.57s` / `0.23s` (`k=6`) | `~5.5 min` / `~14.5 min` | `3.11M` vars · `15,765` gates |
-| **8. `3×88` CRT, `zk-PoCE`, `BW6-761` & Metal CLI (Latest)** | **3×88-bit CRT + `w=4` NAF** (`groth16_fused`), **`zk-PoCE` (`ZVP2` `Blake3V1` + `PoseidonV2` `334k` R1CS, `10×14`-bit `G2` RLC, disk CRS cache, streaming verifier)**, **`BW6-761` (`ZCPX` v2, 11-bit Booth, `0` CRT `BLS12-377`)**, **GPR 3-Kangaroo**, & **Metal GPU CLI (`--features gpu`)** | **`29.32`** (GPU) / `24.56` (CPU) / **`24.18 MiB/s`** dec | **`ZVP2` `0.61s` / `0.22s`** (`4.61 MiB`, `k=1`, `6.26s` lock) | **`~4.6 min`** (GPU) / `~5.5 min` (CPU) · `~12.0 min` dec | **BN254 `2.97M` vars · `15,149` gates** (`25.4×` fewer); **BW6-761 `1.39M` vars · `3,688` gates (`0` CRT)** |
+| **8. `3×88` CRT, `zk-PoCE`, `BW6-761` & Live 100-Bit E2E (Latest)** | **3×88-bit CRT + `w=4` NAF** (`groth16_fused`), **`zk-PoCE` (`ZVP2` `Blake3V1` + `PoseidonV2` `334k` R1CS, `10×14`-bit `G2` RLC, disk CRS cache, streaming verifier)**, **`BW6-761` (`ZCPX` v2, 11-bit Booth, `0` CRT `BLS12-377`)**, **GPR 3-Kangaroo**, & **live 7.90 GiB `Params.main` Metal GPU E2E (`prod-e2e`)** | **`29.32`–`46.26`** (GPU) / `24.56` (CPU) / **`24.18 MiB/s`** dec | **`ZVP2` `0.61s` / `0.22s`** (`4.61 MiB`, `k=1`, `6.26s` lock) | **`2.92 min`** (live GPU!) / **`15.81 min`** (live dec+Kangaroo!) | **BN254 `2.97M` vars · `15,149` gates** (`25.4×` fewer); **BW6-761 `1.39M` vars · `3,688` gates (`0` CRT)** |
 
 ---
 
@@ -151,17 +151,17 @@ All numbers below are measured on Apple Silicon (10 cores / Apple M1 Max Metal G
 | Hardened v2 Demo Apps (`demo-secure`) | App 1 Swap (`0.85 MiB`): **`1.36s`** (**4/4 attacks rejected**); App 2 Marketplace (`Hardened`, `0.98 MiB`): **`830ms`** (**5/5 attacks rejected**, pinned VK + finality enforcement) |
 | Cut-and-Choose VWE (`vwe-demo --rounds 6`, `13.82 MiB` `ZVWE`) | Create **`1.67s`**, buyer **pre-pay verify** **`572ms`** (0-alloc streaming BLAKE3 replay, **4/4 seller cheats caught**), post-pay claim **`226ms` (8.0× faster!, `s · SpendAuthG == Y`)** |
 
-### Production 100-Bit Security Timings (Extrapolated from Measured Rates)
+### Live Measured Production 100-Bit End-to-End Results (`prod-e2e --features gpu`)
 
-Extrapolating directly from our measured 10-core Apple Silicon rates (`24.56 MiB/s` streaming encrypt, `24.04 MiB/s` parallel MSM decrypt fold, `5.44M BN254 GT ops/s` across 10 cores with in-place `gt_add_assign`, zero-alloc `gt_u64_tag`, and 2-stage sub-Gaussian `[-6σ_t, +6σ_t]` **GPR 3-Kangaroo** windowing) and exact `Params::main_bn254()` counts (`n = 4608, K1 = 192, K2 = 12, g ≈ 1.74×10¹⁵`):
+Measured **end-to-end on disk** on an Apple M1 Max laptop (10 CPU cores + 32-core Metal GPU, `cargo run --release --features gpu --bin zcash-praxis -- prod-e2e --tier <small|medium|main>`) at full **100-bit Praxis security** (`n = 4608, K1 = 192, K2 = 12, g = 1,736,375,024,658,487`), streaming real `ZCPX` v1 ciphertexts to disk and recovering the exact 256-bit secret via constant-RAM streaming decrypt + live 100-bit Metal GPU Kangaroo:
 
-#### Single Ciphertext at 100-Bit Praxis Security
+#### Single Ciphertext at 100-Bit Praxis Security (Live Measured on M1 Max + Server/GPU Projections)
 
-| Regime | Wire Size (`ZCPX`) | Current 10-Core Laptop CPU (10-bit Booth + MSM + 2-Stage GPR 3-Kangaroo) | 64-Core Server | Single GPU (RTX 4090 / H100 est.) |
+| Regime | Wire Size (`ZCPX` v1) | **Live Measured: Apple M1 Max (`--features gpu`)** | 64-Core Server (est.) | Single RTX 4090 / H100 (est.) |
 |---|---|---|---|---|
-| **Small Circuit (`N = 256`, Arch B Swap/Pay)** | **19.4 MiB** | Enc: **~0.8s** · Dec fold: **~0.8s** · Stage-1 Kangaroo (`6σ_t`): **~1.0 min** | Enc: **< 0.2s** · Dec fold: **< 0.2s** · Kangaroo: **~10s** | Enc: **< 0.2s** · Dec + Kangaroo: **~1–2s** |
-| **Medium Circuit (`N = 2,816`, Arch A `Fr2`)** | **72.0 MiB** | Enc: **~2.9s** · Dec fold: **~3.0s** · Stage-1 Kangaroo (`6σ_t`): **~1.8 min** | Enc: **~0.5s** · Dec fold: **~0.5s** · Kangaroo: **~17s** | Enc: **< 0.5s** · Dec + Kangaroo: **~2–5s** |
-| **Full `Params::main_bn254()` (`N = 391,693`, Full Groth16 Verifier)** | **7.90 GiB** (`151.5M G1 + 56.8M G2`) | Enc: **~5.5 min** · Dec fold + QAP: **~5.8 min** · Stage-1 Kangaroo (`6σ_t`, `~2.0×10⁹` ops): **~6.2 min** (**~12.0 min total dec**) | Enc: **~52s** · Dec fold + QAP: **~55s** · Kangaroo: **~58s** (**~1.9 min total dec**) | Enc: **~15–40s** · Dec fold + 836 pairings: **~10–20s** · Kangaroo: **~5–15s** (**~30–60s total dec**) |
+| **Tier 1: Small Circuit (`N = 256`, `gates_max = 33`, `U = 32`)** | **`31.18 MiB`** | Setup: `0.01s` · Enc: **`0.92s` (`34.02 MiB/s`)** · Dec + 100-bit Kangaroo: **`100.47s` (`1.67 min`)** — **EXACT 256-BIT SECRET** | Enc: **< 0.2s** · Dec + Kangaroo: **~10s** | Enc: **< 0.2s** · Dec + Kangaroo: **~1–2s** |
+| **Tier 2: Medium Circuit (`N = 2,816`, Arch A `Fr2` Pairing Verifier)** | **`83.76 MiB`** | Setup: `0.02s` · Enc: **`2.10s` (`39.93 MiB/s`)** · Dec + 100-bit Kangaroo: **`171.21s` (`2.85 min`)** — **EXACT 256-BIT SECRET** | Enc: **~0.5s** · Dec + Kangaroo: **~17s** | Enc: **< 0.5s** · Dec + Kangaroo: **~2–5s** |
+| **Tier 3: Full `Params::main_bn254()` (`N = 391,693`, `gates_max = 1,694`, `U = 2,048`, Native `Fr6` Groth16 Verifier)** | **`7.90 GiB`** (`8,090.97 MiB`, `151.5M G1 + 56.8M G2`) | Setup: **`6.48s`** · Enc: **`174.91s` (`2.92 min`, `46.26 MiB/s`, `34.8×` vs initial!)** · Dec + 100-bit Kangaroo: **`948.74s` (`15.81 min`, `8.53 MiB/s`)** — **EXACT 256-BIT SECRET** | Enc: **~52s** · Dec + Kangaroo: **~1.9 min** | Enc: **~15–40s** · Dec + Kangaroo: **~30–60s** |
 
 *(The 836 factored BN254 pairings themselves take `< 0.1s` on 10 cores, and `SparseQap::honest_quot` + streaming `HonestWeights` take `18s` total in `56.3 MiB` forms RSS; Stage-1 `[-6σ_t, +6σ_t]` Kangaroo succeeds with probability `> 1 - 10⁻⁵` and falls back to full `[-t_bound, +t_bound]` for 100% worst-case completeness.)*
 
@@ -297,7 +297,8 @@ cargo run --release --bin zcash-praxis -- groth16-compile   # Full unfused BN254
 cargo run --release --bin zcash-praxis -- groth16-fused     # Trustless Pay/Swap Groth16 + unfused vs. 3x88-bit vs. 2-chain
 cargo run --release --bin zcash-praxis -- pallas-groth16    # Non-native Pallas Poseidon + Sinsemilla in BN254 Groth16 + RPC JSON
 cargo run --release --bin zcash-praxis -- arch-a-demo       # End-to-end Architecture A Fr2 pairing-verifier WE (8.76 MiB)
-cargo run --release --bin zcash-praxis -- bench             # Streaming ZCPX throughput, GT ops/s & Kangaroo benchmark
+cargo run --release --bin zcash-praxis -- bench             # Streaming ZCPX throughput, GT ops/s & GPR 3-Kangaroo benchmark
+cargo run --release --features gpu --bin zcash-praxis -- prod-e2e --tier all # Live 100-bit production E2E ladder (31 MiB, 84 MiB, 7.90 GiB Params.main)
 cargo run --release --bin zcash-praxis -- demo-we           # Small streaming BN254 Praxis WE roundtrip
 ```
 

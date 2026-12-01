@@ -74,7 +74,7 @@ fn try_gpu_kangaroo(
     let shifted = Bn254Groups::gt_add(target, &shift);
 
     let sqrt_w = (w as f64).sqrt().max(4.0);
-    let target_walkers = ((sqrt_w / 16.0).round() as usize).clamp(16, 1024);
+    let target_walkers = ((sqrt_w / 16.0).round() as usize).clamp(16, 4096);
     let (half_walkers, mean_jump, stride) = parallel_kangaroo_layout(w, target_walkers);
     let n_walkers = 2 * half_walkers;
     let upper = (2 * mean_jump).max(4);
@@ -128,7 +128,7 @@ fn try_gpu_kangaroo(
 
     let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32).clamp(1, 20);
     let dp_mask: u64 = (1u64 << dp_bits) - 1;
-    let steps_per_dispatch = (1u32 << dp_bits).saturating_mul(4).clamp(32, 512);
+    let steps_per_dispatch = (1u32 << dp_bits).saturating_mul(4).clamp(32, 4096);
     let max_steps_per_walker = ((step_factor * sqrt_w / (n_walkers as f64)).ceil() as u64)
         .saturating_add((1u64 << dp_bits) * 8 + 512);
     let max_dps = (n_walkers * ((steps_per_dispatch as usize >> dp_bits).max(1) * 4 + 8)).max(1024);

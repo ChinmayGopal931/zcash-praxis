@@ -88,6 +88,9 @@ CORE COMMANDS:
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
+    prod-e2e [--tier <small|medium|main|all>] [--keep-files] [--json]
+                             Run real 100-bit production-parameter end-to-end streaming WE
+                             (N=256 19.4 MiB, Arch A N=2816 72 MiB, and Params.main 7.90 GiB)
                              GT ops/sec, and Params.main Groth16 verifier fit on this CPU
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
@@ -1013,6 +1016,261 @@ fn cmd_arch_a_demo() -> Result<(), String> {
         std::str::from_utf8(&recovered).unwrap_or("<bytes>")
     );
     println!("  Tampered proof rejected: PASS");
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ProdE2eTierReport {
+    tier: String,
+    n_vars: usize,
+    gates_max: usize,
+    u: usize,
+    g: u64,
+    wire_bytes: usize,
+    setup_ms: f64,
+    encrypt_ms: f64,
+    encrypt_mib_s: f64,
+    decrypt_ms: f64,
+    decrypt_mib_s: f64,
+    recovered_exact_msg: bool,
+}
+
+fn run_prod_e2e_tier(
+    tier_name: &str,
+    params: Params,
+    mut rel: praxis_core::Relation<Fr>,
+    wit: Vec<Fr>,
+    keep_files: bool,
+    json_out: bool,
+) -> Result<ProdE2eTierReport, String> {
+    use std::io::{BufReader, BufWriter, Write};
+
+    params
+        .validate_bn254()
+        .map_err(|e| format!("{tier_name}: invalid BN254 params: {e}"))?;
+    rel.pad_to_params(&params)
+        .map_err(|e| format!("{tier_name}: pad_to_params failed: {e}"))?;
+    let mut full_wit = wit;
+    full_wit.resize(params.n_vars + 1, Fr::from(0u64));
+    if !rel.is_witness(&full_wit) {
+        return Err(format!("{tier_name}: padded witness rejected by relation"));
+    }
+
+    let wire_bytes = wire_byte_len(&params);
+    let wire_mib = (wire_bytes as f64) / (1024.0 * 1024.0);
+    if !json_out {
+        println!(
+            "\n=== Production 100-Bit E2E [{tier_name}] (N={}, gates_max={}, U={}, g={}, {:.2} MiB ZCPX v1) ===",
+            params.n_vars, params.gates_max, params.u, params.g, wire_mib
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    let t_setup = Instant::now();
+    let pts = RowPoints::construct_bn254(&params)
+        .map_err(|e| format!("{tier_name}: RowPoints failed: {e}"))?;
+    let qap = SparseQap::new(&params, pts)
+        .map_err(|e| format!("{tier_name}: SparseQap::new failed: {e}"))?;
+    let pp = SparsePublicParams::setup(params.clone(), rel, qap)
+        .map_err(|e| format!("{tier_name}: SparsePublicParams::setup failed: {e}"))?;
+    let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
+    if !json_out {
+        println!("  SparseQap setup  : {:.2}s", setup_ms / 1000.0);
+        let _ = std::io::stdout().flush();
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "zcash_praxis_prod_e2e_{tier_name}_{}.zcpx",
+        std::process::id()
+    ));
+    let mut rng = StdRng::seed_from_u64(0x2026_100B ^ (params.n_vars as u64));
+    let mut secret_msg: Msg = [0u8; 32];
+    rng.fill_bytes(&mut secret_msg);
+
+    let t_enc = Instant::now();
+    {
+        let file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        encrypt_streaming_bn254(
+            &mut writer,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &secret_msg,
+            &mut rng,
+        )
+        .map_err(|e| format!("{tier_name}: encrypt_streaming_bn254 failed: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("{tier_name}: flush failed: {e}"))?;
+    }
+    let encrypt_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    let encrypt_mib_s = wire_mib / (encrypt_ms / 1000.0);
+    let actual_len = fs::metadata(&tmp_path)
+        .map_err(|e| format!("{tier_name}: stat failed: {e}"))?
+        .len() as usize;
+    if actual_len != wire_bytes {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "{tier_name}: wire size mismatch {actual_len} != {wire_bytes}"
+        ));
+    }
+    if !json_out {
+        println!(
+            "  Streaming encrypt: {:.2}s ({:.2} MiB/s) -> {}",
+            encrypt_ms / 1000.0,
+            encrypt_mib_s,
+            tmp_path.display()
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    let t_dec = Instant::now();
+    let recovered = {
+        let file = fs::File::open(&tmp_path)
+            .map_err(|e| format!("{tier_name}: open {} failed: {e}", tmp_path.display()))?;
+        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
+        decrypt_streaming_bn254(&mut reader, &pp, &Blake3FormOracle, &Blake3Kdf, &full_wit)
+            .map_err(|e| format!("{tier_name}: decrypt_streaming_bn254 failed: {e}"))?
+    };
+    let decrypt_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decrypt_mib_s = wire_mib / (decrypt_ms / 1000.0);
+
+    if !keep_files {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let recovered_exact_msg = recovered == Some(secret_msg);
+    if !recovered_exact_msg {
+        return Err(format!(
+            "{tier_name}: decrypted message did not match original 256-bit secret"
+        ));
+    }
+    if !json_out {
+        println!(
+            "  Streaming decrypt: {:.2}s ({:.2} MiB/s, incl. Kangaroo) — EXACT 256-BIT SECRET RECOVERED!",
+            decrypt_ms / 1000.0,
+            decrypt_mib_s
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    Ok(ProdE2eTierReport {
+        tier: tier_name.to_string(),
+        n_vars: params.n_vars,
+        gates_max: params.gates_max,
+        u: params.u,
+        g: params.g,
+        wire_bytes,
+        setup_ms,
+        encrypt_ms,
+        encrypt_mib_s,
+        decrypt_ms,
+        decrypt_mib_s,
+        recovered_exact_msg,
+    })
+}
+
+fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut tier = "all".to_string();
+    let mut keep_files = false;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tier" => tier = req_opt(args.next(), "--tier")?,
+            "--keep-files" => keep_files = true,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for prod-e2e")),
+        }
+    }
+    if !matches!(tier.as_str(), "small" | "medium" | "main" | "all") {
+        return Err(format!(
+            "unknown --tier '{tier}' (expected small, medium, main, or all)"
+        ));
+    }
+
+    let g_prod = Params::main_bn254().g;
+    let mut reports = Vec::new();
+
+    if !json_out {
+        println!("=== zcash-praxis Production 100-Bit End-to-End Experiment ===");
+        #[cfg(feature = "gpu")]
+        {
+            match praxis_core::gpu::GpuContext::global() {
+                Some(ctx) => println!("  Metal GPU backend: ACTIVE ({})", ctx.device_name()),
+                None => println!("  Metal GPU backend: unavailable (CPU fallback)"),
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        println!("  Metal GPU backend: disabled (CPU-only build)");
+    }
+
+    if tier == "small" || tier == "all" {
+        let params = Params::for_bn254_circuit(256, 33, 32, 4608, 64, 192, 12, 11, 11, g_prod)
+            .map_err(|e| format!("small 100-bit params failed: {e}"))?;
+        let mut b = praxis_ironwood::BooleanRelationBuilder::new();
+        let x = b.alloc_bit(true);
+        let y = b.alloc_bit(true);
+        let z = b.alloc_bit(true);
+        b.enforce_and(x, y, z);
+        let (rel, wit) = b
+            .build(&params)
+            .map_err(|e| format!("small 100-bit relation build failed: {e}"))?;
+        reports.push(run_prod_e2e_tier(
+            "small-100bit",
+            params,
+            rel,
+            wit,
+            keep_files,
+            json_out,
+        )?);
+    }
+
+    if tier == "medium" || tier == "all" {
+        let params = Params::for_bn254_circuit(2816, 22, 8, 4608, 64, 192, 12, 11, 11, g_prod)
+            .map_err(|e| format!("medium 100-bit params failed: {e}"))?;
+        let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
+        let action_pub = iw
+            .derive_public(true, true)
+            .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
+        let (manifest, pairing_wit) = sample_vwe_arch_a_statement(
+            &action_pub,
+            "Production 100-bit Architecture A Fr2 Pairing-Verifier E2E",
+        );
+        let (rel, wit) =
+            praxis_ironwood::build_arch_a_pairing_relation(&manifest, Some(&pairing_wit))?;
+        reports.push(run_prod_e2e_tier(
+            "medium-arch-a-100bit",
+            params,
+            rel,
+            wit,
+            keep_files,
+            json_out,
+        )?);
+    }
+
+    if tier == "main" || tier == "all" {
+        let params = Params::main_bn254();
+        let (rel, wit, _cm) = compile_native_2chain_groth16_in_params_main()
+            .map_err(|e| format!("Params.main 2-chain compile failed: {e}"))?;
+        reports.push(run_prod_e2e_tier(
+            "params-main-bn254",
+            params,
+            rel,
+            wit,
+            keep_files,
+            json_out,
+        )?);
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
+        );
+    }
     Ok(())
 }
 
@@ -3899,6 +4157,7 @@ fn main() -> ExitCode {
                 ensure_no_extra_args("arch-a-demo", &mut args).and_then(|()| cmd_arch_a_demo())
             }
             "bench" => ensure_no_extra_args("bench", &mut args).and_then(|()| cmd_bench()),
+            "prod-e2e" => cmd_prod_e2e(&mut args),
             "demo-we" => {
                 let mut out_path = None;
                 while let Some(arg) = args.next() {
