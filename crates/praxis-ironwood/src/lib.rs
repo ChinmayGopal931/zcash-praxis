@@ -24,6 +24,7 @@ pub mod rpc;
 pub mod secure_apps;
 pub mod sinsemilla;
 pub mod sinsemilla_generators;
+pub mod solana_alpenglow;
 pub mod trustless_circuit;
 pub mod types;
 pub mod usecases;
@@ -166,15 +167,31 @@ pub use vwe_swap::{
     sample_vwe_arch_a_statement, verify_vwe_bundle_before_paying, vwe_arch_a_praxis_params,
     write_vwe_bundle,
 };
+pub use solana_alpenglow::{
+    ALPENGLOW_COMMITTEE_SIZE, ALPENGLOW_MERKLE_DEPTH, AlpenglowEpochValset,
+    AlpenglowFinalityCircuit, AlpenglowFinalityStatement, AlpenglowFinalityWitness,
+    AlpenglowGroth16Proof, AlpenglowQuorumMode, AlpenglowValidator, RedPallasAdaptorPreSig,
+    RedPallasSignature, SolanaAlpenglowDemoReport, SolanaEscrowClaimSig, SolanaEscrowPda,
+    SolanaEscrowState, SolanaFlowALock, SolanaFlowBLock, alpenglow_cert_digests,
+    build_alpenglow_arch_a_statement, complete_redpallas_adaptor_sig,
+    create_redpallas_adaptor_presig, initialize_solana_escrow, prove_alpenglow_finality_groth16,
+    refund_solana_escrow, run_solana_alpenglow_demo, sign_solana_escrow_claim,
+    solana_flow_a_claim, solana_flow_a_lock, solana_flow_a_verify_before_paying,
+    solana_flow_b_claim, solana_flow_b_lock, solana_flow_b_verify_before_paying,
+    solana_merkle_root, solana_transfer_leaf, verify_alpenglow_finality_groth16,
+    verify_and_claim_solana_escrow, verify_redpallas_adaptor_presig, verify_redpallas_sig,
+};
 pub use zk_poce::{
-    AdaptorCurve, AdaptorCurveId, FactoredExponents, MAX_ZKPOCE_BENCHMARK_ROUNDS,
-    MAX_ZVP2_CT_BYTES, MAX_ZVP2_HEADER_BYTES, MAX_ZVP2_PROOF_BYTES, PallasSpendAuthCurve,
-    PoseidonKdf, Secp256k1Affine, Secp256k1Curve, Secp256k1Fq, Secp256k1Fr, Secp256k1Projective,
+    AdaptorCurve, AdaptorCurveId, Ed25519Affine, Ed25519Curve, Ed25519Fq, Ed25519Fr,
+    Ed25519Projective, FactoredExponents, MAX_ZKPOCE_BENCHMARK_ROUNDS, MAX_ZVP2_CT_BYTES,
+    MAX_ZVP2_HEADER_BYTES, MAX_ZVP2_PROOF_BYTES, PallasSpendAuthCurve, PoseidonKdf,
+    Secp256k1Affine, Secp256k1Curve, Secp256k1Fq, Secp256k1Fr, Secp256k1Projective,
     ZK_POCE_BUNDLE_KIND, ZVP2_MAGIC, ZVP2_VERSION, ZkPoceBenchmarkReport, ZkPoceBundle,
     ZkPoceBundleHeader, ZkPoceCrsSummary, ZkPoceKdfMode, ZkPoceProof, ZkPoceSigmaProof,
     ZkPoceVerificationReport, claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve,
     compute_factored_exponents_native, create_zkpoce_bundle, create_zkpoce_bundle_with_curve,
-    create_zkpoce_bundle_with_curve_and_kdf, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
+    create_zkpoce_bundle_with_curve_and_kdf, ed25519_from_rfc8032_compressed,
+    ed25519_to_rfc8032_compressed, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
     secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed, secp256k1_to_sec1_compressed,
     setup_zkpoce_params, setup_zkpoce_params_with_kdf, verify_zkpoce_bundle,
     verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve, write_zkpoce_bundle,

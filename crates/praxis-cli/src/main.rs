@@ -51,12 +51,14 @@ use praxis_ironwood::{
     prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
     prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, read_vwe_bundle,
     sample_arch_a_pairing_statement, sample_merchant_payment, sample_vwe_arch_a_statement,
-    spend_auth_g, verify_payment_and_issue_unlock, verify_vwe_bundle_before_paying,
-    write_vwe_bundle,
+    solana_alpenglow::run_solana_alpenglow_demo, spend_auth_g, verify_payment_and_issue_unlock,
+    verify_vwe_bundle_before_paying, write_vwe_bundle,
     zk_poce::{
-        AdaptorCurve, AdaptorCurveId, Secp256k1Curve, Secp256k1Fr, ZVP2_MAGIC,
-        claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve, create_zkpoce_bundle,
-        create_zkpoce_bundle_with_curve, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
+        AdaptorCurve, AdaptorCurveId, Ed25519Curve, Ed25519Fr, Secp256k1Curve, Secp256k1Fr,
+        ZVP2_MAGIC, ZkPoceKdfMode, claim_zkpoce_adaptor_secret,
+        claim_zkpoce_adaptor_secret_with_curve, create_zkpoce_bundle,
+        create_zkpoce_bundle_with_curve, ed25519_from_rfc8032_compressed,
+        ed25519_to_rfc8032_compressed, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
         secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
         secp256k1_to_sec1_compressed, verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve,
         write_zkpoce_bundle,
@@ -106,10 +108,14 @@ CORE COMMANDS:
                              Prove real BLS12-377 Groth16, compile zero-CRT native Fr_BW6_761
                              Relation, strictly assign witness, & run ZCPX v2 streaming WE roundtrip
     groth16-bls12-377        Alias for bw6-demo
+    solana-alpenglow-demo [--kdf <blake3|poseidon>] [--json]
+                             Run end-to-end Zcash <-> Solana Alpenglow (SIMD-0326) atomic swaps:
+                             Flow A (scriptless RedPallas adaptor + Alpenglow Groth16) &
+                             Flow B (Secp256k1/Ed25519 Solana Escrow) + 5 adversarial checks
 
 SINGLE-CIPHERTEXT ZK-POCE (PRE-PAYMENT BUYER VERIFICATION, ZVP2 k=1):
     zkpoce-lock   --out <SWAP.zvp2> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
-                  [--seed <U64>] [--adaptor-curve <pallas|secp256k1>] [--json]
+                  [--seed <U64>] [--adaptor-curve <pallas|secp256k1|ed25519>] [--json]
     zkpoce-verify --in <SWAP.zvp2> [--expected-y <HEX>]
                   [--adaptor-curve <pallas|secp256k1>] [--json]
     zkpoce-claim  --in <SWAP.zvp2> --witness <WIT.json> [--json]
@@ -3185,10 +3191,85 @@ fn cmd_vwe_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
 // Single-Ciphertext zk-PoCE (ZVP2, k=1) CLI Commands
 // ---------------------------------------------------------------------------
 
+fn cmd_solana_alpenglow_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut kdf_mode = ZkPoceKdfMode::PoseidonV2;
+    let mut json_out = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--kdf" => {
+                let s = req_opt(args.next(), "--kdf")?;
+                kdf_mode = match s.as_str() {
+                    "blake3" => ZkPoceKdfMode::Blake3V1,
+                    "poseidon" => ZkPoceKdfMode::PoseidonV2,
+                    other => {
+                        return Err(format!(
+                            "invalid --kdf '{other}': expected 'blake3' or 'poseidon'"
+                        ));
+                    }
+                };
+            }
+            "--json" => json_out = true,
+            other => {
+                return Err(format!(
+                    "unknown option '{other}' for solana-alpenglow-demo"
+                ));
+            }
+        }
+    }
+
+    let rep = run_solana_alpenglow_demo(kdf_mode)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| format!("serialize report: {e}"))?
+        );
+    } else {
+        println!("=== Zcash <-> Solana Alpenglow (SIMD-0326) Praxis VWE Swap Demo ===");
+        println!(
+            "Flow A (Post-Alpenglow Scriptless RedPallas <-> Plain Solana):"
+        );
+        println!(
+            "  Alpenglow Groth16 : {} R1CS constraints ({:.1} ms prove)",
+            rep.flow_a_alpenglow_constraints, rep.flow_a_alpenglow_prove_ms
+        );
+        println!(
+            "  ZVP2 Lock / Vfy / Claim: {:.1} ms / {:.1} ms / {:.1} ms  (RedPallas sig verified: {})",
+            rep.flow_a_lock_ms,
+            rep.flow_a_verify_ms,
+            rep.flow_a_claim_ms,
+            rep.flow_a_redpallas_verified
+        );
+        println!("Flow B (Solana Escrow <-> Plain Shielded ZEC):");
+        println!(
+            "  Secp256k1 Lock / Vfy / Claim: {:.1} ms / {:.1} ms / {:.1} ms",
+            rep.flow_b_secp256k1_lock_ms,
+            rep.flow_b_secp256k1_verify_ms,
+            rep.flow_b_secp256k1_claim_ms
+        );
+        println!(
+            "  Ed25519   Lock / Vfy / Claim: {:.1} ms / {:.1} ms / {:.1} ms",
+            rep.flow_b_ed25519_lock_ms,
+            rep.flow_b_ed25519_verify_ms,
+            rep.flow_b_ed25519_claim_ms
+        );
+        println!(
+            "Adversarial checks caught: {}/{}",
+            rep.adversarial_checks_passed, rep.adversarial_checks_total
+        );
+    }
+    if !rep.flow_a_redpallas_verified
+        || rep.adversarial_checks_passed != rep.adversarial_checks_total
+    {
+        return Err("solana-alpenglow-demo failed verification checks".into());
+    }
+    Ok(())
+}
+
 fn adaptor_curve_label(curve: AdaptorCurveId) -> &'static str {
     match curve {
         AdaptorCurveId::PallasSpendAuth => "pallas-spend-auth",
         AdaptorCurveId::Secp256k1 => Secp256k1Curve::CURVE_NAME,
+        AdaptorCurveId::Ed25519 => Ed25519Curve::CURVE_NAME,
     }
 }
 
@@ -3196,8 +3277,9 @@ fn parse_adaptor_curve(s: &str) -> Result<AdaptorCurveId, String> {
     match s {
         "pallas" | "pallas-spend-auth" => Ok(AdaptorCurveId::PallasSpendAuth),
         "secp256k1" => Ok(AdaptorCurveId::Secp256k1),
+        "ed25519" => Ok(AdaptorCurveId::Ed25519),
         other => Err(format!(
-            "invalid --adaptor-curve '{other}': expected 'pallas' or 'secp256k1'"
+            "invalid --adaptor-curve '{other}': expected 'pallas', 'secp256k1', or 'ed25519'"
         )),
     }
 }
@@ -3274,6 +3356,17 @@ fn cmd_zkpoce_lock(args: &mut impl Iterator<Item = String>) -> Result<(), String
             let sec1_hex = encode_hex(&secp256k1_to_sec1_compressed(&expected_y)?);
             let evm_hex = encode_hex(&secp256k1_to_evm_uncompressed(&expected_y)?);
             (b, sec1_hex, Some(evm_hex))
+        }
+        AdaptorCurveId::Ed25519 => {
+            let adaptor_secret = Ed25519Fr::from(raw_secret_seed);
+            let expected_y = Ed25519Curve::generator_mul(&adaptor_secret);
+            let b = create_zkpoce_bundle_with_curve::<Ed25519Curve, _>(
+                &manifest,
+                adaptor_secret,
+                &mut rng,
+            )?;
+            let rfc8032_hex = encode_hex(&ed25519_to_rfc8032_compressed(&expected_y)?);
+            (b, rfc8032_hex, None)
         }
     };
 
@@ -3412,6 +3505,17 @@ fn cmd_zkpoce_verify(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
             };
             verify_zkpoce_bundle_with_curve::<Secp256k1Curve>(&bundle, expected_y.as_ref())?
         }
+        AdaptorCurveId::Ed25519 => {
+            let expected_y = match expected_y_hex {
+                Some(hex) => {
+                    validate_strict_hex(&hex, "--expected-y", Some(32))?;
+                    let bytes = decode_hex_vec(&hex, "--expected-y")?;
+                    Some(ed25519_from_rfc8032_compressed(&bytes)?)
+                }
+                None => None,
+            };
+            verify_zkpoce_bundle_with_curve::<Ed25519Curve>(&bundle, expected_y.as_ref())?
+        }
     };
 
     let elapsed = t0.elapsed();
@@ -3516,6 +3620,19 @@ fn cmd_zkpoce_claim(args: &mut impl Iterator<Item = String>) -> Result<(), Strin
             let y_sec1 = encode_hex(&secp256k1_to_sec1_compressed(&pub_y)?);
             let y_evm = encode_hex(&secp256k1_to_evm_uncompressed(&pub_y)?);
             (s_hex, y_sec1, Some(y_evm))
+        }
+        AdaptorCurveId::Ed25519 => {
+            let secret_s = claim_zkpoce_adaptor_secret_with_curve::<Ed25519Curve>(&bundle, &wit)?;
+            let pub_y = Ed25519Curve::generator_mul(&secret_s);
+            let header_y_bytes =
+                decode_hex_vec(&bundle.header.adaptor_pub_y_hex, "header adaptor_pub_y_hex")?;
+            let expected_y = ed25519_from_rfc8032_compressed(&header_y_bytes)?;
+            if pub_y != expected_y {
+                return Err("recovered Ed25519 secret does not satisfy s * G == Y".into());
+            }
+            let s_hex = encode_hex(&Ed25519Curve::scalar_to_le_bytes(&secret_s));
+            let y_ed = encode_hex(&ed25519_to_rfc8032_compressed(&pub_y)?);
+            (s_hex, y_ed, None)
         }
     };
 
@@ -4208,6 +4325,7 @@ fn main() -> ExitCode {
             "zkpoce-claim" => cmd_zkpoce_claim(&mut args),
             "zkpoce-demo" => cmd_zkpoce_demo(&mut args),
             "bw6-demo" | "groth16-bls12-377" => cmd_bw6_demo(&mut args),
+            "solana-alpenglow-demo" => cmd_solana_alpenglow_demo(&mut args),
             "market-list" => cmd_market_list(&mut args),
             "market-buy" => cmd_market_buy(&mut args, global_rpc),
             "market-settle" => cmd_market_settle(&mut args, global_rpc),

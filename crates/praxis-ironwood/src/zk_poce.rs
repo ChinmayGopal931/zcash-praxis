@@ -44,6 +44,7 @@ use ark_ec::{
     AffineRepr, CurveConfig, CurveGroup, VariableBaseMSM,
     pairing::{Pairing, PairingOutput},
     short_weierstrass::{self, SWCurveConfig},
+    twisted_edwards::{self, MontCurveConfig, TECurveConfig},
 };
 use ark_ff::{
     AdditiveGroup, BigInt, BigInteger, Field, Fp256, MontBackend, MontConfig, MontFp, One,
@@ -471,6 +472,135 @@ pub fn secp256k1_from_evm_uncompressed(bytes: &[u8; 64]) -> Result<Secp256k1Proj
 }
 
 // ---------------------------------------------------------------------------
+// Pure-ark-ff Ed25519 Curve (Solana / RFC 8032 Compatible, Zero New Crate Deps)
+// ---------------------------------------------------------------------------
+
+#[allow(unexpected_cfgs)]
+mod ed25519_impl {
+    use super::*;
+
+    /// `Ed25519` base field `Fp`: `p = 2^255 - 19`.
+    #[derive(MontConfig)]
+    #[modulus = "57896044618658097711785492504343953926634992332820282019728792003956564819949"]
+    #[generator = "2"]
+    pub struct Ed25519FqConfig;
+
+    /// `Ed25519` prime-order subgroup scalar field `Fr`:
+    /// `L = 2^252 + 27742317777372353535851937790883648493`.
+    #[derive(MontConfig)]
+    #[modulus = "7237005577332262213973186563042994240857116359379907606001950938285454250989"]
+    #[generator = "2"]
+    pub struct Ed25519FrConfig;
+
+    pub type Ed25519Fq = Fp256<MontBackend<Ed25519FqConfig, 4>>;
+    pub type Ed25519Fr = Fp256<MontBackend<Ed25519FrConfig, 4>>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Ed25519Config;
+
+    impl CurveConfig for Ed25519Config {
+        type BaseField = Ed25519Fq;
+        type ScalarField = Ed25519Fr;
+
+        const COFACTOR: &'static [u64] = &[8];
+        const COFACTOR_INV: Ed25519Fr = MontFp!(
+            "2713877091499598330239944961141122840321418634767465352250731601857045344121"
+        );
+    }
+
+    impl MontCurveConfig for Ed25519Config {
+        const COEFF_A: Ed25519Fq = MontFp!("486662");
+        const COEFF_B: Ed25519Fq = Ed25519Fq::ONE;
+        type TECurveConfig = Ed25519Config;
+    }
+
+    impl TECurveConfig for Ed25519Config {
+        const COEFF_A: Ed25519Fq = MontFp!(
+            "57896044618658097711785492504343953926634992332820282019728792003956564819948"
+        );
+        const COEFF_D: Ed25519Fq = MontFp!(
+            "37095705934669439343138083508754565189542113879843219016388785533085940283555"
+        );
+        const GENERATOR: Ed25519Affine = Ed25519Affine::new_unchecked(
+            MontFp!(
+                "15112221349535400772501151409588531511454012693041857206046113283949847762202"
+            ),
+            MontFp!(
+                "46316835694926478169428394003475163141307993866256225615783033603165251855960"
+            ),
+        );
+        type MontCurveConfig = Ed25519Config;
+
+        #[inline(always)]
+        fn mul_by_a(elem: Self::BaseField) -> Self::BaseField {
+            -elem
+        }
+    }
+
+    pub type Ed25519Affine = twisted_edwards::Affine<Ed25519Config>;
+    pub type Ed25519Projective = twisted_edwards::Projective<Ed25519Config>;
+}
+
+pub use ed25519_impl::{
+    Ed25519Affine, Ed25519Config, Ed25519Fq, Ed25519Fr, Ed25519Projective,
+};
+
+/// Encode a non-identity prime-order `Ed25519Projective` point in canonical RFC 8032 32-byte format.
+pub fn ed25519_to_rfc8032_compressed(pt: &Ed25519Projective) -> Result<[u8; 32], String> {
+    let aff = pt.into_affine();
+    if aff.is_zero() {
+        return Err("Ed25519 identity point rejected for adaptor key".into());
+    }
+    let y_le = aff.y.into_bigint().to_bytes_le();
+    let mut out = [0u8; 32];
+    out[..y_le.len().min(32)].copy_from_slice(&y_le[..y_le.len().min(32)]);
+    if aff.x.into_bigint().is_odd() {
+        out[31] |= 0x80;
+    }
+    Ok(out)
+}
+
+/// Decode and strictly validate a 32-byte RFC 8032 `Ed25519` point (canonical `< p`, on-curve,
+/// prime-order subgroup `L`, non-identity — rejecting all low-order torsion points).
+pub fn ed25519_from_rfc8032_compressed(bytes: &[u8]) -> Result<Ed25519Projective, String> {
+    if bytes.len() != 32 {
+        return Err(format!(
+            "expected 32-byte RFC 8032 Ed25519 point, got {} bytes",
+            bytes.len()
+        ));
+    }
+    let want_x_odd = (bytes[31] & 0x80) != 0;
+    let mut y_le = [0u8; 32];
+    y_le.copy_from_slice(bytes);
+    y_le[31] &= 0x7F;
+    let y_bigint = BigInt::<4>::deserialize_uncompressed(&y_le[..])
+        .map_err(|e| format!("Ed25519 y bigint decode failed: {e}"))?;
+    let y = Ed25519Fq::from_bigint(y_bigint)
+        .ok_or_else(|| "non-canonical Ed25519 y coordinate >= p".to_string())?;
+    let y2 = y.square();
+    let num = y2 - Ed25519Fq::ONE;
+    let den = Ed25519Config::COEFF_D * y2 + Ed25519Fq::ONE;
+    let den_inv = den
+        .inverse()
+        .ok_or_else(|| "degenerate Ed25519 denominator".to_string())?;
+    let x2 = num * den_inv;
+    let mut x = x2
+        .sqrt()
+        .ok_or_else(|| "Ed25519 compressed y is not on curve".to_string())?;
+    if x.is_zero() && want_x_odd {
+        return Err("non-canonical Ed25519 negative zero x".into());
+    }
+    if x.into_bigint().is_odd() != want_x_odd {
+        x = -x;
+    }
+    let aff = Ed25519Affine::new_unchecked(x, y);
+    if !aff.is_on_curve() || !aff.is_in_correct_subgroup_assuming_on_curve() || aff.is_zero() {
+        return Err("decoded Ed25519 point failed prime-order subgroup validation".into());
+    }
+    Ok(aff.into_group())
+}
+
+// ---------------------------------------------------------------------------
 // AdaptorCurve Trait & Implementations
 // ---------------------------------------------------------------------------
 
@@ -480,6 +610,7 @@ pub fn secp256k1_from_evm_uncompressed(bytes: &[u8; 64]) -> Result<Secp256k1Proj
 pub enum AdaptorCurveId {
     PallasSpendAuth = 1,
     Secp256k1 = 2,
+    Ed25519 = 3,
 }
 
 impl AdaptorCurveId {
@@ -491,6 +622,7 @@ impl AdaptorCurveId {
         match v {
             1 => Ok(Self::PallasSpendAuth),
             2 => Ok(Self::Secp256k1),
+            3 => Ok(Self::Ed25519),
             _ => Err(format!("unsupported AdaptorCurveId {v}")),
         }
     }
@@ -710,6 +842,99 @@ impl AdaptorCurve for Secp256k1Curve {
         let mut shift = Secp256k1Fr::ONE;
         let two16 = Secp256k1Fr::from(1u64 << 16);
         let mut acc = Secp256k1Fr::ZERO;
+        for z_bytes in limbs_z {
+            let zi = Self::scalar_from_le_bytes_strict(z_bytes)?;
+            acc += zi * shift;
+            shift *= two16;
+        }
+        Ok(Self::generator_mul(&acc))
+    }
+}
+
+/// Pure-`ark-ff` `Ed25519` adaptor curve (RFC 8032 32-byte compressed points, Solana native).
+pub struct Ed25519Curve;
+
+impl AdaptorCurve for Ed25519Curve {
+    const CURVE_ID: AdaptorCurveId = AdaptorCurveId::Ed25519;
+    const CURVE_NAME: &'static str = "ed25519";
+
+    type Scalar = Ed25519Fr;
+    type Point = Ed25519Projective;
+
+    fn generator() -> Self::Point {
+        Ed25519Affine::generator().into_group()
+    }
+
+    fn is_identity(pt: &Self::Point) -> bool {
+        pt.is_zero()
+    }
+
+    fn scalar_is_zero(s: &Self::Scalar) -> bool {
+        s.is_zero()
+    }
+
+    fn scalar_add(a: &Self::Scalar, b: &Self::Scalar) -> Self::Scalar {
+        *a + *b
+    }
+
+    fn scalar_sub(a: &Self::Scalar, b: &Self::Scalar) -> Self::Scalar {
+        *a - *b
+    }
+
+    fn generator_mul(s: &Self::Scalar) -> Self::Point {
+        Ed25519Affine::generator().into_group() * *s
+    }
+
+    fn point_add(a: &Self::Point, b: &Self::Point) -> Self::Point {
+        *a + *b
+    }
+
+    fn point_sub(a: &Self::Point, b: &Self::Point) -> Self::Point {
+        *a - *b
+    }
+
+    fn scalar_from_u128(v: u128) -> Self::Scalar {
+        Ed25519Fr::from(v)
+    }
+
+    fn scalar_from_le_bytes_254(bytes: &[u8; 32]) -> Result<Self::Scalar, String> {
+        if (bytes[31] & 0xC0) != 0 {
+            return Err("r_sample exceeds 2^254".into());
+        }
+        // Ed25519 prime subgroup order L ≈ 2^252 < 2^254; reducing the 254-bit integer mod L
+        // matches `sum(s_i * 2^{16i}) * G` in the 16-limb Sigma protocol with zero wrap error.
+        Ok(Ed25519Fr::from_le_bytes_mod_order(bytes))
+    }
+
+    fn scalar_from_le_bytes_strict(bytes: &[u8; 32]) -> Result<Self::Scalar, String> {
+        let bigint = BigInt::<4>::deserialize_uncompressed(&bytes[..])
+            .map_err(|e| format!("Ed25519 scalar bigint decode failed: {e}"))?;
+        Ed25519Fr::from_bigint(bigint).ok_or_else(|| "non-canonical Ed25519 scalar >= L".into())
+    }
+
+    fn scalar_to_le_bytes(s: &Self::Scalar) -> [u8; 32] {
+        let vec = s.into_bigint().to_bytes_le();
+        let mut out = [0u8; 32];
+        out[..vec.len().min(32)].copy_from_slice(&vec[..vec.len().min(32)]);
+        out
+    }
+
+    fn serialize_point(pt: &Self::Point) -> Result<Vec<u8>, String> {
+        ed25519_to_rfc8032_compressed(pt).map(|b| b.to_vec())
+    }
+
+    fn deserialize_point(bytes: &[u8]) -> Result<Self::Point, String> {
+        ed25519_from_rfc8032_compressed(bytes)
+    }
+
+    fn random_scalar<R: RngCore + CryptoRng>(rng: &mut R) -> Self::Scalar {
+        Ed25519Fr::rand(rng)
+    }
+
+    fn limbs_16bit_to_point(limbs_z: &[[u8; 32]; 16]) -> Result<Self::Point, String> {
+        let mut shift = Ed25519Fr::ONE;
+        let two16 = Ed25519Fr::from(1u64 << 16);
+        let mut acc = Ed25519Fr::ZERO;
         for z_bytes in limbs_z {
             let zi = Self::scalar_from_le_bytes_strict(z_bytes)?;
             acc += zi * shift;
