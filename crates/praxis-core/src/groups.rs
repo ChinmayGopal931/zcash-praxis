@@ -393,16 +393,6 @@ fn g2_table() -> &'static G2FixedTable {
     G2_FIXED_TABLE.get_or_init(G2FixedTable::build)
 }
 
-#[cfg(all(feature = "gpu", target_os = "macos"))]
-pub(crate) fn g1_fixed_table_points() -> &'static [G1Affine] {
-    &g1_table().table
-}
-
-#[cfg(all(feature = "gpu", target_os = "macos"))]
-pub(crate) fn g2_fixed_table_points() -> &'static [G2Affine] {
-    &g2_table().table
-}
-
 /// Real BN254 elliptic-curve bilinear pairing group via `ark-bn254`, accelerated with
 /// cached 10-bit signed Booth fixed-base comb tables for `G1` and `G2` encodings.
 ///

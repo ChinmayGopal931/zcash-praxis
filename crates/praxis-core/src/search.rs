@@ -165,7 +165,7 @@ pub(crate) fn diff_u128_to_i128(s: u128, max_abs: u128) -> Option<i128> {
 }
 
 #[inline]
-#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parallel_kangaroo_layout(w: u128, num_threads: usize) -> (usize, u128, u128) {
     let sqrt_w = (w as f64).sqrt().max(4.0);
     let half_threads = ((num_threads / 2).max(1) as u128).min((w / 4).max(1)) as usize;

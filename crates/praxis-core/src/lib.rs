@@ -6,7 +6,7 @@ pub mod enc;
 pub mod error;
 pub mod forms;
 #[cfg(feature = "gpu")]
-pub mod gpu;
+pub use ark_bn254_metal as gpu;
 pub mod grid;
 pub mod groups;
 pub mod keys;

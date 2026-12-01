@@ -16,7 +16,7 @@ use super::fq_mont::{
     GpuFq2, GpuG1Affine, GpuG1Proj, GpuG2Affine, GpuG2Proj, GpuKangarooDp, GpuKangarooJump,
     GpuKangarooParams, GpuKangarooWalker, GpuU256,
 };
-use crate::groups::{g1_fixed_table_points, g2_fixed_table_points};
+use crate::booth::{g1_fixed_table_points, g2_fixed_table_points};
 
 const SHADER_SOURCE: &str = include_str!("shaders/bn254.metal");
 

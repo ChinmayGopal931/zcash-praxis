@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ark-bn254-metal",
     "crates/praxis-core",
     "crates/praxis-ironwood",
     "crates/praxis-cli",

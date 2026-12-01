@@ -10,9 +10,12 @@ use rayon::prelude::*;
 use super::GpuBackend;
 #[cfg(target_os = "macos")]
 use super::fq_mont::GpuU256;
-use crate::groups::Bn254Groups;
 #[cfg(target_os = "macos")]
-use crate::groups::{PAR_THRESHOLD, batch_inversion_serial};
+use crate::booth::{PAR_THRESHOLD, batch_inversion_serial};
+use crate::booth::{
+    batch_enc1_affine_cpu, batch_enc1_compressed_into_cpu, batch_enc2_affine_cpu,
+    batch_enc2_compressed_into_cpu,
+};
 
 /// Fixed-base `G1` batch encoding returning normalized affine points via GPU when enabled,
 /// falling back transparently to CPU.
@@ -82,7 +85,7 @@ pub fn batch_enc1_affine(backend: &GpuBackend, exps: &[Fr]) -> Vec<G1Affine> {
     #[cfg(not(target_os = "macos"))]
     let _ = backend;
 
-    Bn254Groups::batch_enc1_affine_cpu(exps)
+    batch_enc1_affine_cpu(exps)
 }
 
 /// Fixed-base `G2` batch encoding returning normalized affine points via GPU when enabled,
@@ -153,7 +156,7 @@ pub fn batch_enc2_affine(backend: &GpuBackend, exps: &[Fr]) -> Vec<G2Affine> {
     #[cfg(not(target_os = "macos"))]
     let _ = backend;
 
-    Bn254Groups::batch_enc2_affine_cpu(exps)
+    batch_enc2_affine_cpu(exps)
 }
 
 /// Fused fixed-base `G1` batch encode + normalize + compressed serialize into `out`.
@@ -237,7 +240,7 @@ pub fn batch_enc1_compressed_into(
     #[cfg(not(target_os = "macos"))]
     let _ = backend;
 
-    Bn254Groups::batch_enc1_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
+    batch_enc1_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
 }
 
 /// Fused fixed-base `G2` batch encode + normalize + compressed serialize into `out`.
@@ -321,5 +324,5 @@ pub fn batch_enc2_compressed_into(
     #[cfg(not(target_os = "macos"))]
     let _ = backend;
 
-    Bn254Groups::batch_enc2_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
+    batch_enc2_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
 }

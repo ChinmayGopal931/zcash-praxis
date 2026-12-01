@@ -5,6 +5,7 @@
 //! (e.g., non-macOS hosts, sandboxed environments without IOKit GPU access, or when
 //! `PRAXIS_DISABLE_GPU` is set).
 
+pub mod booth;
 pub mod enc;
 pub mod fq_mont;
 pub mod kangaroo;

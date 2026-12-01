@@ -1,0 +1,23 @@
+[package]
+name = "ark-bn254-metal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Pure-Rust Apple Silicon Metal GPU backend for ark-bn254: Fq/Fq2 Montgomery batch ops, 10-bit signed Booth G1/G2 fixed-base encoding, and parallel Fq12 Pollard's Kangaroo"
+repository = "https://github.com/sovright/zcash-praxis"
+keywords = ["arkworks", "bn254", "metal", "gpu", "cryptography"]
+categories = ["cryptography", "hardware-support"]
+
+[dependencies]
+ark-bn254 = "0.5"
+ark-ec = { version = "0.5", features = ["parallel"] }
+ark-ff = { version = "0.5", features = ["parallel", "asm"] }
+ark-serialize = "0.5"
+blake3 = "1.8"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+rayon = "1.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
