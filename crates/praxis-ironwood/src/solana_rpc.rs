@@ -450,6 +450,201 @@ impl Drop for MockSolanaAlpenglowRpcServer {
     }
 }
 
+/// Optional live HTTPS/devnet/mainnet Solana RPC client and `praxis-solana-escrow` transaction
+/// builder powered by Agave's modular `solana-rpc-client` 3.1 SDK (`--features solana-rpc`).
+#[cfg(feature = "solana-rpc")]
+pub mod live_client {
+    use solana_commitment_config::CommitmentConfig;
+    use solana_instruction::{AccountMeta, Instruction};
+    use solana_keypair::Keypair;
+    use solana_message::Message;
+    use solana_pubkey::Pubkey;
+    use solana_rpc_client::rpc_client::RpcClient;
+    use solana_signer::Signer;
+    use solana_transaction::Transaction;
+
+    /// Seed prefix matching `programs/praxis-solana-escrow/src/lib.rs`.
+    pub const ESCROW_SEED: &[u8] = b"praxis-escrow";
+    /// Solana System Program ID (`11111111111111111111111111111111`).
+    pub const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::new_from_array([0u8; 32]);
+
+    /// Live Solana RPC client targeting mainnet, devnet, or local `solana-test-validator`.
+    pub struct SolanaLiveClient {
+        rpc: RpcClient,
+    }
+
+    impl SolanaLiveClient {
+        /// Connect to a Solana JSON-RPC endpoint (HTTP or HTTPS) with `finalized` commitment.
+        pub fn connect(rpc_url: impl Into<String>) -> Self {
+            Self {
+                rpc: RpcClient::new_with_commitment(rpc_url.into(), CommitmentConfig::finalized()),
+            }
+        }
+
+        /// Query the latest finalized slot.
+        pub fn get_finalized_slot(&self) -> Result<u64, String> {
+            self.rpc
+                .get_slot()
+                .map_err(|e| format!("Solana get_slot failed: {e}"))
+        }
+
+        /// Query `(epoch, slot_index)` from the cluster.
+        pub fn get_epoch_info(&self) -> Result<(u64, u64), String> {
+            let info = self
+                .rpc
+                .get_epoch_info()
+                .map_err(|e| format!("Solana get_epoch_info failed: {e}"))?;
+            Ok((info.epoch, info.slot_index))
+        }
+
+        /// Query an account's lamport balance.
+        pub fn get_balance(&self, pubkey: &Pubkey) -> Result<u64, String> {
+            self.rpc
+                .get_balance(pubkey)
+                .map_err(|e| format!("Solana get_balance failed: {e}"))
+        }
+
+        /// Fetch raw account data for a `praxis-solana-escrow` PDA.
+        pub fn fetch_escrow_account_data(&self, escrow_pda: &Pubkey) -> Result<Vec<u8>, String> {
+            self.rpc
+                .get_account_data(escrow_pda)
+                .map_err(|e| format!("Solana get_account_data failed: {e}"))
+        }
+
+        /// Sign, send, and confirm a transaction containing `ixs`, returning the base58 signature.
+        pub fn send_and_confirm_instructions(
+            &self,
+            payer: &Keypair,
+            ixs: &[Instruction],
+        ) -> Result<String, String> {
+            let blockhash = self
+                .rpc
+                .get_latest_blockhash()
+                .map_err(|e| format!("Solana get_latest_blockhash failed: {e}"))?;
+            let msg = Message::new(ixs, Some(&payer.pubkey()));
+            let tx = Transaction::new(&[payer], msg, blockhash);
+            let sig = self
+                .rpc
+                .send_and_confirm_transaction(&tx)
+                .map_err(|e| format!("Solana send_and_confirm_transaction failed: {e}"))?;
+            Ok(sig.to_string())
+        }
+    }
+
+    /// Derive the `praxis-solana-escrow` PDA `(pda, bump)` for `escrow_id`.
+    pub fn derive_escrow_pda(program_id: &Pubkey, escrow_id: &[u8; 32]) -> (Pubkey, u8) {
+        Pubkey::find_program_address(&[ESCROW_SEED, escrow_id], program_id)
+    }
+
+    /// Build the `InitializeEscrow` (tag `0`, 69 bytes) instruction for `praxis-solana-escrow`.
+    pub fn build_initialize_escrow_ix(
+        program_id: Pubkey,
+        alice: Pubkey,
+        bob: Pubkey,
+        escrow_id: [u8; 32],
+        adaptor_eth_addr: [u8; 20],
+        amount_lamports: u64,
+        t_refund_unix: i64,
+    ) -> Instruction {
+        let (escrow_pda, _bump) = derive_escrow_pda(&program_id, &escrow_id);
+        let mut data = Vec::with_capacity(69);
+        data.push(0u8);
+        data.extend_from_slice(&escrow_id);
+        data.extend_from_slice(&adaptor_eth_addr);
+        data.extend_from_slice(&amount_lamports.to_le_bytes());
+        data.extend_from_slice(&t_refund_unix.to_le_bytes());
+        Instruction {
+            program_id,
+            accounts: vec![
+                AccountMeta::new(alice, true),
+                AccountMeta::new_readonly(bob, false),
+                AccountMeta::new(escrow_pda, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            ],
+            data,
+        }
+    }
+
+    /// Build the `Claim` (tag `1`, 66 bytes) instruction for `praxis-solana-escrow`.
+    pub fn build_claim_escrow_ix(
+        program_id: Pubkey,
+        bob: Pubkey,
+        escrow_id: [u8; 32],
+        secp256k1_sig_64: [u8; 64],
+        recovery_id: u8,
+    ) -> Instruction {
+        let (escrow_pda, _bump) = derive_escrow_pda(&program_id, &escrow_id);
+        let mut data = Vec::with_capacity(66);
+        data.push(1u8);
+        data.extend_from_slice(&secp256k1_sig_64);
+        data.push(recovery_id);
+        Instruction {
+            program_id,
+            accounts: vec![
+                AccountMeta::new(bob, true),
+                AccountMeta::new(escrow_pda, false),
+            ],
+            data,
+        }
+    }
+
+    /// Build the `Refund` (tag `2`, 1 byte) instruction for `praxis-solana-escrow`.
+    pub fn build_refund_escrow_ix(
+        program_id: Pubkey,
+        alice: Pubkey,
+        escrow_id: [u8; 32],
+    ) -> Instruction {
+        let (escrow_pda, _bump) = derive_escrow_pda(&program_id, &escrow_id);
+        Instruction {
+            program_id,
+            accounts: vec![
+                AccountMeta::new(alice, true),
+                AccountMeta::new(escrow_pda, false),
+            ],
+            data: vec![2u8],
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn escrow_pda_and_instruction_layouts_match_bpf_program() {
+            let program_id = Pubkey::new_from_array([0x99u8; 32]);
+            let alice = Pubkey::new_from_array([0x11u8; 32]);
+            let bob = Pubkey::new_from_array([0x22u8; 32]);
+            let escrow_id = [0x33u8; 32];
+            let eth_addr = [0x44u8; 20];
+
+            let (pda, _bump) = derive_escrow_pda(&program_id, &escrow_id);
+            let init_ix = build_initialize_escrow_ix(
+                program_id,
+                alice,
+                bob,
+                escrow_id,
+                eth_addr,
+                500_000_000,
+                1_800_000_000,
+            );
+            assert_eq!(init_ix.data.len(), 69);
+            assert_eq!(init_ix.data[0], 0);
+            assert_eq!(init_ix.accounts[2].pubkey, pda);
+
+            let claim_ix = build_claim_escrow_ix(program_id, bob, escrow_id, [0xABu8; 64], 1);
+            assert_eq!(claim_ix.data.len(), 66);
+            assert_eq!(claim_ix.data[0], 1);
+            assert_eq!(claim_ix.accounts[1].pubkey, pda);
+
+            let refund_ix = build_refund_escrow_ix(program_id, alice, escrow_id);
+            assert_eq!(refund_ix.data, vec![2u8]);
+            assert_eq!(refund_ix.accounts[1].pubkey, pda);
+
+            let _client = SolanaLiveClient::connect("https://api.devnet.solana.com");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

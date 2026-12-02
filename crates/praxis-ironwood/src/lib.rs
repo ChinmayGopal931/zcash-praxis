@@ -196,6 +196,11 @@ pub use solana_rpc::{
     SolanaAlpenglowRpcClient, bls_g1_from_hex, bls_g1_to_hex, bls_g2_from_hex, bls_g2_to_hex,
     votor_vote_message,
 };
+#[cfg(feature = "solana-rpc")]
+pub use solana_rpc::live_client::{
+    SolanaLiveClient, build_claim_escrow_ix, build_initialize_escrow_ix, build_refund_escrow_ix,
+    derive_escrow_pda,
+};
 pub use zk_poce::{
     AdaptorCurve, AdaptorCurveId, Ed25519Affine, Ed25519Curve, Ed25519Fq, Ed25519Fr,
     Ed25519Projective, FactoredExponents, MAX_ZKPOCE_BENCHMARK_ROUNDS, MAX_ZVP2_CT_BYTES,

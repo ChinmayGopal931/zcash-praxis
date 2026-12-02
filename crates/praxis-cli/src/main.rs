@@ -124,6 +124,7 @@ CORE COMMANDS:
                        [--flow <a|b>] [--adaptor-curve <pallas|secp256k1|ed25519>] [--amount <U64>] [--seed <U64>] [--json]
     solana-swap-verify --in <SWAP.zvp2> --meta <META.json> [--json]
     solana-swap-claim  --in <SWAP.zvp2> --meta <META.json> --witness <WIT.json> [--json]
+    solana-rpc-info    --solana-rpc-url <URL> [--json]  (requires --features solana-rpc)
 
 SINGLE-CIPHERTEXT ZK-POCE (PRE-PAYMENT BUYER VERIFICATION, ZVP2 k=1):
     zkpoce-lock   --out <SWAP.zvp2> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
@@ -3740,6 +3741,48 @@ fn cmd_solana_swap_claim(args: &mut impl Iterator<Item = String>) -> Result<(), 
     Ok(())
 }
 
+fn cmd_solana_rpc_info(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut rpc_url = "https://api.devnet.solana.com".to_string();
+    let mut json_out = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--solana-rpc-url" => rpc_url = req_opt(args.next(), "--solana-rpc-url")?,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for solana-rpc-info")),
+        }
+    }
+    #[cfg(feature = "solana-rpc")]
+    {
+        let client = praxis_ironwood::SolanaLiveClient::connect(&rpc_url);
+        let slot = client.get_finalized_slot()?;
+        let (epoch, slot_index) = client.get_epoch_info()?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "rpc_url": rpc_url,
+                    "finalized_slot": slot,
+                    "epoch": epoch,
+                    "slot_index": slot_index,
+                })
+            );
+        } else {
+            println!("Solana RPC: {rpc_url}");
+            println!("  Finalized slot : {slot}");
+            println!("  Epoch / index  : {epoch} / {slot_index}");
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "solana-rpc"))]
+    {
+        let _ = (rpc_url, json_out);
+        Err(
+            "solana-rpc-info requires building with `--features solana-rpc` (e.g. `cargo run --release --features solana-rpc --bin zcash-praxis -- solana-rpc-info`)"
+                .into(),
+        )
+    }
+}
+
 fn adaptor_curve_label(curve: AdaptorCurveId) -> &'static str {
     match curve {
         AdaptorCurveId::PallasSpendAuth => "pallas-spend-auth",
@@ -4804,6 +4847,7 @@ fn main() -> ExitCode {
             "solana-swap-lock" => cmd_solana_swap_lock(&mut args),
             "solana-swap-verify" => cmd_solana_swap_verify(&mut args),
             "solana-swap-claim" => cmd_solana_swap_claim(&mut args),
+            "solana-rpc-info" => cmd_solana_rpc_info(&mut args),
             "market-list" => cmd_market_list(&mut args),
             "market-buy" => cmd_market_buy(&mut args, global_rpc),
             "market-settle" => cmd_market_settle(&mut args, global_rpc),
