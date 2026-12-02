@@ -3,10 +3,12 @@
 //! Bridges Ironwood's Pasta/Pallas shielded pool types (aligned with `zcash/ironwood`)
 //! with Praxis witness encryption over BN254 (aligned with `psivesely/praxis-lean`).
 
+pub mod alpenglow_snark;
 pub mod arch_a_we;
 pub mod bls12_381;
 pub mod bn254_verifier;
 pub mod compiler;
+pub mod eagen_groth16;
 pub mod envelope;
 pub mod groth16_2chain;
 pub mod groth16_bls12_377;
@@ -33,6 +35,14 @@ pub mod usecases;
 pub mod vwe_swap;
 pub mod zk_poce;
 
+pub use alpenglow_snark::{
+    ALPENGLOW_SHA256_MERKLE_DEPTH, ALPENGLOW_SNARK_COMMITTEE, AlpenglowBlsSha256Circuit,
+    AlpenglowBlsSha256Witness, AlpenglowZkVmGroth16Bridge, BlsFq2Var, BlsFq6Var, BlsFq12Var,
+    BlsFqVar, BlsG1EmulatedVar, compute_bls12_381_final_exp_witness,
+    enforce_bls12_381_final_exp_witness_var, sha256_compress_native, sha256_compress_var,
+    sha256_hash_64_native, sha256_hash_64_var, sha256_merkle_root_native, sha256_native,
+    sha256_solana_transfer_leaf_native, sha256_var,
+};
 pub use arch_a_we::{
     ArchAPairingManifest, ArchAPairingWitness, arch_a_pairing_we_params,
     build_arch_a_pairing_relation, decrypt_arch_a_pairing_we, encrypt_arch_a_pairing_we,
@@ -43,6 +53,11 @@ pub use bn254_verifier::{
     compile_groth16_proof_curve_checks,
 };
 pub use compiler::{BitVar, BooleanRelationBuilder};
+pub use eagen_groth16::{
+    CurvePolyFq2, EAGEN_MACRO_STEPS, EagenDivisorWitness, EagenGroth16Metrics,
+    EagenMacroStepWitness, compile_eagen_groth16_verifier_in_params, derive_eagen_challenge_point,
+    expected_lines_log_deriv,
+};
 pub use envelope::{
     EnvelopePrefix, aead_decrypt, aead_encrypt, open_envelope_payload, read_envelope_prefix,
     write_envelope_prefix,
@@ -65,10 +80,13 @@ pub use groth16_bridge::{
     IronwoodActionBindingCircuit, IronwoodActionStatementCircuit, IronwoodGroth16Package,
     prove_full_ironwood_action_groth16, prove_ironwood_action_groth16,
 };
-pub use groth16_fused::{SymFq, compile_fused_groth16_pairing_verifier};
+pub use groth16_fused::{
+    SymFq, compile_fused_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier_in_params,
+    compile_fused_groth16_relation_from_vk,
+};
 pub use groth16_pairing::{
     FullGroth16VerifierMetrics, Groth16PairingWitness, NonNativeFq12Var, affine_miller_loop,
-    compile_full_groth16_pairing_verifier,
+    bn254_groth16_vk_constants, compile_full_groth16_pairing_verifier,
 };
 pub use ironwood_crypto::{
     FullIronwoodActionWitness, IronwoodActionCoreWitness, commit_ivk_r, derive_nullifier,
@@ -211,7 +229,7 @@ pub use zk_poce::{
     ZkPoceVerificationReport, claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve,
     claim_zkpoce_stream_with_curve, compute_factored_exponents_native, create_zkpoce_bundle,
     create_zkpoce_bundle_with_curve, create_zkpoce_bundle_with_curve_and_kdf,
-    ed25519_from_rfc8032_compressed, ed25519_to_rfc8032_compressed, read_zkpoce_bundle,
+    create_zkpoce_stream_with_curve_and_kdf, ed25519_from_rfc8032_compressed, ed25519_to_rfc8032_compressed, read_zkpoce_bundle,
     secp256k1_from_evm_uncompressed, secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
     secp256k1_to_sec1_compressed, setup_zkpoce_params, setup_zkpoce_params_with_kdf,
     verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve,

@@ -5175,7 +5175,6 @@ pub fn claim_zkpoce_adaptor_secret_with_curve<C: AdaptorCurve>(
     }
     Ok(s)
 }
-
 /// Maximum `k_total_cut_and_choose` rounds allowed in `zkpoce_benchmark_report` to prevent OOM.
 pub const MAX_ZKPOCE_BENCHMARK_ROUNDS: usize = 256;
 
@@ -5775,6 +5774,410 @@ pub fn claim_zkpoce_stream_with_curve<C: AdaptorCurve, R: Read + Seek>(
         return Err("recovered scalar s failed s * G_adaptor == Y".into());
     }
     Ok(s)
+}
+
+/// Streaming writer that tees `ZCPX` ciphertext bytes into `inner` while hashing them through
+/// `blake3::Hasher` and capturing the 102-byte header and trailing 384-byte `CT.gt` in O(1) RAM.
+struct RlcHashingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: blake3::Hasher,
+    written: usize,
+    gt_start: usize,
+    header_buf: [u8; WIRE_HEADER_BYTES],
+    gt_buf: [u8; BN254_GT_COMPRESSED_BYTES],
+}
+
+impl<'a, W: Write> Write for RlcHashingWriter<'a, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        let slice = &buf[..n];
+        self.hasher.update(slice);
+        let start = self.written;
+        let end = start + n;
+        if start < WIRE_HEADER_BYTES {
+            let copy_end = end.min(WIRE_HEADER_BYTES);
+            self.header_buf[start..copy_end].copy_from_slice(&slice[..(copy_end - start)]);
+        }
+        let gt_end = self.gt_start + BN254_GT_COMPRESSED_BYTES;
+        if end > self.gt_start && start < gt_end {
+            let lo = start.max(self.gt_start);
+            let hi = end.min(gt_end);
+            self.gt_buf[(lo - self.gt_start)..(hi - self.gt_start)]
+                .copy_from_slice(&slice[(lo - start)..(hi - start)]);
+        }
+        self.written = end;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Out-of-core streaming `ZVP2` creator (`O(1)` ciphertext RAM, lifting `MAX_ZVP2_CT_BYTES`).
+///
+/// Streams the `ZCPX` ciphertext directly into `ct_scratch` while hashing it on the fly for the
+/// BLAKE3 Fiat-Shamir RLC challenges, generates the `LegoGroth16` + 16-limb Sigma proof, writes
+/// the `ZVP2` header + proof to `out`, and copies `ct_scratch` into `out` without buffering the
+/// ciphertext in RAM. Returns the written [`ZkPoceBundleHeader`].
+pub fn create_zkpoce_stream_with_curve_and_kdf<
+    C: AdaptorCurve,
+    S: Read + Write + Seek,
+    W: Write,
+    R: RngCore + CryptoRng,
+>(
+    manifest: &ArchAPairingManifest,
+    adaptor_secret: C::Scalar,
+    kdf_mode: ZkPoceKdfMode,
+    ct_scratch: &mut S,
+    out: &mut W,
+    rng: &mut R,
+) -> Result<ZkPoceBundleHeader, String> {
+    validate_arch_a_praxis_params(&manifest.praxis_params)?;
+    let (b_g1, delta_const, m_c0, m_c1) = manifest_public_scalars(manifest)?;
+    let adaptor_pub_y = C::generator_mul(&adaptor_secret);
+    if C::is_identity(&adaptor_pub_y) {
+        return Err("adaptor secret must produce non-identity adaptor key Y".into());
+    }
+    let adaptor_pub_y_bytes = C::serialize_point(&adaptor_pub_y)?;
+
+    let (rel, _) = build_arch_a_pairing_relation(manifest, None)?;
+    let crs = get_or_init_crs_for_mode(&manifest.praxis_params, kdf_mode)?;
+    let pp = SparsePublicParams {
+        params: manifest.praxis_params.clone(),
+        relation: rel,
+        qap: (*crs.qap).clone(),
+        beta: crs.beta,
+    };
+
+    let (r_bytes, r_sample) = loop {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        bytes[31] &= 0x3f;
+        if bytes.iter().all(|&b| b == 0) {
+            continue;
+        }
+        if let Ok(rs) = C::scalar_from_le_bytes_254(&bytes) {
+            let r_pt = C::generator_mul(&rs);
+            if !C::is_identity(&r_pt) {
+                break (bytes, rs);
+            }
+        }
+    };
+    let d_offset = C::scalar_sub(&adaptor_secret, &r_sample);
+    let d_offset_bytes = C::scalar_to_le_bytes(&d_offset);
+
+    let mut form_seed: Seed = [0u8; 32];
+    rng.fill_bytes(&mut form_seed);
+    let coins = Coins::sample_valid_sparse(&pp, rng);
+
+    let manifest_bytes =
+        serde_json::to_vec(manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+    let expected_fp = params_fingerprint(&pp.params);
+    let expected_ct_len = wire_byte_len(&pp.params);
+    let num_g1 = count_g1(&pp.params);
+    let num_g2 = count_g2(&pp.params);
+    let gt_start =
+        WIRE_HEADER_BYTES + num_g1 * BN254_G1_COMPRESSED_BYTES + num_g2 * BN254_G2_COMPRESSED_BYTES;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RLC_DOMAIN);
+    hasher.update(&expected_fp);
+    hasher.update(&(manifest_bytes.len() as u64).to_le_bytes());
+    hasher.update(&manifest_bytes);
+    hasher.update(&[C::CURVE_ID.as_u8()]);
+    hasher.update(&(adaptor_pub_y_bytes.len() as u64).to_le_bytes());
+    hasher.update(&adaptor_pub_y_bytes);
+    hasher.update(&(d_offset_bytes.len() as u64).to_le_bytes());
+    hasher.update(&d_offset_bytes);
+
+    ct_scratch
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("ct_scratch seek failed: {e}"))?;
+    let (written, header_buf, gt_buf, hasher) = {
+        let mut tee = RlcHashingWriter {
+            inner: ct_scratch,
+            hasher,
+            written: 0,
+            gt_start,
+            header_buf: [0u8; WIRE_HEADER_BYTES],
+            gt_buf: [0u8; BN254_GT_COMPRESSED_BYTES],
+        };
+        match kdf_mode {
+            ZkPoceKdfMode::Blake3V1 => encrypt_streaming_bn254_with_coins(
+                &mut tee,
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &r_bytes,
+                form_seed,
+                &coins,
+            ),
+            ZkPoceKdfMode::PoseidonV2 => encrypt_streaming_bn254_with_coins(
+                &mut tee,
+                &pp,
+                &Blake3FormOracle,
+                &PoseidonKdf,
+                &r_bytes,
+                form_seed,
+                &coins,
+            ),
+        }
+        .map_err(|e| format!("ZCPX streaming encrypt failed: {e}"))?;
+        tee.flush().map_err(|e| format!("ct_scratch flush failed: {e}"))?;
+        (tee.written, tee.header_buf, tee.gt_buf, tee.hasher)
+    };
+    if written != expected_ct_len {
+        return Err(format!(
+            "streamed ZCPX length {written} != expected {expected_ct_len}"
+        ));
+    }
+
+    let mut cm = [0u8; 32];
+    cm.copy_from_slice(&header_buf[70..102]);
+    let gt_fq12 = Fq12::deserialize_compressed(&gt_buf[..])
+        .map_err(|e| format!("CT.gt deserialize failed: {e}"))?;
+    let ct_gt = PairingOutput::<Bn254>(gt_fq12);
+
+    let mut xof = [0u8; 128];
+    hasher.finalize_xof().fill(&mut xof);
+    let rlc_digest = *hasher.finalize().as_bytes();
+    let rho_1 = Fr::from_le_bytes_mod_order(&xof[0..64]);
+    let rho_2 = Fr::from_le_bytes_mod_order(&xof[64..128]);
+    if rho_1.is_zero() || rho_2.is_zero() {
+        return Err("degenerate zero Fiat-Shamir RLC challenge".into());
+    }
+
+    let exp = compute_factored_exponents_native(&pp, &coins, &form_seed, rho_1, rho_2)?;
+    let rlc = RlcFoldResult {
+        rho_1,
+        rho_2,
+        c_1: Bn254Groups::enc1(exp.e_1).into_affine(),
+        c_2: Bn254Groups::enc2(exp.e_2).into_affine(),
+        ct_gt,
+        seed: form_seed,
+        cm,
+        rlc_digest,
+        num_g1,
+        num_g2,
+    };
+
+    let m_cols = pp.params.n_vars + 1;
+    let ones_vec = vec![Fr::one(); m_cols];
+    let mut rho2_vec = Vec::with_capacity(m_cols);
+    let mut r2_cur = Fr::one();
+    for _ in 0..m_cols {
+        rho2_vec.push(r2_cur);
+        r2_cur *= rlc.rho_2;
+    }
+    let (z_1_all, z_rho2_all) = rayon::join(
+        || Blake3FormOracle.eval_z(&pp.params, &form_seed, &ones_vec),
+        || Blake3FormOracle.eval_z(&pp.params, &form_seed, &rho2_vec),
+    );
+    let z_1_tail = z_1_all[pp.params.ring_d..].to_vec();
+    let z_rho2_tail = z_rho2_all[pp.params.ring_d..].to_vec();
+    let (cm_lo, cm_hi) = cm_bytes_to_halves(&rlc.cm);
+
+    let mut s_u16 = [0u16; 16];
+    for (i, slot) in s_u16.iter_mut().enumerate() {
+        *slot = u16::from_le_bytes([r_bytes[2 * i], r_bytes[2 * i + 1]]);
+    }
+    let mut slot_vals = [Fr::zero(); SLOT_LEN];
+    slot_vals[0] = exp.e_1;
+    slot_vals[1] = exp.e_2;
+    slot_vals[2] = exp.alpha_kappa;
+    for i in 0..16 {
+        slot_vals[3 + i] = Fr::from(u64::from(s_u16[i]));
+    }
+
+    let r_slot = sample_nonzero_fr(rng);
+    let mut comm_slot_proj = crs.h_slot_g1.into_group() * r_slot;
+    for (val, base) in slot_vals.iter().zip(crs.g_slot.iter()) {
+        comm_slot_proj += base.mul_bigint(val.into_bigint());
+    }
+    let comm_slot = comm_slot_proj.into_affine();
+    let r_slot_pt = (G1Affine::generator().into_group() * r_slot).into_affine();
+
+    let circuit = ZkPoceCircuit {
+        params: pp.params.clone(),
+        qap: Arc::clone(&crs.qap),
+        beta: crs.beta,
+        kdf_mode,
+        witness: Some(ZkPoceCircuitWitness {
+            rho_1: rlc.rho_1,
+            rho_2: rlc.rho_2,
+            z_1_tail,
+            z_rho2_tail,
+            cm_lo,
+            cm_hi,
+            b_g1,
+            delta_const,
+            m_c0,
+            m_c1,
+            slot_vals,
+            coins,
+        }),
+    };
+    let cs = ConstraintSystem::<Fr>::new_ref();
+    cs.set_optimization_goal(OptimizationGoal::Constraints);
+    circuit
+        .generate_constraints(cs.clone())
+        .map_err(|e| format!("prover synthesis failed: {e:?}"))?;
+    cs.finalize();
+    if !cs
+        .is_satisfied()
+        .map_err(|e| format!("satisfaction check failed: {e:?}"))?
+    {
+        return Err("zk-PoCE R1CS circuit unsatisfied for honest witness".into());
+    }
+    let matrices = cs.to_matrices().ok_or("cs.to_matrices() returned None")?;
+    let full_assignment = {
+        let borrowed = cs.borrow().unwrap();
+        let mut full = Vec::with_capacity(
+            borrowed.instance_assignment.len() + borrowed.witness_assignment.len(),
+        );
+        full.extend_from_slice(&borrowed.instance_assignment);
+        full.extend_from_slice(&borrowed.witness_assignment);
+        full
+    };
+    drop(cs);
+
+    let g16_r = Fr::rand(rng);
+    let g16_s = Fr::rand(rng);
+    let groth16_proof = Groth16::<Bn254>::create_proof_with_reduction_and_matrices(
+        &crs.pk,
+        g16_r,
+        g16_s,
+        &matrices,
+        matrices.num_instance_variables,
+        matrices.num_constraints,
+        &full_assignment,
+    )
+    .map_err(|e| format!("LegoGroth16 proof generation failed: {e:?}"))?;
+
+    let sigma = loop {
+        let k_e1 = sample_nonzero_fr(rng);
+        let k_e2 = sample_nonzero_fr(rng);
+        let k_ak = sample_nonzero_fr(rng);
+        let k_rslot = sample_nonzero_fr(rng);
+        let mut k_si_bytes = [[0u8; 32]; 16];
+        for slot in &mut k_si_bytes {
+            *slot = sample_u251_uniform(rng);
+        }
+        let mut a_slot_proj = crs.h_slot_g1.into_group() * k_rslot;
+        a_slot_proj += crs.g_slot[0].mul_bigint(k_e1.into_bigint());
+        a_slot_proj += crs.g_slot[1].mul_bigint(k_e2.into_bigint());
+        a_slot_proj += crs.g_slot[2].mul_bigint(k_ak.into_bigint());
+        for (i, k_bytes) in k_si_bytes.iter().enumerate() {
+            let k_fr = Fr::from_le_bytes_mod_order(k_bytes);
+            a_slot_proj += crs.g_slot[3 + i].mul_bigint(k_fr.into_bigint());
+        }
+        let a_slot = a_slot_proj.into_affine();
+        let a_rslot = (G1Affine::generator().into_group() * k_rslot).into_affine();
+        let a_1 = Bn254Groups::enc1(k_e1).into_affine();
+        let a_2 = Bn254Groups::enc2(k_e2).into_affine();
+        let a_t = Bn254Groups::enc_t(k_ak);
+        let a_y_pt = C::limbs_16bit_to_point(&k_si_bytes)?;
+        if C::is_identity(&a_y_pt) {
+            continue;
+        }
+        let a_y_bytes = C::serialize_point(&a_y_pt)?;
+
+        let c = sigma_challenge(SigmaChallengeInput {
+            rlc_digest: &rlc.rlc_digest,
+            vk_digest: &crs.vk_digest,
+            comm_slot: &comm_slot,
+            r_slot_pt: &r_slot_pt,
+            c_1: &rlc.c_1,
+            c_2: &rlc.c_2,
+            a_slot: &a_slot,
+            a_rslot: &a_rslot,
+            a_1: &a_1,
+            a_2: &a_2,
+            a_t: &a_t,
+            a_y_bytes: &a_y_bytes,
+        });
+        if c == 0 {
+            continue;
+        }
+        let c_fr = Fr::from(c);
+
+        let mut z_si = [[0u8; 32]; 16];
+        let mut reject = false;
+        for i in 0..16 {
+            let Some(sum) = add_u256_prod_le(&k_si_bytes[i], c, s_u16[i]) else {
+                reject = true;
+                break;
+            };
+            if !check_z_si_in_u251_window(&sum) {
+                reject = true;
+                break;
+            }
+            z_si[i] = sum;
+        }
+        if reject {
+            continue;
+        }
+
+        break ZkPoceSigmaProof {
+            a_slot,
+            a_rslot,
+            a_1,
+            a_2,
+            a_t,
+            a_y_bytes,
+            z_e1: k_e1 + c_fr * exp.e_1,
+            z_e2: k_e2 + c_fr * exp.e_2,
+            z_ak: k_ak + c_fr * exp.alpha_kappa,
+            z_rslot: k_rslot + c_fr * r_slot,
+            z_si,
+        };
+    };
+
+    let proof = ZkPoceProof {
+        groth16_proof,
+        comm_slot,
+        r_slot_pt,
+        sigma,
+    };
+    let mut proof_buf = Vec::new();
+    proof.write_bytes(&mut proof_buf)?;
+
+    let header = ZkPoceBundleHeader {
+        kind: ZK_POCE_BUNDLE_KIND.into(),
+        manifest: manifest.clone(),
+        adaptor_curve: C::CURVE_ID,
+        kdf_mode,
+        adaptor_pub_y_hex: encode_hex(&adaptor_pub_y_bytes),
+        d_offset_hex: encode_hex(&d_offset_bytes),
+        vk_digest_hex: encode_hex(&crs.vk_digest),
+        proof_len: proof_buf.len() as u64,
+        ct_len: written as u64,
+    };
+    let header_bytes =
+        serde_json::to_vec(&header).map_err(|e| format!("ZVP2 header serialize failed: {e}"))?;
+    let io_err = |e: std::io::Error| format!("ZVP2 stream write failed: {e}");
+    out.write_all(ZVP2_MAGIC).map_err(io_err)?;
+    out.write_all(&ZVP2_VERSION.to_le_bytes()).map_err(io_err)?;
+    out.write_all(&(header_bytes.len() as u32).to_le_bytes())
+        .map_err(io_err)?;
+    out.write_all(&header_bytes).map_err(io_err)?;
+    out.write_all(&(proof_buf.len() as u32).to_le_bytes())
+        .map_err(io_err)?;
+    out.write_all(&proof_buf).map_err(io_err)?;
+    out.write_all(&(written as u64).to_le_bytes())
+        .map_err(io_err)?;
+
+    ct_scratch
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("ct_scratch rewind failed: {e}"))?;
+    let copied = std::io::copy(&mut ct_scratch.take(written as u64), out).map_err(io_err)?;
+    if copied != written as u64 {
+        return Err(format!(
+            "short copy of ZCPX stream into ZVP2: copied {copied} != {written}"
+        ));
+    }
+    Ok(header)
 }
 
 /// Run a live head-to-head benchmark comparing `k_total_cut_and_choose`-round `ZVWE`
