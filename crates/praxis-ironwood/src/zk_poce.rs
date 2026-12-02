@@ -5642,6 +5642,141 @@ fn verify_zkpoce_proof_against_rlc<C: AdaptorCurve>(
     })
 }
 
+/// Bounded `Read + Seek` window into an underlying `ZVP2` stream for constant-RAM decryption.
+struct Zvp2CtSubStream<'a, R: Read + Seek> {
+    inner: &'a mut R,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<'a, R: Read + Seek> Read for Zvp2CtSubStream<'a, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let rem = (self.len - self.pos) as usize;
+        let to_read = buf.len().min(rem);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<'a, R: Read + Seek> Seek for Zvp2CtSubStream<'a, R> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let new_pos: i128 = match style {
+            SeekFrom::Start(o) => i128::from(o),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+            SeekFrom::End(d) => i128::from(self.len) + i128::from(d),
+        };
+        if new_pos < 0 || new_pos > i128::from(self.len) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek outside ZVP2 ciphertext substream",
+            ));
+        }
+        self.pos = new_pos as u64;
+        self.inner.seek(SeekFrom::Start(self.start + self.pos))?;
+        Ok(self.pos)
+    }
+}
+
+/// Constant-RAM streaming `ZVP2` claimer (`Read + Seek`) lifting `MAX_ZVP2_CT_BYTES`,
+/// decrypting the trailing `ZCPX` stream directly from disk without buffering it in RAM.
+pub fn claim_zkpoce_stream_with_curve<C: AdaptorCurve, R: Read + Seek>(
+    r: &mut R,
+    witness: &ArchAPairingWitness,
+) -> Result<C::Scalar, String> {
+    let io_err = |e: std::io::Error| format!("ZVP2 stream read failed: {e}");
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(io_err)?;
+    if &magic != ZVP2_MAGIC {
+        return Err(format!("invalid ZVP2 magic: {magic:?}"));
+    }
+    let mut ver_bytes = [0u8; 4];
+    r.read_exact(&mut ver_bytes).map_err(io_err)?;
+    let ver = u32::from_le_bytes(ver_bytes);
+    if ver != ZVP2_VERSION {
+        return Err(format!("unsupported ZVP2 version {ver}"));
+    }
+    let mut hlen_bytes = [0u8; 4];
+    r.read_exact(&mut hlen_bytes).map_err(io_err)?;
+    let hlen = u64::from(u32::from_le_bytes(hlen_bytes));
+    let header_bytes = read_bounded_exact(r, hlen, MAX_ZVP2_HEADER_BYTES, "header")?;
+    let h: ZkPoceBundleHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|e| format!("ZVP2 header deserialize failed: {e}"))?;
+    if h.adaptor_curve != C::CURVE_ID {
+        return Err(format!(
+            "bundle adaptor curve {:?} != expected {:?}",
+            h.adaptor_curve,
+            C::CURVE_ID
+        ));
+    }
+    validate_arch_a_praxis_params(&h.manifest.praxis_params)?;
+
+    let mut plen_bytes = [0u8; 4];
+    r.read_exact(&mut plen_bytes).map_err(io_err)?;
+    let plen = u64::from(u32::from_le_bytes(plen_bytes));
+    if plen != h.proof_len || plen > MAX_ZVP2_PROOF_BYTES {
+        return Err(format!("invalid ZVP2 proof length {plen}"));
+    }
+    r.seek(SeekFrom::Current(plen as i64)).map_err(io_err)?;
+
+    let mut clen_bytes = [0u8; 8];
+    r.read_exact(&mut clen_bytes).map_err(io_err)?;
+    let clen = u64::from_le_bytes(clen_bytes);
+    let expected_ct_len = wire_byte_len(&h.manifest.praxis_params) as u64;
+    if clen != h.ct_len || clen != expected_ct_len {
+        return Err(format!(
+            "ZVP2 ciphertext length mismatch: header {}, stream {clen}, expected {expected_ct_len}",
+            h.ct_len
+        ));
+    }
+    let ct_start = r.stream_position().map_err(io_err)?;
+
+    let y_bytes = decode_hex_bytes(&h.adaptor_pub_y_hex, None)?;
+    let y_pt = C::deserialize_point(&y_bytes)?;
+    let d_offset_bytes = decode_hex_32(&h.d_offset_hex)?;
+    let d_offset = C::scalar_from_le_bytes_strict(&d_offset_bytes)?;
+
+    let (rel, praxis_wit) = build_arch_a_pairing_relation(&h.manifest, Some(witness))?;
+    if !rel.is_witness(&praxis_wit) {
+        return Err("pairing witness rejected by Architecture A Praxis relation".into());
+    }
+    let crs = get_or_init_crs_for_mode(&h.manifest.praxis_params, h.kdf_mode)?;
+    let pp = SparsePublicParams {
+        params: h.manifest.praxis_params.clone(),
+        relation: rel,
+        qap: (*crs.qap).clone(),
+        beta: crs.beta,
+    };
+
+    let mut sub = Zvp2CtSubStream {
+        inner: r,
+        start: ct_start,
+        len: clen,
+        pos: 0,
+    };
+    let r_bytes = match h.kdf_mode {
+        ZkPoceKdfMode::Blake3V1 => {
+            decrypt_streaming_bn254(&mut sub, &pp, &Blake3FormOracle, &Blake3Kdf, &praxis_wit)
+        }
+        ZkPoceKdfMode::PoseidonV2 => {
+            decrypt_streaming_bn254(&mut sub, &pp, &Blake3FormOracle, &PoseidonKdf, &praxis_wit)
+        }
+    }
+    .map_err(|e| format!("ZCPX streaming decrypt failed: {e}"))?
+    .ok_or_else(|| "ZCPX decrypt did not recover r_sample".to_string())?;
+
+    let r_sample = C::scalar_from_le_bytes_254(&r_bytes)?;
+    let s = C::scalar_add(&r_sample, &d_offset);
+    if C::generator_mul(&s) != y_pt {
+        return Err("recovered scalar s failed s * G_adaptor == Y".into());
+    }
+    Ok(s)
+}
+
 /// Run a live head-to-head benchmark comparing `k_total_cut_and_choose`-round `ZVWE`
 /// (with `k_open = k_total / 2`) against `k = 1` `ZVP2` single-ciphertext `zk-PoCE` (`Blake3V1`).
 pub fn zkpoce_benchmark_report(

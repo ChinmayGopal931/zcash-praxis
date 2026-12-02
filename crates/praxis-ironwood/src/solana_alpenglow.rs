@@ -42,6 +42,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::arch_a_we::{ArchAPairingManifest, ArchAPairingWitness};
 use crate::groth16_2chain::Fr2;
+use crate::groth16_bridge::IronwoodGroth16Package;
+use crate::groth16_fused::compile_fused_groth16_pairing_verifier;
+use crate::groth16_pairing::FullGroth16VerifierMetrics;
 use crate::ironwood_crypto::{FullIronwoodActionWitness, spend_auth_g};
 use crate::merkle_folding::poseidon_bn254_hash_4_var;
 use crate::mq_commit::fr_to_hex;
@@ -675,6 +678,158 @@ pub fn verify_alpenglow_finality_groth16(
     let crs = alpenglow_crs();
     Groth16::<Bn254>::verify(&crs.vk, &[expected_public_input], &proof.proof)
         .map_err(|e| format!("Alpenglow Groth16 verify error: {e}"))
+}
+
+/// Package an [`AlpenglowGroth16Proof`] into an [`IronwoodGroth16Package`] so it can be compiled
+/// directly through [`compile_fused_groth16_pairing_verifier`] into a full 3×88-bit BN254 Praxis
+/// Groth16 pairing-verifier `Relation<Fr>` (`2,966,182` vars / `15,149` gates, zero trusted shortcut).
+pub fn alpenglow_proof_to_groth16_package(proof: &AlpenglowGroth16Proof) -> IronwoodGroth16Package {
+    let crs = alpenglow_crs();
+    let sample = FullIronwoodActionWitness::sample(0xA10E, 100, 100, true)
+        .derive_public(true, true)
+        .expect("sample action public");
+    IronwoodGroth16Package {
+        action_public: sample,
+        public_inputs: vec![proof.public_input],
+        proof: proof.proof.clone(),
+        vk: crs.vk.clone(),
+    }
+}
+
+/// Compile a genuine BN254 Groth16 optimal Ate pairing verifier `Relation<Fr>` directly from an
+/// [`AlpenglowGroth16Proof`] via `groth16_fused` and verify `rel.is_witness(&wit)`.
+pub fn compile_alpenglow_fused_groth16_verifier(
+    proof: &AlpenglowGroth16Proof,
+) -> Result<(praxis_core::Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics), String> {
+    let pkg = alpenglow_proof_to_groth16_package(proof);
+    let (rel, wit, metrics) = compile_fused_groth16_pairing_verifier(&pkg)
+        .map_err(|e| format!("compile_fused_groth16_pairing_verifier failed: {e}"))?;
+    if !rel.is_witness(&wit) {
+        return Err("Alpenglow Groth16 pairing witness rejected by fused BN254 Relation".into());
+    }
+    Ok((rel, wit, metrics))
+}
+
+/// 2-of-2 FROST / RedPallas key-aggregation package for Flow A shielded Zcash note locking.
+#[derive(Clone, Debug)]
+pub struct Frost2of2KeyPackage {
+    pub sk_alice: pallas::Scalar,
+    pub sk_bob: pallas::Scalar,
+    pub pk_alice: pallas::Point,
+    pub pk_bob: pallas::Point,
+    pub group_rk: pallas::Point,
+}
+
+/// Generate a 2-of-2 FROST / RedPallas joint spending key `group_rk = (sk_a + sk_b) * SpendAuthG`.
+pub fn frost_2of2_keygen<R: RngCore + CryptoRng>(rng: &mut R) -> Frost2of2KeyPackage {
+    let g = spend_auth_g();
+    let sk_alice = PallasSpendAuthCurve::random_scalar(rng);
+    let sk_bob = PallasSpendAuthCurve::random_scalar(rng);
+    let pk_alice = g * sk_alice;
+    let pk_bob = g * sk_bob;
+    Frost2of2KeyPackage {
+        sk_alice,
+        sk_bob,
+        pk_alice,
+        pk_bob,
+        group_rk: pk_alice + pk_bob,
+    }
+}
+
+fn frost_binding_factor(
+    participant_id: u8,
+    group_rk: &pallas::Point,
+    d_a: &pallas::Point,
+    e_a: &pallas::Point,
+    d_b: &pallas::Point,
+    e_b: &pallas::Point,
+    msg: &[u8],
+) -> pallas::Scalar {
+    let mut h = blake3::Hasher::new();
+    h.update(b"zcash-praxis/frost-2of2-binding/v1");
+    h.update(&[participant_id]);
+    h.update(group_rk.to_bytes().as_ref());
+    h.update(d_a.to_bytes().as_ref());
+    h.update(e_a.to_bytes().as_ref());
+    h.update(d_b.to_bytes().as_ref());
+    h.update(e_b.to_bytes().as_ref());
+    h.update(msg);
+    let mut wide = [0u8; 64];
+    h.finalize_xof().fill(&mut wide);
+    pallas::Scalar::from_uniform_bytes(&wide)
+}
+
+/// Execute 2-round FROST 2-of-2 RedPallas adaptor pre-signing locked to `y_adaptor = s · SpendAuthG`.
+///
+/// Both Alice and Bob contribute hiding/binding nonces `(d_i, e_i)` and partial shares `z_i`;
+/// the combined adaptor pre-signature satisfies `s_tilde · G == R_joint + c · group_rk` where
+/// `c = H(R_joint + Y || group_rk || msg)`.
+pub fn frost_2of2_adaptor_presign<R: RngCore + CryptoRng>(
+    keys: &Frost2of2KeyPackage,
+    y_adaptor: pallas::Point,
+    msg: &[u8],
+    n_lock_time: u32,
+    rng: &mut R,
+) -> RedPallasAdaptorPreSig {
+    let g = spend_auth_g();
+    // Round 1: Nonce commitments
+    let d_a_s = PallasSpendAuthCurve::random_scalar(rng);
+    let e_a_s = PallasSpendAuthCurve::random_scalar(rng);
+    let d_b_s = PallasSpendAuthCurve::random_scalar(rng);
+    let e_b_s = PallasSpendAuthCurve::random_scalar(rng);
+    let (d_a, e_a) = (g * d_a_s, g * e_a_s);
+    let (d_b, e_b) = (g * d_b_s, g * e_b_s);
+
+    // Round 2: Binding factors & joint nonce
+    let rho_a = frost_binding_factor(1, &keys.group_rk, &d_a, &e_a, &d_b, &e_b, msg);
+    let rho_b = frost_binding_factor(2, &keys.group_rk, &d_a, &e_a, &d_b, &e_b, msg);
+    let r_a = d_a + e_a * rho_a;
+    let r_b = d_b + e_b * rho_b;
+    let r_joint = r_a + r_b;
+    let r_final = r_joint + y_adaptor;
+    let c = redpallas_challenge(&r_final, &keys.group_rk, msg);
+
+    let z_a = d_a_s + e_a_s * rho_a + c * keys.sk_alice;
+    let z_b = d_b_s + e_b_s * rho_b + c * keys.sk_bob;
+    RedPallasAdaptorPreSig {
+        r_base: r_joint,
+        y_adaptor,
+        s_tilde: z_a + z_b,
+        n_lock_time,
+    }
+}
+
+/// Pre-signed Zcash `nLockTime` refund transaction plan for a Flow A 2-of-2 shielded note.
+#[derive(Clone, Debug)]
+pub struct ZcashRefundTxPlan {
+    pub n_lock_time: u32,
+    pub refund_sighash: [u8; 32],
+    pub refund_sig: RedPallasSignature,
+}
+
+/// Jointly sign the `nLockTime` refund transaction under `keys.group_rk` before funding the 2-of-2 note.
+pub fn frost_2of2_sign_refund_tx<R: RngCore + CryptoRng>(
+    keys: &Frost2of2KeyPackage,
+    refund_sighash: [u8; 32],
+    n_lock_time: u32,
+    rng: &mut R,
+) -> ZcashRefundTxPlan {
+    let presig = frost_2of2_adaptor_presign(
+        keys,
+        pallas::Point::default(),
+        &refund_sighash,
+        n_lock_time,
+        rng,
+    );
+    let refund_sig = RedPallasSignature {
+        r_final: presig.r_base,
+        s_final: presig.s_tilde,
+    };
+    ZcashRefundTxPlan {
+        n_lock_time,
+        refund_sighash,
+        refund_sig,
+    }
 }
 
 /// Deterministically derive an Architecture A `Fr2` pairing statement & witness bound to an
@@ -1508,5 +1663,92 @@ mod tests {
         assert!(rep.flow_a_redpallas_verified);
         assert_eq!(rep.adversarial_checks_passed, rep.adversarial_checks_total);
         assert!(rep.flow_a_alpenglow_constraints > 0);
+    }
+
+    #[test]
+    fn frost_2of2_adaptor_and_nlocktime_refund_roundtrip() {
+        let mut rng = StdRng::seed_from_u64(0xF905_7202);
+        let keys = frost_2of2_keygen(&mut rng);
+        let s = PallasSpendAuthCurve::random_scalar(&mut rng);
+        let y = spend_auth_g() * s;
+        let spend_msg = b"zcash-orchard-2of2-spend-to-bob";
+        let refund_sighash = *blake3::hash(b"zcash-orchard-2of2-nlocktime-refund").as_bytes();
+
+        // Pre-sign nLockTime refund before funding
+        let refund = frost_2of2_sign_refund_tx(&keys, refund_sighash, 2_900_000, &mut rng);
+        assert!(verify_redpallas_sig(
+            &keys.group_rk,
+            &refund.refund_sig,
+            &refund.refund_sighash
+        ));
+
+        // 2-round FROST adaptor pre-sig locked to Y = s * SpendAuthG
+        let presig = frost_2of2_adaptor_presign(&keys, y, spend_msg, 2_900_000, &mut rng);
+        assert!(verify_redpallas_adaptor_presig(&keys.group_rk, &presig, spend_msg));
+
+        // Complete with decrypted adaptor secret s
+        let completed = complete_redpallas_adaptor_sig(&presig, s).expect("complete");
+        assert!(verify_redpallas_sig(&keys.group_rk, &completed, spend_msg));
+    }
+
+    #[test]
+    fn alpenglow_groth16_compiles_into_fused_bn254_praxis_relation() {
+        let mut rng = StdRng::seed_from_u64(0xF05E_D326);
+        let valset = AlpenglowEpochValset::sample(742);
+        let stmt = AlpenglowFinalityStatement::new(
+            &valset,
+            [1u8; 32],
+            [2u8; 32],
+            500_000,
+            10_000,
+            [3u8; 32],
+        );
+        let wit = AlpenglowFinalityWitness::sample(
+            valset,
+            stmt,
+            AlpenglowQuorumMode::FastPath80,
+            500_000,
+            10_005,
+        );
+        let proof = prove_alpenglow_finality_groth16(&wit, &mut rng).expect("prove");
+        let (rel, praxis_wit, metrics) =
+            compile_alpenglow_fused_groth16_verifier(&proof).expect("compile fused");
+        assert!(rel.is_witness(&praxis_wit));
+        assert!(metrics.num_vars > 2_000_000);
+        assert!(metrics.num_gates > 10_000);
+    }
+
+    #[test]
+    fn zvp2_streaming_verify_and_claim_roundtrip_ed25519() {
+        use crate::zk_poce::{
+            claim_zkpoce_stream_with_curve, verify_zkpoce_stream_with_curve, write_zkpoce_bundle,
+        };
+        use std::io::Cursor;
+
+        let mut rng = StdRng::seed_from_u64(0xED57_9EA0);
+        let (lock, wit) = solana_flow_b_lock::<Ed25519Curve, _>(
+            [0x11u8; 32],
+            [0x22u8; 32],
+            [0x33u8; 32],
+            [0x44u8; 32],
+            10_000,
+            1_800_000_000,
+            ZkPoceKdfMode::PoseidonV2,
+            &mut rng,
+        )
+        .expect("lock");
+        let expected_y = Ed25519Curve::deserialize_point(&lock.escrow.adaptor_pub_y_bytes)
+            .expect("decode y");
+
+        let mut wire = Vec::new();
+        write_zkpoce_bundle(&mut wire, &lock.bundle).expect("write");
+
+        let mut cur = Cursor::new(wire);
+        verify_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut cur, Some(&expected_y))
+            .expect("stream verify");
+        cur.set_position(0);
+        let recovered_s =
+            claim_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut cur, &wit).expect("stream claim");
+        assert_eq!(Ed25519Curve::generator_mul(&recovered_s), expected_y);
     }
 }

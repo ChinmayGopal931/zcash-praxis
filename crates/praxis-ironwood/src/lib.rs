@@ -4,6 +4,7 @@
 //! with Praxis witness encryption over BN254 (aligned with `psivesely/praxis-lean`).
 
 pub mod arch_a_we;
+pub mod bls12_381;
 pub mod bn254_verifier;
 pub mod compiler;
 pub mod envelope;
@@ -25,6 +26,7 @@ pub mod secure_apps;
 pub mod sinsemilla;
 pub mod sinsemilla_generators;
 pub mod solana_alpenglow;
+pub mod solana_rpc;
 pub mod trustless_circuit;
 pub mod types;
 pub mod usecases;
@@ -167,19 +169,32 @@ pub use vwe_swap::{
     sample_vwe_arch_a_statement, verify_vwe_bundle_before_paying, vwe_arch_a_praxis_params,
     write_vwe_bundle,
 };
+pub use bls12_381::{
+    Bls12_381, Bls12_381Config, Bls12_381Fq, Bls12_381Fq2, Bls12_381Fq12, Bls12_381Fr,
+    Bls12_381G1Affine, Bls12_381G1Projective, Bls12_381G2Affine, Bls12_381G2Projective,
+    bls12_381_aggregate_pks, bls12_381_aggregate_sigs, bls12_381_hash_to_g2,
+    bls12_381_keygen_from_seed, bls12_381_sign, bls12_381_verify_aggregate,
+};
 pub use solana_alpenglow::{
     ALPENGLOW_COMMITTEE_SIZE, ALPENGLOW_MERKLE_DEPTH, AlpenglowEpochValset,
     AlpenglowFinalityCircuit, AlpenglowFinalityStatement, AlpenglowFinalityWitness,
-    AlpenglowGroth16Proof, AlpenglowQuorumMode, AlpenglowValidator, RedPallasAdaptorPreSig,
-    RedPallasSignature, SolanaAlpenglowDemoReport, SolanaEscrowClaimSig, SolanaEscrowPda,
-    SolanaEscrowState, SolanaFlowALock, SolanaFlowBLock, alpenglow_cert_digests,
-    build_alpenglow_arch_a_statement, complete_redpallas_adaptor_sig,
-    create_redpallas_adaptor_presig, initialize_solana_escrow, prove_alpenglow_finality_groth16,
+    AlpenglowGroth16Proof, AlpenglowQuorumMode, AlpenglowValidator, Frost2of2KeyPackage,
+    RedPallasAdaptorPreSig, RedPallasSignature, SolanaAlpenglowDemoReport, SolanaEscrowClaimSig,
+    SolanaEscrowPda, SolanaEscrowState, SolanaFlowALock, SolanaFlowBLock, ZcashRefundTxPlan,
+    alpenglow_cert_digests, alpenglow_proof_to_groth16_package, build_alpenglow_arch_a_statement,
+    compile_alpenglow_fused_groth16_verifier, complete_redpallas_adaptor_sig,
+    create_redpallas_adaptor_presig, frost_2of2_adaptor_presign, frost_2of2_keygen,
+    frost_2of2_sign_refund_tx, initialize_solana_escrow, prove_alpenglow_finality_groth16,
     refund_solana_escrow, run_solana_alpenglow_demo, sign_solana_escrow_claim,
     solana_flow_a_claim, solana_flow_a_lock, solana_flow_a_verify_before_paying,
     solana_flow_b_claim, solana_flow_b_lock, solana_flow_b_verify_before_paying,
     solana_merkle_root, solana_transfer_leaf, verify_alpenglow_finality_groth16,
     verify_and_claim_solana_escrow, verify_redpallas_adaptor_presig, verify_redpallas_sig,
+};
+pub use solana_rpc::{
+    ALPENGLOW_VOTOR_DOMAIN, AlpenglowRpcCertificateBundle, MockSolanaAlpenglowRpcServer,
+    SolanaAlpenglowRpcClient, bls_g1_from_hex, bls_g1_to_hex, bls_g2_from_hex, bls_g2_to_hex,
+    votor_vote_message,
 };
 pub use zk_poce::{
     AdaptorCurve, AdaptorCurveId, Ed25519Affine, Ed25519Curve, Ed25519Fq, Ed25519Fr,
@@ -189,13 +204,13 @@ pub use zk_poce::{
     ZK_POCE_BUNDLE_KIND, ZVP2_MAGIC, ZVP2_VERSION, ZkPoceBenchmarkReport, ZkPoceBundle,
     ZkPoceBundleHeader, ZkPoceCrsSummary, ZkPoceKdfMode, ZkPoceProof, ZkPoceSigmaProof,
     ZkPoceVerificationReport, claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve,
-    compute_factored_exponents_native, create_zkpoce_bundle, create_zkpoce_bundle_with_curve,
-    create_zkpoce_bundle_with_curve_and_kdf, ed25519_from_rfc8032_compressed,
-    ed25519_to_rfc8032_compressed, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
-    secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed, secp256k1_to_sec1_compressed,
-    setup_zkpoce_params, setup_zkpoce_params_with_kdf, verify_zkpoce_bundle,
-    verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve, write_zkpoce_bundle,
-    zkpoce_benchmark_report, zkpoce_benchmark_report_with_kdf,
+    claim_zkpoce_stream_with_curve, compute_factored_exponents_native, create_zkpoce_bundle,
+    create_zkpoce_bundle_with_curve, create_zkpoce_bundle_with_curve_and_kdf,
+    ed25519_from_rfc8032_compressed, ed25519_to_rfc8032_compressed, read_zkpoce_bundle,
+    secp256k1_from_evm_uncompressed, secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
+    secp256k1_to_sec1_compressed, setup_zkpoce_params, setup_zkpoce_params_with_kdf,
+    verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve,
+    write_zkpoce_bundle, zkpoce_benchmark_report, zkpoce_benchmark_report_with_kdf,
 };
 
 #[cfg(test)]
