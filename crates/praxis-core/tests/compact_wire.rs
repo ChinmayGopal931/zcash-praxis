@@ -184,6 +184,42 @@ fn compact_rejects_mismatched_layout_invalid_witness_and_truncation() {
 }
 
 #[test]
+fn compact_requires_full_form_evaluations_even_for_omitted_columns() {
+    use praxis_core::{FormOracle, Seed, forms::FormMatrix};
+
+    struct IncompleteOracle {
+        rows: usize,
+        columns: usize,
+    }
+
+    impl FormOracle for IncompleteOracle {
+        fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix {
+            Blake3FormOracle.sample_forms(params, seed)
+        }
+
+        fn eval_lam_batch(&self, _: &Params, _: &Seed, _: &[Fr]) -> Vec<Vec<Fr>> {
+            vec![vec![Fr::from(0); self.columns]; self.rows]
+        }
+    }
+
+    let pp = public_params(3);
+    let columns = pp.params.n_vars + 1;
+    let mut rng = StdRng::seed_from_u64(87);
+    for (rows, columns) in [(2, columns), (3, columns - 1)] {
+        let oracle = IncompleteOracle { rows, columns };
+        let result = encrypt_streaming_bn254_compact(
+            &mut io::sink(),
+            &pp,
+            &oracle,
+            &Blake3Kdf,
+            &[4; 32],
+            &mut rng,
+        );
+        assert!(matches!(result, Err(PraxisError::EncryptionError(_))));
+    }
+}
+
+#[test]
 fn transcode_checks_the_v1_framing_and_propagates_read_and_write_errors() {
     let pp = public_params(3);
     let mut bytes = vec![0xff; wire_byte_len(&pp.params)];

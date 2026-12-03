@@ -28,7 +28,7 @@ use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
 use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
 use crate::published::{CrossIdx, count_g1, count_g1_for_columns, count_g2, count_g2_for_columns};
-use crate::qap::poly_coeff;
+use crate::qap::{QapTauEval, poly_coeff};
 use crate::relation::Relation;
 use crate::search::{c_x, find_t_auto_windowed};
 use crate::stack::honest_tie_scalars;
@@ -1358,6 +1358,93 @@ fn fold_g2_row<R: Read>(
     Ok(acc)
 }
 
+struct RowBase<F> {
+    values: Box<[F]>,
+    total: F,
+}
+
+fn l2_row_base<F: PrimeField>(
+    coins: &Coins<F>,
+    a_tau: &[F],
+    columns: usize,
+    sum_y: F,
+) -> RowBase<F> {
+    let values: Vec<F> = coins.y[..columns]
+        .par_iter()
+        .zip(&a_tau[..columns])
+        .with_min_len(PAR_FILL_THRESHOLD)
+        .map(|(&y, &a)| coins.s.om12 * y + coins.s.om22 * a)
+        .collect();
+    let total = coins.s.om12 * sum_y + coins.s.om22 * a_tau.iter().copied().sum::<F>();
+    RowBase {
+        values: values.into_boxed_slice(),
+        total,
+    }
+}
+
+fn prepare_g2_row_bases<F: PrimeField, H: FormOracle<F>>(
+    pp: &SparsePublicParams<F>,
+    qap: &mut QapTauEval<F>,
+    form_oracle: &H,
+    seed: &Seed,
+    coins: &Coins<F>,
+    columns: usize,
+) -> Result<[RowBase<F>; 5]> {
+    let p = &pp.params;
+    let s = &coins.s;
+    let mut masks: [Vec<F>; 3] = form_oracle
+        .eval_lam_batch(
+            p,
+            seed,
+            &[-s.u, -pp.beta * s.u, pp.beta.pow([(p.m - 1) as u64]) * s.u],
+        )
+        .try_into()
+        .map_err(|_| PraxisError::EncryptionError("expected three form evaluations".into()))?;
+    for mask in &mut masks {
+        if mask.len() < coins.y.len() {
+            return Err(PraxisError::EncryptionError(
+                "form evaluation is shorter than the witness domain".into(),
+            ));
+        }
+        mask.truncate(coins.y.len());
+    }
+
+    // After G1, the two QAP vectors and three form vectors can hold the five G2 row bases.
+    let mut r_plus_a = std::mem::take(&mut qap.a_tau);
+    let mut b_minus_y = std::mem::take(&mut qap.b_tau);
+    for (a, r) in r_plus_a.iter_mut().zip(coins.search.r_int_iter(p)) {
+        *a += i128_to_field::<F>(r);
+    }
+    b_minus_y
+        .par_iter_mut()
+        .zip(&coins.y)
+        .with_min_len(PAR_FILL_THRESHOLD)
+        .for_each(|(b, &y)| *b -= y);
+
+    let [mut mask_v, mut mask_eo1, mut mask_eo2] = masks;
+    (&mut mask_v, &mut mask_eo1, &mut mask_eo2)
+        .into_par_iter()
+        .with_min_len(PAR_FILL_THRESHOLD)
+        .for_each(|(v, e1, e2)| {
+            let (neg_u, bprime_u, betam1_u) = (*v, *e1, *e2);
+            *v = s.c3 * bprime_u - s.c1 * betam1_u;
+            *e1 = s.c1 * neg_u + s.c2 * bprime_u;
+            *e2 = s.c2 * betam1_u + s.c3 * neg_u;
+        });
+
+    Ok(
+        [r_plus_a, b_minus_y, mask_v, mask_eo1, mask_eo2].map(|mut values| {
+            // Compact row totals still cover all columns.
+            let total = values.iter().copied().sum();
+            values.truncate(columns);
+            RowBase {
+                values: values.into_boxed_slice(),
+                total,
+            }
+        }),
+    )
+}
+
 /// True streaming BN254 encryption directly to any `Write` sink using `SparsePublicParams`
 /// and `rayon` row-level parallelism — produces the exact byte-for-byte canonical `ZCPX`
 /// stream without holding the full ciphertext in RAM or materializing dense QAP polynomials.
@@ -1405,7 +1492,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let wire_cols = rows.columns(p);
 
     // 1. Sparse QAP evaluation at tau in O(D + nnz(S))
-    let qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
+    let mut qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
 
     // 2. Compute kappa, gT, header, and write framing header first
     let key_cell = Cell {
@@ -1434,26 +1521,12 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
     }
 
-    let mut l2_base = vec![Fr::zero(); n_cols];
-    if n_cols >= PAR_FILL_THRESHOLD {
-        l2_base
-            .par_iter_mut()
-            .zip(y_slice.par_iter())
-            .zip(qap_ev.a_tau.par_iter())
-            .for_each(|((dst, &yi), &ai)| {
-                *dst = coins.s.om12 * yi + coins.s.om22 * ai;
-            });
-    } else {
-        for i in 0..n_cols {
-            l2_base[i] = coins.s.om12 * y_slice[i] + coins.s.om22 * qap_ev.a_tau[i];
-        }
-    }
-    let sum_l2_base: Fr = l2_base.iter().copied().sum();
+    let l2_base = l2_row_base(coins, &qap_ev.a_tau, wire_cols, sum_y);
     let mut tot_l2_exps = Vec::with_capacity(p.k1);
     for k1 in 0..p.k1 {
         let pk1 = pi_at_raw(pp.beta, coins, k1);
-        tot_l2_exps.push(pk1 * sum_l2_base);
-        g1_writer.push_scaled(pk1, &l2_base[..wire_cols])?;
+        tot_l2_exps.push(pk1 * l2_base.total);
+        g1_writer.push_scaled(pk1, &l2_base.values)?;
     }
     drop(l2_base);
 
@@ -1481,16 +1554,9 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     // 4. Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
     let u = coins.s.u;
     let b_prime = -pp.beta;
-    let [lam_neg_u, lam_bprime_u, lam_betam1_u]: [Vec<Fr>; 3] = form_oracle
-        .eval_lam_batch(
-            p,
-            &seed,
-            &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u],
-        )
-        .try_into()
-        .expect("eval_lam_batch returns 3 vectors");
+    let [r_plus_a, b_minus_y, mask_v, mask_eo1, mask_eo2] =
+        prepare_g2_row_bases(pp, &mut qap_ev, form_oracle, &seed, coins, wire_cols)?;
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
-    let r_field: Vec<Fr> = coins.search.r_field(p);
 
     let legs = leg_list(p);
     let cells = cell_list(p);
@@ -1503,58 +1569,6 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let tau_e1 = coins.s.tau.pow([p.e1 as u64]);
     let tau_u_e1p = coins.s.tau.pow([(p.u * p.e1p) as u64]);
 
-    let mut r_plus_a = vec![Fr::zero(); n_cols];
-    let mut b_minus_y = vec![Fr::zero(); n_cols];
-    let mut mask_v_base = vec![Fr::zero(); n_cols];
-    let mut mask_eo1 = vec![Fr::zero(); n_cols];
-    let mut mask_eo2 = vec![Fr::zero(); n_cols];
-    if n_cols >= PAR_FILL_THRESHOLD {
-        r_plus_a
-            .par_iter_mut()
-            .zip(r_field.par_iter())
-            .zip(qap_ev.a_tau.par_iter())
-            .for_each(|((dst, &r), &a)| *dst = r + a);
-        b_minus_y
-            .par_iter_mut()
-            .zip(qap_ev.b_tau.par_iter())
-            .zip(y_slice.par_iter())
-            .for_each(|((dst, &b), &y)| *dst = b - y);
-        mask_v_base
-            .par_iter_mut()
-            .zip(lam_bprime_u.par_iter())
-            .zip(lam_betam1_u.par_iter())
-            .for_each(|((dst, &lb), &lm)| *dst = coins.s.c3 * lb - coins.s.c1 * lm);
-        mask_eo1
-            .par_iter_mut()
-            .zip(lam_neg_u.par_iter())
-            .zip(lam_bprime_u.par_iter())
-            .for_each(|((dst, &ln), &lb)| *dst = coins.s.c1 * ln + coins.s.c2 * lb);
-        mask_eo2
-            .par_iter_mut()
-            .zip(lam_betam1_u.par_iter())
-            .zip(lam_neg_u.par_iter())
-            .for_each(|((dst, &lm), &ln)| *dst = coins.s.c2 * lm + coins.s.c3 * ln);
-    } else {
-        for j in 0..n_cols {
-            r_plus_a[j] = r_field[j] + qap_ev.a_tau[j];
-            b_minus_y[j] = qap_ev.b_tau[j] - y_slice[j];
-            mask_v_base[j] = coins.s.c3 * lam_bprime_u[j] - coins.s.c1 * lam_betam1_u[j];
-            mask_eo1[j] = coins.s.c1 * lam_neg_u[j] + coins.s.c2 * lam_bprime_u[j];
-            mask_eo2[j] = coins.s.c2 * lam_betam1_u[j] + coins.s.c3 * lam_neg_u[j];
-        }
-    }
-    let sum_r_plus_a: Fr = r_plus_a.iter().copied().sum();
-    let sum_b_minus_y: Fr = b_minus_y.iter().copied().sum();
-    let sum_mask_v: Fr = mask_v_base.iter().copied().sum();
-    let sum_mask_eo1: Fr = mask_eo1.iter().copied().sum();
-    let sum_mask_eo2: Fr = mask_eo2.iter().copied().sum();
-
-    // Totals cover the full rows. Only the retained prefix is encoded.
-    let r_plus_a = &r_plus_a[..wire_cols];
-    let b_minus_y = &b_minus_y[..wire_cols];
-    let mask_v_base = &mask_v_base[..wire_cols];
-    let mask_eo1 = &mask_eo1[..wire_cols];
-    let mask_eo2 = &mask_eo2[..wire_cols];
     let mut g2_writer = G2BatchWriter::new(w);
     for sector_scale in [Fr::one(), coins.s.alpha] {
         // R1 rows
@@ -1570,19 +1584,33 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
             let s_m1 = sector_scale * ux;
             match leg.kind {
                 LegKind::V => {
-                    tot_r1.push(s_a * sum_r_plus_a + s_b * sum_b_minus_y + s_m1 * sum_mask_v);
-                    g2_writer.push_r1_v_row(s_a, s_b, s_m1, r_plus_a, b_minus_y, mask_v_base)?;
+                    tot_r1.push(s_a * r_plus_a.total + s_b * b_minus_y.total + s_m1 * mask_v.total);
+                    g2_writer.push_r1_v_row(
+                        s_a,
+                        s_b,
+                        s_m1,
+                        &r_plus_a.values,
+                        &b_minus_y.values,
+                        &mask_v.values,
+                    )?;
                 }
                 LegKind::E | LegKind::O => {
                     let s_m2 = -(sector_scale * eps_inv * bp_ux);
                     tot_r1.push(
-                        s_a * sum_r_plus_a
-                            + s_b * sum_b_minus_y
-                            + s_m1 * sum_mask_eo1
-                            + s_m2 * sum_mask_eo2,
+                        s_a * r_plus_a.total
+                            + s_b * b_minus_y.total
+                            + s_m1 * mask_eo1.total
+                            + s_m2 * mask_eo2.total,
                     );
                     g2_writer.push_r1_eo_row(
-                        s_a, s_b, s_m1, s_m2, r_plus_a, b_minus_y, mask_eo1, mask_eo2,
+                        s_a,
+                        s_b,
+                        s_m1,
+                        s_m2,
+                        &r_plus_a.values,
+                        &b_minus_y.values,
+                        &mask_eo1.values,
+                        &mask_eo2.values,
                     )?;
                 }
             }
@@ -1591,8 +1619,8 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         for &leg in &legs {
             let lscale = leg_scale_raw(p, coins, leg);
             let s_r2 = sector_scale * lscale * om22_inv;
-            tot_r2.push(s_r2 * sum_b_minus_y);
-            g2_writer.push_scaled(s_r2, b_minus_y)?;
+            tot_r2.push(s_r2 * b_minus_y.total);
+            g2_writer.push_scaled(s_r2, &b_minus_y.values)?;
         }
         g2_writer.extend_from_slice(&tot_r1)?;
         g2_writer.extend_from_slice(&tot_r2)?;
@@ -3232,7 +3260,7 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     coins.check_valid_sparse(pp)?;
     let n_cols = p.n_vars + 1;
 
-    let qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
+    let mut qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
 
     let key_cell = Cell {
         k1: 0,
@@ -3260,26 +3288,12 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
         g1_writer.push_scaled(pk1, y_slice)?;
     }
 
-    let mut l2_base = vec![Bw6Fr::zero(); n_cols];
-    if n_cols >= PAR_FILL_THRESHOLD {
-        l2_base
-            .par_iter_mut()
-            .zip(y_slice.par_iter())
-            .zip(qap_ev.a_tau.par_iter())
-            .for_each(|((dst, &yi), &ai)| {
-                *dst = coins.s.om12 * yi + coins.s.om22 * ai;
-            });
-    } else {
-        for i in 0..n_cols {
-            l2_base[i] = coins.s.om12 * y_slice[i] + coins.s.om22 * qap_ev.a_tau[i];
-        }
-    }
-    let sum_l2_base: Bw6Fr = l2_base.iter().copied().sum();
+    let l2_base = l2_row_base(coins, &qap_ev.a_tau, n_cols, sum_y);
     let mut tot_l2_exps = Vec::with_capacity(p.k1);
     for k1 in 0..p.k1 {
         let pk1 = pi_at_raw(pp.beta, coins, k1);
-        tot_l2_exps.push(pk1 * sum_l2_base);
-        g1_writer.push_scaled(pk1, &l2_base)?;
+        tot_l2_exps.push(pk1 * l2_base.total);
+        g1_writer.push_scaled(pk1, &l2_base.values)?;
     }
     drop(l2_base);
 
@@ -3307,16 +3321,9 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     // Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
     let u = coins.s.u;
     let b_prime = -pp.beta;
-    let [lam_neg_u, lam_bprime_u, lam_betam1_u]: [Vec<Bw6Fr>; 3] = form_oracle
-        .eval_lam_batch(
-            p,
-            &seed,
-            &[-u, b_prime * u, pp.beta.pow([(p.m - 1) as u64]) * u],
-        )
-        .try_into()
-        .expect("eval_lam_batch returns 3 vectors");
+    let [r_plus_a, b_minus_y, mask_v, mask_eo1, mask_eo2] =
+        prepare_g2_row_bases(pp, &mut qap_ev, form_oracle, &seed, coins, n_cols)?;
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
-    let r_field: Vec<Bw6Fr> = coins.search.r_field(p);
 
     let legs = leg_list(p);
     let cells = cell_list(p);
@@ -3328,52 +3335,6 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     let kummer_at_u = u.pow([p.n as u64]) - p.c0_field::<Bw6Fr>();
     let tau_e1 = coins.s.tau.pow([p.e1 as u64]);
     let tau_u_e1p = coins.s.tau.pow([(p.u * p.e1p) as u64]);
-
-    let mut r_plus_a = vec![Bw6Fr::zero(); n_cols];
-    let mut b_minus_y = vec![Bw6Fr::zero(); n_cols];
-    let mut mask_v_base = vec![Bw6Fr::zero(); n_cols];
-    let mut mask_eo1 = vec![Bw6Fr::zero(); n_cols];
-    let mut mask_eo2 = vec![Bw6Fr::zero(); n_cols];
-    if n_cols >= PAR_FILL_THRESHOLD {
-        r_plus_a
-            .par_iter_mut()
-            .zip(r_field.par_iter())
-            .zip(qap_ev.a_tau.par_iter())
-            .for_each(|((dst, &r), &a)| *dst = r + a);
-        b_minus_y
-            .par_iter_mut()
-            .zip(qap_ev.b_tau.par_iter())
-            .zip(y_slice.par_iter())
-            .for_each(|((dst, &b), &y)| *dst = b - y);
-        mask_v_base
-            .par_iter_mut()
-            .zip(lam_bprime_u.par_iter())
-            .zip(lam_betam1_u.par_iter())
-            .for_each(|((dst, &lb), &lm)| *dst = coins.s.c3 * lb - coins.s.c1 * lm);
-        mask_eo1
-            .par_iter_mut()
-            .zip(lam_neg_u.par_iter())
-            .zip(lam_bprime_u.par_iter())
-            .for_each(|((dst, &ln), &lb)| *dst = coins.s.c1 * ln + coins.s.c2 * lb);
-        mask_eo2
-            .par_iter_mut()
-            .zip(lam_betam1_u.par_iter())
-            .zip(lam_neg_u.par_iter())
-            .for_each(|((dst, &lm), &ln)| *dst = coins.s.c2 * lm + coins.s.c3 * ln);
-    } else {
-        for j in 0..n_cols {
-            r_plus_a[j] = r_field[j] + qap_ev.a_tau[j];
-            b_minus_y[j] = qap_ev.b_tau[j] - y_slice[j];
-            mask_v_base[j] = coins.s.c3 * lam_bprime_u[j] - coins.s.c1 * lam_betam1_u[j];
-            mask_eo1[j] = coins.s.c1 * lam_neg_u[j] + coins.s.c2 * lam_bprime_u[j];
-            mask_eo2[j] = coins.s.c2 * lam_betam1_u[j] + coins.s.c3 * lam_neg_u[j];
-        }
-    }
-    let sum_r_plus_a: Bw6Fr = r_plus_a.iter().copied().sum();
-    let sum_b_minus_y: Bw6Fr = b_minus_y.iter().copied().sum();
-    let sum_mask_v: Bw6Fr = mask_v_base.iter().copied().sum();
-    let sum_mask_eo1: Bw6Fr = mask_eo1.iter().copied().sum();
-    let sum_mask_eo2: Bw6Fr = mask_eo2.iter().copied().sum();
 
     let mut g2_writer = Bw6G2BatchWriter::new(w);
     for sector_scale in [Bw6Fr::one(), coins.s.alpha] {
@@ -3389,19 +3350,33 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
             let s_m1 = sector_scale * ux;
             match leg.kind {
                 LegKind::V => {
-                    tot_r1.push(s_a * sum_r_plus_a + s_b * sum_b_minus_y + s_m1 * sum_mask_v);
-                    g2_writer.push_r1_v_row(s_a, s_b, s_m1, &r_plus_a, &b_minus_y, &mask_v_base)?;
+                    tot_r1.push(s_a * r_plus_a.total + s_b * b_minus_y.total + s_m1 * mask_v.total);
+                    g2_writer.push_r1_v_row(
+                        s_a,
+                        s_b,
+                        s_m1,
+                        &r_plus_a.values,
+                        &b_minus_y.values,
+                        &mask_v.values,
+                    )?;
                 }
                 LegKind::E | LegKind::O => {
                     let s_m2 = -(sector_scale * eps_inv * bp_ux);
                     tot_r1.push(
-                        s_a * sum_r_plus_a
-                            + s_b * sum_b_minus_y
-                            + s_m1 * sum_mask_eo1
-                            + s_m2 * sum_mask_eo2,
+                        s_a * r_plus_a.total
+                            + s_b * b_minus_y.total
+                            + s_m1 * mask_eo1.total
+                            + s_m2 * mask_eo2.total,
                     );
                     g2_writer.push_r1_eo_row(
-                        s_a, s_b, s_m1, s_m2, &r_plus_a, &b_minus_y, &mask_eo1, &mask_eo2,
+                        s_a,
+                        s_b,
+                        s_m1,
+                        s_m2,
+                        &r_plus_a.values,
+                        &b_minus_y.values,
+                        &mask_eo1.values,
+                        &mask_eo2.values,
                     )?;
                 }
             }
@@ -3409,8 +3384,8 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
         for &leg in &legs {
             let lscale = leg_scale_raw(p, coins, leg);
             let s_r2 = sector_scale * lscale * om22_inv;
-            tot_r2.push(s_r2 * sum_b_minus_y);
-            g2_writer.push_scaled(s_r2, &b_minus_y)?;
+            tot_r2.push(s_r2 * b_minus_y.total);
+            g2_writer.push_scaled(s_r2, &b_minus_y.values)?;
         }
         g2_writer.extend_from_slice(&tot_r1)?;
         g2_writer.extend_from_slice(&tot_r2)?;
