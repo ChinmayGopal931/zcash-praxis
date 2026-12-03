@@ -3935,6 +3935,8 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         return Err("compiled BW6-761 Groth16 verifier rejected honest witness".into());
     }
     let dt_compile = t_compile.elapsed();
+    let full_wire_bytes_v4 = praxis_core::wire_byte_len_bw6_761_compact(&groth16_params, &rel)
+        .map_err(|e| format!("ZCPX v4 size failed: {e}"))?;
 
     // (c) Strict witness assignment (NEVER *_unchecked) + negative tamper checks
     let assigned_wit = layout
@@ -4133,6 +4135,7 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "max_products_per_gate": metrics.max_products_per_gate,
             "full_params_d_deg": groth16_params.d_deg,
             "full_params_wire_bytes_v2": full_wire_bytes_v2,
+            "full_params_wire_bytes_v4": full_wire_bytes_v4,
             "zcpx_version": WIRE_VERSION_V2,
             "curve_id": "bw6-761",
             "curve_id_byte": CurveId::Bw6761.as_u8(),
@@ -4176,8 +4179,8 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         };
         println!("  Strict witness assign    : PASS ({assign_method})");
         println!(
-            "  Full-circuit params      : d_deg = {}, wire_byte_len_v2 = {} bytes",
-            groth16_params.d_deg, full_wire_bytes_v2
+            "  Full-circuit params      : d_deg = {}, wire_byte_len_v2 = {} bytes, ZCPX v4 = {} bytes",
+            groth16_params.d_deg, full_wire_bytes_v2, full_wire_bytes_v4
         );
         println!(
             "  ZCPX v2 streaming WE     : PASS (compact 3-gate relation, G1=96B, G2=96B, GT=576B, CurveId=Bw6761, {expected_compact_len} bytes, enc {dt_enc:.2?}, dec {dt_dec:.2?})"

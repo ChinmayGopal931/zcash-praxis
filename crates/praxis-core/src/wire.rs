@@ -41,6 +41,8 @@ pub const WIRE_VERSION: u16 = 1;
 pub const WIRE_VERSION_V2: u16 = 2;
 /// ZCPX v3: BN254 streaming with unused trailing witness columns omitted.
 pub const WIRE_VERSION_BN254_COMPACT: u16 = 3;
+/// ZCPX v4: BW6-761 streaming in the v2 layout with unused trailing witness columns omitted.
+pub const WIRE_VERSION_BW6_761_COMPACT: u16 = 4;
 
 /// Compressed BN254 group element sizes in bytes (`ark-serialize` canonical compressed format).
 pub const BN254_G1_COMPRESSED_BYTES: usize = 32;
@@ -145,21 +147,9 @@ impl Bn254Rows {
     fn compact(params: &Params, relation: &Relation) -> Result<Self> {
         params.validate_bn254()?;
         relation.check_in_shape(params)?;
-        // Keep wire zero and every listed index, including zero-coefficient terms.
-        let last = relation
-            .gates
-            .iter()
-            .flat_map(|gate| {
-                gate.left
-                    .iter()
-                    .chain(&gate.right)
-                    .chain(std::iter::once(&gate.linear))
-            })
-            .flatten()
-            .map(|&(index, _)| index)
-            .max()
-            .unwrap_or(0);
-        Ok(Self::Compact { columns: last + 1 })
+        Ok(Self::Compact {
+            columns: public_columns(relation),
+        })
     }
 
     fn columns(self, params: &Params) -> usize {
@@ -231,13 +221,95 @@ impl Bn254Rows {
 /// L1, L2, GY, R1 and R2. Every auxiliary group element and the full row totals retain
 /// their v1 values. Dense relations use the same number of bytes as v1.
 pub fn wire_byte_len_bn254_compact(params: &Params, relation: &Relation) -> Result<usize> {
-    let columns = Bn254Rows::compact(params, relation)?.columns(params) as u64;
-    let size = WIRE_HEADER_BYTES as u64
-        + count_g1_for_columns(params, columns) * BN254_G1_COMPRESSED_BYTES as u64
-        + count_g2_for_columns(params, columns) * BN254_G2_COMPRESSED_BYTES as u64
-        + BN254_GT_COMPRESSED_BYTES as u64;
+    let columns = Bn254Rows::compact(params, relation)?.columns(params);
+    rows_wire_len(params, columns, WIRE_HEADER_BYTES, CurveId::Bn254)
+}
+
+/// Exact ZCPX v4 length for this public BW6-761 relation and its parameters. As in v3,
+/// only L1, L2, GY, R1 and R2 stop at the last publicly referenced variable.
+pub fn wire_byte_len_bw6_761_compact(params: &Params, relation: &Relation<Bw6Fr>) -> Result<usize> {
+    let columns = Bw6Rows::compact(params, relation)?.columns(params);
+    rows_wire_len(params, columns, WIRE_HEADER_BYTES_V2, CurveId::Bw6761)
+}
+
+fn rows_wire_len(
+    params: &Params,
+    columns: usize,
+    header_bytes: usize,
+    curve: CurveId,
+) -> Result<usize> {
+    let columns = columns as u64;
+    let size = header_bytes as u64
+        + count_g1_for_columns(params, columns) * curve.g1_compressed_bytes() as u64
+        + count_g2_for_columns(params, columns) * curve.g2_compressed_bytes() as u64
+        + curve.gt_compressed_bytes() as u64;
     usize::try_from(size)
         .map_err(|_| PraxisError::InvalidParams("compact wire size exceeds usize".into()))
+}
+
+// Keep wire zero and every listed index, including zero-coefficient terms.
+fn public_columns<F: Field>(relation: &Relation<F>) -> usize {
+    relation
+        .gates
+        .iter()
+        .flat_map(|gate| {
+            gate.left
+                .iter()
+                .chain(&gate.right)
+                .chain(std::iter::once(&gate.linear))
+        })
+        .flatten()
+        .map(|&(index, _)| index)
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+#[derive(Clone, Copy)]
+enum Bw6Rows {
+    Full,
+    Compact { columns: usize },
+}
+
+impl Bw6Rows {
+    fn compact(params: &Params, relation: &Relation<Bw6Fr>) -> Result<Self> {
+        params.validate_bw6_761()?;
+        relation.check_in_shape(params)?;
+        Ok(Self::Compact {
+            columns: public_columns(relation),
+        })
+    }
+
+    fn columns(self, params: &Params) -> usize {
+        match self {
+            Self::Full => params.n_vars + 1,
+            Self::Compact { columns } => columns,
+        }
+    }
+
+    fn framing(self, params: &Params) -> (u16, [u8; 32]) {
+        let fingerprint = params_fingerprint_v2(params, CurveId::Bw6761);
+        match self {
+            Self::Full => (WIRE_VERSION_V2, fingerprint),
+            Self::Compact { columns } => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"zcash-praxis/compact-rows/bw6-761/v4");
+                h.update(&fingerprint);
+                h.update(&(columns as u64).to_le_bytes());
+                (WIRE_VERSION_BW6_761_COMPACT, *h.finalize().as_bytes())
+            }
+        }
+    }
+
+    fn write_header(self, w: &mut impl Write, params: &Params, header: &Header) -> Result<()> {
+        let (version, fingerprint) = self.framing(params);
+        write_header_framed(w, version, CurveId::Bw6761, &fingerprint, header)
+    }
+
+    fn read_header(self, r: &mut impl Read, params: &Params) -> Result<Header> {
+        let (version, fingerprint) = self.framing(params);
+        read_header_framed(r, version, CurveId::Bw6761, &fingerprint)
+    }
 }
 
 /// Convert one raw BN254 v1 frame using its original public relation. The v3 fingerprint
@@ -2152,19 +2224,38 @@ fn write_header_v2<W: Write>(
     curve_id: CurveId,
     header: &Header,
 ) -> Result<()> {
+    let fingerprint = params_fingerprint_v2(params, curve_id);
+    write_header_framed(w, WIRE_VERSION_V2, curve_id, &fingerprint, header)
+}
+
+fn write_header_framed<W: Write>(
+    w: &mut W,
+    version: u16,
+    curve_id: CurveId,
+    fingerprint: &[u8; 32],
+    header: &Header,
+) -> Result<()> {
     let io_err = |e: std::io::Error| PraxisError::EncryptionError(format!("write failed: {e}"));
     w.write_all(&WIRE_MAGIC).map_err(io_err)?;
-    w.write_all(&WIRE_VERSION_V2.to_le_bytes())
-        .map_err(io_err)?;
+    w.write_all(&version.to_le_bytes()).map_err(io_err)?;
     w.write_all(&[curve_id.as_u8()]).map_err(io_err)?;
-    w.write_all(&params_fingerprint_v2(params, curve_id))
-        .map_err(io_err)?;
+    w.write_all(fingerprint).map_err(io_err)?;
     w.write_all(&header.seed).map_err(io_err)?;
     w.write_all(&header.cm).map_err(io_err)?;
     Ok(())
 }
 
 fn read_header_v2<R: Read>(r: &mut R, params: &Params, expected_curve: CurveId) -> Result<Header> {
+    let fingerprint = params_fingerprint_v2(params, expected_curve);
+    read_header_framed(r, WIRE_VERSION_V2, expected_curve, &fingerprint)
+}
+
+fn read_header_framed<R: Read>(
+    r: &mut R,
+    expected_version: u16,
+    expected_curve: CurveId,
+    expected_fingerprint: &[u8; 32],
+) -> Result<Header> {
     let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
 
     let mut magic = [0u8; 4];
@@ -2178,7 +2269,7 @@ fn read_header_v2<R: Read>(r: &mut R, params: &Params, expected_curve: CurveId) 
     let mut ver_bytes = [0u8; 2];
     r.read_exact(&mut ver_bytes).map_err(io_err)?;
     let ver = u16::from_le_bytes(ver_bytes);
-    if ver != WIRE_VERSION_V2 {
+    if ver != expected_version {
         return Err(PraxisError::DecryptionError(format!(
             "unsupported wire version {ver}"
         )));
@@ -2198,7 +2289,7 @@ fn read_header_v2<R: Read>(r: &mut R, params: &Params, expected_curve: CurveId) 
 
     let mut fp = [0u8; 32];
     r.read_exact(&mut fp).map_err(io_err)?;
-    if fp != params_fingerprint_v2(params, expected_curve) {
+    if fp != *expected_fingerprint {
         return Err(PraxisError::DecryptionError(
             "ciphertext Params fingerprint mismatch".into(),
         ));
@@ -3004,6 +3095,34 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     seed: Seed,
     coins: &Coins<Bw6Fr>,
 ) -> Result<Header> {
+    encrypt_bw6_rows(w, pp, form_oracle, kdf, msg, (seed, coins), Bw6Rows::Full)
+}
+
+/// Write the ZCPX v4 stream for this BW6-761 relation: the v2 stream with the same coins,
+/// minus the columns after the last publicly referenced variable in L1, L2, GY, R1 and R2.
+pub fn encrypt_streaming_bw6_761_compact_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: Kdf>(
+    w: &mut W,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    seed: Seed,
+    coins: &Coins<Bw6Fr>,
+) -> Result<Header> {
+    let rows = Bw6Rows::compact(&pp.params, &pp.relation)?;
+    encrypt_bw6_rows(w, pp, form_oracle, kdf, msg, (seed, coins), rows)
+}
+
+fn encrypt_bw6_rows<W: Write, H: FormOracle<Bw6Fr>, K: Kdf>(
+    w: &mut W,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    randomness: (Seed, &Coins<Bw6Fr>),
+    rows: Bw6Rows,
+) -> Result<Header> {
+    let (seed, coins) = randomness;
     let p = &pp.params;
     p.validate_bounds()?;
     if p.curve_id()? != CurveId::Bw6761 {
@@ -3013,6 +3132,7 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     }
     coins.check_valid_sparse(pp)?;
     let n_cols = p.n_vars + 1;
+    let wire_cols = rows.columns(p);
 
     let mut qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
 
@@ -3029,7 +3149,7 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     let cm = kdf.mask_msg::<Bw6761Groups>(&key_gt, msg);
     let header = Header { seed, cm };
 
-    write_header_v2(w, p, CurveId::Bw6761, &header)?;
+    rows.write_header(w, p, &header)?;
 
     // Stream G1 in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY
     let mut g1_writer = Bw6G1BatchWriter::new(w);
@@ -3039,10 +3159,10 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     for k1 in 0..p.k1 {
         let pk1 = pi_at_raw(pp.beta, coins, k1);
         tot_l1_exps.push(pk1 * sum_y);
-        g1_writer.push_scaled(pk1, y_slice)?;
+        g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
     }
 
-    let l2_base = l2_row_base(coins, &qap_ev.a_tau, n_cols, sum_y);
+    let l2_base = l2_row_base(coins, &qap_ev.a_tau, wire_cols, sum_y);
     let mut tot_l2_exps = Vec::with_capacity(p.k1);
     for k1 in 0..p.k1 {
         let pk1 = pi_at_raw(pp.beta, coins, k1);
@@ -3068,7 +3188,7 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
         tau_pow *= coins.s.tau;
     }
 
-    g1_writer.push_scaled(coins.s.zeta4, y_slice)?;
+    g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
     g1_writer.flush()?;
     drop(g1_writer);
 
@@ -3076,7 +3196,7 @@ pub fn encrypt_streaming_bw6_761_with_coins<W: Write, H: FormOracle<Bw6Fr>, K: K
     let u = coins.s.u;
     let b_prime = -pp.beta;
     let [r_plus_a, b_minus_y, mask_v, mask_eo1, mask_eo2] =
-        prepare_g2_row_bases(pp, &mut qap_ev, form_oracle, &seed, coins, n_cols)?;
+        prepare_g2_row_bases(pp, &mut qap_ev, form_oracle, &seed, coins, wire_cols)?;
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
 
     let legs = leg_list(p);
@@ -3204,10 +3324,36 @@ pub fn encrypt_streaming_bw6_761<W: Write, H: FormOracle<Bw6Fr>, K: Kdf, R: Rng>
     msg: &Msg,
     rng: &mut R,
 ) -> Result<Header> {
+    encrypt_bw6_randomized(w, pp, form_oracle, kdf, msg, rng, Bw6Rows::Full)
+}
+
+/// Randomized ZCPX v4 encryption for a BW6-761 relation, keeping its parameters while
+/// omitting unused trailing columns. This format requires the v4 reader.
+pub fn encrypt_streaming_bw6_761_compact<W: Write, H: FormOracle<Bw6Fr>, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+) -> Result<Header> {
+    let rows = Bw6Rows::compact(&pp.params, &pp.relation)?;
+    encrypt_bw6_randomized(w, pp, form_oracle, kdf, msg, rng, rows)
+}
+
+fn encrypt_bw6_randomized<W: Write, H: FormOracle<Bw6Fr>, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+    rows: Bw6Rows,
+) -> Result<Header> {
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     let coins = Coins::sample_valid_sparse(pp, rng);
-    encrypt_streaming_bw6_761_with_coins(w, pp, form_oracle, kdf, msg, seed, &coins)
+    encrypt_bw6_rows(w, pp, form_oracle, kdf, msg, (seed, &coins), rows)
 }
 
 /// True constant-memory streaming BW6-761 decryption directly from any `Read` source
@@ -3227,6 +3373,31 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
     kdf: &K,
     x: &[Bw6Fr],
 ) -> Result<Option<Msg>> {
+    decrypt_bw6_rows(r, pp, form_oracle, kdf, x, Bw6Rows::Full)
+}
+
+/// Open a raw ZCPX v4 stream with the full-length witness accepted by the relation. As in
+/// v3, unreferenced trailing Boolean bits count as zero throughout, and every point check
+/// of v2 applies.
+pub fn decrypt_streaming_bw6_761_compact<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Bw6Fr],
+) -> Result<Option<Msg>> {
+    let rows = Bw6Rows::compact(&pp.params, &pp.relation)?;
+    decrypt_bw6_rows(r, pp, form_oracle, kdf, x, rows)
+}
+
+fn decrypt_bw6_rows<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams<Bw6Fr>,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Bw6Fr],
+    rows: Bw6Rows,
+) -> Result<Option<Msg>> {
     let p = &pp.params;
     p.validate_bounds()?;
     if p.curve_id()? != CurveId::Bw6761 {
@@ -3241,9 +3412,16 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
     }
 
     let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-    let header = read_header_v2(r, p, CurveId::Bw6761)?;
+    let header = rows.read_header(r, p)?;
     let seed = header.seed;
     let cm = header.cm;
+
+    let n_cols = rows.columns(p);
+    let mut witness = Cow::Borrowed(x);
+    if x[n_cols..].iter().any(|v| !v.is_zero()) {
+        witness.to_mut()[n_cols..].fill(Bw6Fr::zero());
+    }
+    let x = witness.as_ref();
 
     let (weights, quot_res) = std::thread::scope(|s| {
         let q_handle = s.spawn(|| pp.qap.honest_quot(p, &pp.relation, x));
@@ -3259,7 +3437,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
     let (_tp, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
     let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
 
-    let n_cols = p.n_vars + 1;
     let x_slice = &x[..n_cols];
     let legs = leg_list(p);
     let cells = cell_list(p);

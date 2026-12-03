@@ -1,35 +1,45 @@
 use ark_bn254::Fr;
-use ark_ff::One;
+use ark_bw6_761::Fr as Bw6Fr;
+use ark_ff::{FftField, One, PrimeField};
 use praxis_core::published::{G1Idx, G2Idx, g1_order, g2_order};
-use praxis_core::wire::{
-    BN254_G1_COMPRESSED_BYTES, BN254_G2_COMPRESSED_BYTES, BN254_GT_COMPRESSED_BYTES, WIRE_MAGIC,
-};
+use praxis_core::wire::{BN254_G1_COMPRESSED_BYTES, WIRE_MAGIC};
 use praxis_core::{
-    Blake3FormOracle, Blake3Kdf, Coins, Params, PraxisError, Relation, RowPoints,
-    SparsePublicParams, SparseQap, WIRE_HEADER_BYTES, WIRE_VERSION_BN254_COMPACT,
-    decrypt_streaming_bn254, decrypt_streaming_bn254_compact, encrypt_streaming_bn254_compact,
-    encrypt_streaming_bn254_compact_with_coins, encrypt_streaming_bn254_with_coins,
+    Blake3FormOracle, Blake3Kdf, Coins, CurveId, Params, PraxisError, Relation, RowPoints,
+    SparsePublicParams, SparseQap, WIRE_HEADER_BYTES, WIRE_HEADER_BYTES_V2,
+    WIRE_VERSION_BN254_COMPACT, WIRE_VERSION_BW6_761_COMPACT, decrypt_streaming_bn254,
+    decrypt_streaming_bn254_compact, decrypt_streaming_bw6_761, decrypt_streaming_bw6_761_compact,
+    encrypt_streaming_bn254_compact, encrypt_streaming_bn254_compact_with_coins,
+    encrypt_streaming_bn254_with_coins, encrypt_streaming_bw6_761_compact,
+    encrypt_streaming_bw6_761_compact_with_coins, encrypt_streaming_bw6_761_with_coins,
     params_fingerprint, transcode_bn254_v1_to_compact, wire_byte_len, wire_byte_len_bn254_compact,
+    wire_byte_len_bw6_761_compact, wire_byte_len_v2,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use std::io::{self, Read};
 
-fn public_params(last: usize) -> SparsePublicParams {
-    let p = Params::toy_bn254();
+fn public_params_on<F: PrimeField + FftField>(p: Params, last: usize) -> SparsePublicParams<F> {
     let mut relation = Relation::new(p.n_vars, p.gates_max);
     if last != 0 {
-        relation.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
-        relation.gates[0].linear.push((last, Fr::one()));
+        relation.gates[0].add_product(vec![(1, F::one())], vec![(2, F::one())]);
+        relation.gates[0].linear.push((last, F::one()));
     }
-    let qap = SparseQap::new(&p, RowPoints::construct_bn254(&p).unwrap()).unwrap();
+    let qap = SparseQap::new(&p, RowPoints::construct(&p).unwrap()).unwrap();
     SparsePublicParams::setup(p, relation, qap).unwrap()
 }
 
-// Reference projection using the published v1 index order.
-fn project_v1_body(mut body: &[u8], p: &Params, last: usize) -> Vec<u8> {
+fn public_params(last: usize) -> SparsePublicParams {
+    public_params_on(Params::toy_bn254(), last)
+}
+
+fn bw6_public_params(last: usize) -> SparsePublicParams<Bw6Fr> {
+    public_params_on(Params::toy_bw6_761(), last)
+}
+
+// Reference projection using the published index order of the full layout.
+fn project_body(mut body: &[u8], p: &Params, last: usize, curve: CurveId) -> Vec<u8> {
     let mut expected = Vec::new();
     for index in g1_order(p) {
-        let (point, rest) = body.split_at(BN254_G1_COMPRESSED_BYTES);
+        let (point, rest) = body.split_at(curve.g1_compressed_bytes());
         body = rest;
         if !matches!(index, G1Idx::L1 { i, .. } | G1Idx::L2 { i, .. } | G1Idx::Gy { i } if i > last)
         {
@@ -37,13 +47,13 @@ fn project_v1_body(mut body: &[u8], p: &Params, last: usize) -> Vec<u8> {
         }
     }
     for index in g2_order(p) {
-        let (point, rest) = body.split_at(BN254_G2_COMPRESSED_BYTES);
+        let (point, rest) = body.split_at(curve.g2_compressed_bytes());
         body = rest;
         if !matches!(index, G2Idx::R1 { j, .. } | G2Idx::R2 { j, .. } if j > last) {
             expected.extend_from_slice(point);
         }
     }
-    assert_eq!(body.len(), BN254_GT_COMPRESSED_BYTES);
+    assert_eq!(body.len(), curve.gt_compressed_bytes());
     expected.extend_from_slice(body);
     expected
 }
@@ -98,7 +108,7 @@ fn compact_bytes_are_the_public_projection_of_v1_and_decrypt_for_any_valid_paddi
         );
         assert_eq!(
             &compact[WIRE_HEADER_BYTES..],
-            project_v1_body(&full[WIRE_HEADER_BYTES..], &pp.params, last)
+            project_body(&full[WIRE_HEADER_BYTES..], &pp.params, last, CurveId::Bn254)
         );
 
         full.extend_from_slice(b"next frame");
@@ -177,6 +187,136 @@ fn compact_rejects_mismatched_layout_invalid_witness_and_truncation() {
     ));
     x[4] = Fr::one();
     x[1] = Fr::from(0);
+    assert!(matches!(
+        open(&bytes, &pp, &x),
+        Err(PraxisError::InvalidWitness(_))
+    ));
+}
+
+#[test]
+fn bw6_compact_bytes_are_the_public_projection_of_v2_and_decrypt_for_any_valid_padding() {
+    let msg = [0x61; 32];
+    for last in [0, 3, 4] {
+        let pp = bw6_public_params(last);
+        let seed = [0x35; 32];
+        let mut rng = StdRng::seed_from_u64(442);
+        let coins = Coins::sample_valid_sparse(&pp, &mut rng);
+        let mut full = Vec::new();
+        encrypt_streaming_bw6_761_with_coins(
+            &mut full,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+        let mut compact = Vec::new();
+        encrypt_streaming_bw6_761_compact_with_coins(
+            &mut compact,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+        assert_eq!(
+            compact.len(),
+            wire_byte_len_bw6_761_compact(&pp.params, &pp.relation).unwrap()
+        );
+        assert_eq!(&compact[..4], &full[..4]);
+        assert_eq!(&compact[4..6], &WIRE_VERSION_BW6_761_COMPACT.to_le_bytes());
+        assert_eq!(compact[6], full[6]);
+        assert_ne!(&compact[7..39], &full[7..39]);
+        if last == 3 {
+            let fingerprint = blake3::Hash::from_hex(
+                "1749a259a1780b0d8348f85c23337a844d18c88d976731686c3d16a55c476637",
+            )
+            .unwrap();
+            assert_eq!(&compact[7..39], fingerprint.as_bytes());
+        }
+        assert_eq!(
+            &compact[39..WIRE_HEADER_BYTES_V2],
+            &full[39..WIRE_HEADER_BYTES_V2]
+        );
+        assert_eq!(
+            &compact[WIRE_HEADER_BYTES_V2..],
+            project_body(
+                &full[WIRE_HEADER_BYTES_V2..],
+                &pp.params,
+                last,
+                CurveId::Bw6761
+            )
+        );
+
+        for padding_bit in [false, true] {
+            let mut bits = [true, false, false, false];
+            bits[last..].fill(padding_bit);
+            let witness = Relation::witness_from_bits(&bits);
+            assert_eq!(
+                decrypt_streaming_bw6_761_compact(
+                    &mut compact.as_slice(),
+                    &pp,
+                    &Blake3FormOracle,
+                    &Blake3Kdf,
+                    &witness
+                )
+                .unwrap(),
+                Some(msg)
+            );
+        }
+        if last == pp.params.n_vars {
+            assert_eq!(compact.len(), wire_byte_len_v2(&pp.params, CurveId::Bw6761));
+        }
+    }
+}
+
+#[test]
+fn bw6_compact_rejects_mismatched_layout_invalid_witness_and_truncation() {
+    let pp = bw6_public_params(3);
+    let mut rng = StdRng::seed_from_u64(8);
+    let mut bytes = Vec::new();
+    encrypt_streaming_bw6_761_compact(
+        &mut bytes,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &[5; 32],
+        &mut rng,
+    )
+    .unwrap();
+
+    let mut x = Relation::witness_from_bits(&[true; 4]);
+    let open = |mut r: &[u8], public: &SparsePublicParams<Bw6Fr>, x: &[Bw6Fr]| {
+        decrypt_streaming_bw6_761_compact(&mut r, public, &Blake3FormOracle, &Blake3Kdf, x)
+    };
+    assert!(open(&bytes, &bw6_public_params(4), &x).is_err());
+    assert!(open(&bytes[..bytes.len() - 1], &pp, &x).is_err());
+    assert!(open(&bytes[..WIRE_HEADER_BYTES_V2 + 5], &pp, &x).is_err());
+    assert!(
+        decrypt_streaming_bw6_761(
+            &mut bytes.as_slice(),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &x
+        )
+        .is_err()
+    );
+    let old_version = bytes[4];
+    bytes[4] = 2;
+    assert!(open(&bytes, &pp, &x).is_err());
+    bytes[4] = old_version;
+    x[4] = Bw6Fr::from(2u64);
+    assert!(matches!(
+        open(&bytes, &pp, &x),
+        Err(PraxisError::InvalidWitness(_))
+    ));
+    x[4] = Bw6Fr::one();
+    x[1] = Bw6Fr::from(0u64);
     assert!(matches!(
         open(&bytes, &pp, &x),
         Err(PraxisError::InvalidWitness(_))
