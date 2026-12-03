@@ -39,7 +39,7 @@ pub use bn254_verifier::{
     Bn254G1Var, Bn254G2Var, Groth16RelationSummary, NonNativeFq2Var, NonNativeFqVar,
     compile_groth16_proof_curve_checks,
 };
-pub use compiler::{BitVar, BooleanRelationBuilder};
+pub use compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 pub use envelope::{
     EnvelopePrefix, aead_decrypt, aead_encrypt, open_envelope_payload, read_envelope_prefix,
     write_envelope_prefix,

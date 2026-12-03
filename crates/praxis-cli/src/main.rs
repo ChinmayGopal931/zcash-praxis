@@ -33,12 +33,11 @@ use praxis_core::{
 use praxis_ironwood::{
     ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, Bw6Fr, FQ_BITS, FinalityMode,
     FinalizedBlockSnapshot, Fr2, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
-    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, PUBLIC_INPUT_BITS,
-    PayToDecryptReceipt, PayToDecryptReceiptJson, PublicInputMode, SecurityProfile, TflProbe,
-    UnlockAuthorization, ZcashRpcClient, ZcashRpcConfig, ZcashRpcOrchardBundle,
-    assign_bls12_377_groth16_witness_for_vk, bls12_377_groth16_params,
-    bls12_377_groth16_params_compact_for_we_test, canonical_le_hex_to_bytes, claim_atomic_swap,
-    claim_secure_swap, compile_bls12_377_groth16_verifier_with_mode,
+    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, MillerLoopLayout,
+    PUBLIC_INPUT_BITS, PayToDecryptReceipt, PayToDecryptReceiptJson, PublicInputMode,
+    SecurityProfile, TflProbe, UnlockAuthorization, ZcashRpcClient, ZcashRpcConfig,
+    ZcashRpcOrchardBundle, bls12_377_groth16_params, bls12_377_groth16_params_compact_for_we_test,
+    canonical_le_hex_to_bytes, claim_atomic_swap, claim_secure_swap,
     compile_full_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier,
     compile_native_2chain_groth16_in_params_main, compute_pay_auth_digest,
     compute_swap_lock_digest, create_buyer_payment_proof, create_marketplace_listing,
@@ -79,19 +78,23 @@ CORE COMMANDS:
     ironwood-verify          Verify a complete Zcash Ironwood (NU6.3) ActionSpec witness
     groth16-compile          Prove an Ironwood Action in BN254 Groth16 and compile the full
                              optimal Ate pairing verifier into a Praxis Boolean Relation
-    groth16-fused            Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
+    groth16-fused [--inverse-miller|--compact-miller]
+                             Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
                              in BN254 Groth16 (depth-32 Poseidon Merkle + block finality),
-                             and benchmark unfused vs. 3x88-bit fused vs. Params.main 2-chain
+                             and benchmark unfused vs. 3x88-bit fused vs. Params.main 2-chain.
+                             Both flags use the reciprocal circuit for genuine BN254 proofs.
+                             --compact-miller also reduces the synthetic native Fr6 circuit.
     pallas-groth16           Prove authentic Zcash Ironwood Pallas P128Pow5T3 Poseidon &
                              Sinsemilla doubleAndAdd INSIDE BN254 Groth16 (non-native Fp),
                              verify Zcash RPC JSON roundtrip, and compile to Praxis Relation
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
-    prod-e2e [--tier <small|medium|main|all>] [--keep-files] [--json]
-                             Run real 100-bit production-parameter end-to-end streaming WE
-                             (N=256 19.4 MiB, Arch A N=2816 72 MiB, and Params.main 7.90 GiB)
-                             GT ops/sec, and Params.main Groth16 verifier fit on this CPU
+    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact] [--inverse-miller|--compact-miller] [--keep-files] [--json]
+                             Run streaming WE end-to-end. --compact omits public padding in ZCPX v3.
+                             --compact-miller uses fewer witness variables in the main benchmark.
+                             --inverse-miller selects the original reciprocal layout.
+                             padded-fr2 runs the medium relation in the full main parameters.
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
@@ -102,7 +105,7 @@ CORE COMMANDS:
     zkpoce-demo [--rounds <K>] [--json]
                              Run single-ciphertext zk-PoCE (ZVP2, k=1) vs Cut-and-Choose (ZVWE)
                              benchmark (~20x smaller wire size) & 4 live adversarial cheat checks
-    bw6-demo [--out <FILE.zcpx>] [--mode <pinned|dynamic>] [--seed <U64>] [--json]
+    bw6-demo [--out <FILE.zcpx>] [--mode <pinned|dynamic>] [--inverse-miller|--compact-miller] [--seed <U64>] [--json]
                              Prove real BLS12-377 Groth16, compile zero-CRT native Fr_BW6_761
                              Relation, strictly assign witness, & run ZCPX v2 streaming WE roundtrip
     groth16-bls12-377        Alias for bw6-demo
@@ -272,6 +275,17 @@ fn validate_witness_json_hex(
 
 fn req_opt(val: Option<String>, flag: &str) -> Result<String, String> {
     val.ok_or_else(|| format!("missing required option {flag}"))
+}
+
+fn set_miller_layout(
+    current: &mut MillerLoopLayout,
+    selected: MillerLoopLayout,
+) -> Result<(), String> {
+    if *current != MillerLoopLayout::Forward && *current != selected {
+        return Err("choose one of --inverse-miller and --compact-miller".into());
+    }
+    *current = selected;
+    Ok(())
 }
 
 fn ensure_no_extra_args(cmd: &str, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
@@ -638,7 +652,17 @@ fn cmd_groth16_compile() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_groth16_fused() -> Result<(), String> {
+fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut layout = MillerLoopLayout::Forward;
+    for arg in args {
+        match arg.as_str() {
+            "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
+            "--compact-miller" => {
+                set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
+            }
+            _ => return Err(format!("unknown option '{arg}' for groth16-fused")),
+        }
+    }
     let mut rng = StdRng::seed_from_u64(0xF05E_2026);
     let g = pallas::Point::generator();
     let merchant_gd = g * pallas::Scalar::from(123u64);
@@ -693,7 +717,8 @@ fn cmd_groth16_fused() -> Result<(), String> {
 
     // 3. Compile the trustless Pay-to-Decrypt Groth16 verifier with FUSED symbolic-limb CRT compiler
     let t2 = Instant::now();
-    let (fused_rel, fused_wit, fused_m) = compile_fused_groth16_pairing_verifier(&pay_pkg)
+    let (mut fused_rel, fused_wit, fused_m) = layout
+        .compile_bn254(&pay_pkg, None)
         .map_err(|e| format!("fused Groth16 compile failed: {e}"))?;
     let dt_fused = t2.elapsed();
     if !fused_rel.is_witness(&fused_wit) {
@@ -704,6 +729,24 @@ fn cmd_groth16_fused() -> Result<(), String> {
     if fused_rel.is_witness(&bad_wit) {
         return Err("fused verifier accepted tampered witness".into());
     }
+    let compact_size = if layout != MillerLoopLayout::Forward {
+        let params = Params::for_bn254_in_bn254();
+        if fused_rel.n_vars > params.n_vars {
+            return Err("fused relation exceeds the BN254 verifier profile".into());
+        }
+        fused_rel.n_vars = params.n_vars;
+        fused_rel
+            .pad_to_params(&params)
+            .map_err(|e| e.to_string())?;
+        Some(
+            praxis_core::wire_byte_len_bn254_compact(&params, &fused_rel)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    drop(bad_wit);
+    drop(fused_rel);
 
     // 4. Compare against unfused baseline
     let t3 = Instant::now();
@@ -712,7 +755,8 @@ fn cmd_groth16_fused() -> Result<(), String> {
     let dt_base = t3.elapsed();
 
     let t4 = Instant::now();
-    let (chain_rel, chain_wit, chain_m) = compile_native_2chain_groth16_in_params_main()
+    let (chain_rel, chain_wit, chain_m) = layout
+        .compile_native_2chain_in_params_main()
         .map_err(|e| format!("2-chain Groth16 compile failed: {e}"))?;
     let dt_chain = t4.elapsed();
     if !chain_rel.is_witness(&chain_wit) {
@@ -742,8 +786,13 @@ fn cmd_groth16_fused() -> Result<(), String> {
         "  Fused 3x88-bit BN254 CRT : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
         fused_m.num_vars, fused_m.num_gates, fused_m.max_products_per_gate, dt_fused
     );
+    if let Some(size) = compact_size {
+        println!(
+            "  Reciprocal Miller, ZCPX v3: {size} bytes at Params::for_bn254_in_bn254() (calculated)"
+        );
+    }
     println!(
-        "  Native-Fr 2-chain (k=6)  : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?}) [Params.main fit: {}]",
+        "  Synthetic Fr6 ({layout:?}): {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?}) [Params.main fit: {}]",
         chain_m.num_vars,
         chain_m.num_gates,
         chain_m.max_products_per_gate,
@@ -1026,6 +1075,8 @@ struct ProdE2eTierReport {
     gates_max: usize,
     u: usize,
     g: u64,
+    wire_version: u16,
+    full_wire_bytes: usize,
     wire_bytes: usize,
     setup_ms: f64,
     encrypt_ms: f64,
@@ -1035,15 +1086,26 @@ struct ProdE2eTierReport {
     recovered_exact_msg: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ProdE2eOptions {
+    compact: bool,
+    keep_files: bool,
+    json_out: bool,
+}
+
 fn run_prod_e2e_tier(
     tier_name: &str,
     params: Params,
     mut rel: praxis_core::Relation<Fr>,
     wit: Vec<Fr>,
-    keep_files: bool,
-    json_out: bool,
+    options: ProdE2eOptions,
 ) -> Result<ProdE2eTierReport, String> {
     use std::io::{BufReader, BufWriter, Write};
+    let ProdE2eOptions {
+        compact,
+        keep_files,
+        json_out,
+    } = options;
 
     params
         .validate_bn254()
@@ -1056,11 +1118,18 @@ fn run_prod_e2e_tier(
         return Err(format!("{tier_name}: padded witness rejected by relation"));
     }
 
-    let wire_bytes = wire_byte_len(&params);
+    let full_wire_bytes = wire_byte_len(&params);
+    let (wire_version, wire_bytes) = if compact {
+        let bytes = praxis_core::wire_byte_len_bn254_compact(&params, &rel)
+            .map_err(|e| format!("{tier_name}: compact size: {e}"))?;
+        (praxis_core::WIRE_VERSION_BN254_COMPACT, bytes)
+    } else {
+        (praxis_core::WIRE_VERSION, full_wire_bytes)
+    };
     let wire_mib = (wire_bytes as f64) / (1024.0 * 1024.0);
     if !json_out {
         println!(
-            "\n=== Production 100-Bit E2E [{tier_name}] (N={}, gates_max={}, U={}, g={}, {:.2} MiB ZCPX v1) ===",
+            "\n=== Production 100-Bit E2E [{tier_name}] (N={}, gates_max={}, U={}, g={}, {:.2} MiB ZCPX v{wire_version}) ===",
             params.n_vars, params.gates_max, params.u, params.g, wire_mib
         );
         let _ = std::io::stdout().flush();
@@ -1092,7 +1161,15 @@ fn run_prod_e2e_tier(
         let file = fs::File::create(&tmp_path)
             .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        encrypt_streaming_bn254(
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if compact {
+            (
+                praxis_core::encrypt_streaming_bn254_compact,
+                "encrypt_streaming_bn254_compact",
+            )
+        } else {
+            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
+        };
+        encrypt(
             &mut writer,
             &pp,
             &Blake3FormOracle,
@@ -1100,7 +1177,7 @@ fn run_prod_e2e_tier(
             &secret_msg,
             &mut rng,
         )
-        .map_err(|e| format!("{tier_name}: encrypt_streaming_bn254 failed: {e}"))?;
+        .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
         writer
             .flush()
             .map_err(|e| format!("{tier_name}: flush failed: {e}"))?;
@@ -1131,8 +1208,16 @@ fn run_prod_e2e_tier(
         let file = fs::File::open(&tmp_path)
             .map_err(|e| format!("{tier_name}: open {} failed: {e}", tmp_path.display()))?;
         let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
-        decrypt_streaming_bn254(&mut reader, &pp, &Blake3FormOracle, &Blake3Kdf, &full_wit)
-            .map_err(|e| format!("{tier_name}: decrypt_streaming_bn254 failed: {e}"))?
+        let (decrypt, decrypt_name): (fn(_, _, _, _, _) -> _, _) = if compact {
+            (
+                praxis_core::decrypt_streaming_bn254_compact,
+                "decrypt_streaming_bn254_compact",
+            )
+        } else {
+            (decrypt_streaming_bn254, "decrypt_streaming_bn254")
+        };
+        decrypt(&mut reader, &pp, &Blake3FormOracle, &Blake3Kdf, &full_wit)
+            .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
     };
     let decrypt_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let decrypt_mib_s = wire_mib / (decrypt_ms / 1000.0);
@@ -1162,6 +1247,8 @@ fn run_prod_e2e_tier(
         gates_max: params.gates_max,
         u: params.u,
         g: params.g,
+        wire_version,
+        full_wire_bytes,
         wire_bytes,
         setup_ms,
         encrypt_ms,
@@ -1174,27 +1261,38 @@ fn run_prod_e2e_tier(
 
 fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let mut tier = "all".to_string();
-    let mut keep_files = false;
-    let mut json_out = false;
+    let mut options = ProdE2eOptions::default();
+    let mut layout = MillerLoopLayout::Forward;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--tier" => tier = req_opt(args.next(), "--tier")?,
-            "--keep-files" => keep_files = true,
-            "--json" => json_out = true,
+            "--compact" => options.compact = true,
+            "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
+            "--compact-miller" => {
+                set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
+            }
+            "--keep-files" => options.keep_files = true,
+            "--json" => options.json_out = true,
             other => return Err(format!("unknown option '{other}' for prod-e2e")),
         }
     }
-    if !matches!(tier.as_str(), "small" | "medium" | "main" | "all") {
+    if !matches!(
+        tier.as_str(),
+        "small" | "medium" | "main" | "padded-fr2" | "all"
+    ) {
         return Err(format!(
-            "unknown --tier '{tier}' (expected small, medium, main, or all)"
+            "unknown --tier '{tier}' (expected small, medium, main, padded-fr2, or all)"
         ));
     }
 
     let g_prod = Params::main_bn254().g;
+    if layout != MillerLoopLayout::Forward && !matches!(tier.as_str(), "main" | "all") {
+        return Err("the reciprocal Miller layouts apply to the main tier".into());
+    }
     let mut reports = Vec::new();
 
-    if !json_out {
+    if !options.json_out {
         println!("=== zcash-praxis Production 100-Bit End-to-End Experiment ===");
         #[cfg(feature = "gpu")]
         {
@@ -1223,14 +1321,18 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             params,
             rel,
             wit,
-            keep_files,
-            json_out,
+            options,
         )?);
     }
 
-    if tier == "medium" || tier == "all" {
-        let params = Params::for_bn254_circuit(2816, 22, 8, 4608, 64, 192, 12, 11, 11, g_prod)
-            .map_err(|e| format!("medium 100-bit params failed: {e}"))?;
+    if matches!(tier.as_str(), "medium" | "padded-fr2" | "all") {
+        let (name, params) = if tier == "padded-fr2" {
+            ("params-main-fr2", Params::main_bn254())
+        } else {
+            let params = Params::for_bn254_circuit(2816, 22, 8, 4608, 64, 192, 12, 11, 11, g_prod)
+                .map_err(|e| format!("medium 100-bit params failed: {e}"))?;
+            ("medium-arch-a-100bit", params)
+        };
         let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
         let action_pub = iw
             .derive_public(true, true)
@@ -1239,33 +1341,28 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             &action_pub,
             "Production 100-bit Architecture A Fr2 Pairing-Verifier E2E",
         );
-        let (rel, wit) =
+        let (mut rel, wit) =
             praxis_ironwood::build_arch_a_pairing_relation(&manifest, Some(&pairing_wit))?;
-        reports.push(run_prod_e2e_tier(
-            "medium-arch-a-100bit",
-            params,
-            rel,
-            wit,
-            keep_files,
-            json_out,
-        )?);
+        if tier == "padded-fr2" {
+            rel.n_vars = params.n_vars;
+        }
+        reports.push(run_prod_e2e_tier(name, params, rel, wit, options)?);
     }
 
     if tier == "main" || tier == "all" {
         let params = Params::main_bn254();
-        let (rel, wit, _cm) = compile_native_2chain_groth16_in_params_main()
+        let (rel, wit, _cm) = layout
+            .compile_native_2chain_in_params_main()
             .map_err(|e| format!("Params.main 2-chain compile failed: {e}"))?;
-        reports.push(run_prod_e2e_tier(
-            "params-main-bn254",
-            params,
-            rel,
-            wit,
-            keep_files,
-            json_out,
-        )?);
+        let name = match layout {
+            MillerLoopLayout::Forward => "params-main-bn254",
+            MillerLoopLayout::Reciprocal => "params-main-bn254-reciprocal",
+            MillerLoopLayout::CompactReciprocal => "params-main-bn254-compact-reciprocal",
+        };
+        reports.push(run_prod_e2e_tier(name, params, rel, wit, options)?);
     }
 
-    if json_out {
+    if options.json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
@@ -3757,6 +3854,7 @@ impl ConstraintSynthesizer<BlsFr> for Bls12_377DemoCircuit {
 }
 
 fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut layout = MillerLoopLayout::Forward;
     let mut out_path: Option<PathBuf> = None;
     let mut mode = PublicInputMode::Pinned;
     let mut seed: u64 = 2026;
@@ -3783,6 +3881,10 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --seed: {e}"))?;
             }
+            "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
+            "--compact-miller" => {
+                set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
+            }
             "--json" => json_out = true,
             other => return Err(format!("unknown option '{other}' for bw6-demo")),
         }
@@ -3791,6 +3893,11 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let mode_str = match mode {
         PublicInputMode::Pinned => "pinned",
         PublicInputMode::Dynamic => "dynamic",
+    };
+    let layout_name = match layout {
+        MillerLoopLayout::Forward => "forward",
+        MillerLoopLayout::Reciprocal => "reciprocal",
+        MillerLoopLayout::CompactReciprocal => "compact-reciprocal",
     };
 
     // (a) Construct and prove a real ark_groth16::Proof<Bls12_377> (L = 1 public input)
@@ -3816,33 +3923,32 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
 
     // (b) Compile native Relation<Bw6Fr> (0 CRT overhead)
     let t_compile = Instant::now();
-    let groth16_params = bls12_377_groth16_params(pub_inputs.len(), mode)
-        .map_err(|e| format!("bls12_377_groth16_params failed: {e}"))?;
-    let (rel, wit, metrics) = compile_bls12_377_groth16_verifier_with_mode(
-        &proof,
-        &vk,
-        &pub_inputs,
-        mode,
-        Some(&groth16_params),
-    )
-    .map_err(|e| format!("compile_bls12_377_groth16_verifier_with_mode failed: {e}"))?;
+    let groth16_params = layout
+        .bls12_377_params(pub_inputs.len(), mode)
+        .map_err(|e| format!("BLS12-377 verifier parameter selection failed: {e}"))?;
+    let (rel, wit, metrics) = layout
+        .compile_bls12_377(&proof, &vk, &pub_inputs, mode, Some(&groth16_params))
+        .map_err(|e| format!("BLS12-377 verifier compilation failed: {e}"))?;
     rel.check_in_shape(&groth16_params)
         .map_err(|e| format!("compiled relation failed check_in_shape: {e}"))?;
     if !rel.is_witness(&wit) {
         return Err("compiled BW6-761 Groth16 verifier rejected honest witness".into());
     }
     let dt_compile = t_compile.elapsed();
+    let full_wire_bytes_v4 = praxis_core::wire_byte_len_bw6_761_compact(&groth16_params, &rel)
+        .map_err(|e| format!("ZCPX v4 size failed: {e}"))?;
 
     // (c) Strict witness assignment (NEVER *_unchecked) + negative tamper checks
-    let assigned_wit = assign_bls12_377_groth16_witness_for_vk(
-        &vk,
-        &pub_inputs,
-        &proof,
-        &pub_inputs,
-        mode,
-        Some(&groth16_params),
-    )
-    .map_err(|e| format!("strict witness assignment failed: {e}"))?;
+    let assigned_wit = layout
+        .assign_bls12_377_witness(
+            &vk,
+            &pub_inputs,
+            &proof,
+            &pub_inputs,
+            mode,
+            Some(&groth16_params),
+        )
+        .map_err(|e| format!("strict witness assignment failed: {e}"))?;
     if !rel.is_witness(&assigned_wit) {
         return Err("strictly assigned witness rejected by compiled relation".into());
     }
@@ -3855,15 +3961,16 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
 
     let mut tampered_proof = proof.clone();
     tampered_proof.a = (tampered_proof.a.into_group() + BlsG1Affine::generator()).into_affine();
-    if assign_bls12_377_groth16_witness_for_vk(
-        &vk,
-        &pub_inputs,
-        &tampered_proof,
-        &pub_inputs,
-        mode,
-        Some(&groth16_params),
-    )
-    .is_ok()
+    if layout
+        .assign_bls12_377_witness(
+            &vk,
+            &pub_inputs,
+            &tampered_proof,
+            &pub_inputs,
+            mode,
+            Some(&groth16_params),
+        )
+        .is_ok()
     {
         return Err("strict witness assignment failed to reject tampered proof.a".into());
     }
@@ -4017,6 +4124,8 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         let mut payload = serde_json::json!({
             "status": "pass",
             "mode": mode_str,
+            "inverse_miller": layout != MillerLoopLayout::Forward,
+            "miller_layout": layout_name,
             "seed": seed,
             "num_public_inputs": metrics.num_public_inputs,
             "crt_overhead": 0,
@@ -4026,6 +4135,7 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "max_products_per_gate": metrics.max_products_per_gate,
             "full_params_d_deg": groth16_params.d_deg,
             "full_params_wire_bytes_v2": full_wire_bytes_v2,
+            "full_params_wire_bytes_v4": full_wire_bytes_v4,
             "zcpx_version": WIRE_VERSION_V2,
             "curve_id": "bw6-761",
             "curve_id_byte": CurveId::Bw6761.as_u8(),
@@ -4053,15 +4163,24 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "  Mode                     : {mode_str} (L = {} public input)",
             metrics.num_public_inputs
         );
+        if layout != MillerLoopLayout::Forward {
+            println!("  Miller accumulator       : {layout_name}");
+        }
         println!("  BLS12-377 Groth16 verify : PASS ({dt_g16:.2?})");
         println!(
             "  Native Fr_BW6_761 compile: PASS (0 CRT overhead, {} vars, {} gates, max {} prod/gate, {dt_compile:.2?})",
             metrics.num_vars, metrics.num_gates, metrics.max_products_per_gate
         );
-        println!("  Strict witness assign    : PASS (assign_bls12_377_groth16_witness_for_vk)");
+        let assign_method = match layout {
+            MillerLoopLayout::Forward => "assign_bls12_377_groth16_witness_for_vk",
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                "MillerLoopLayout::assign_bls12_377_witness"
+            }
+        };
+        println!("  Strict witness assign    : PASS ({assign_method})");
         println!(
-            "  Full-circuit params      : d_deg = {}, wire_byte_len_v2 = {} bytes",
-            groth16_params.d_deg, full_wire_bytes_v2
+            "  Full-circuit params      : d_deg = {}, wire_byte_len_v2 = {} bytes, ZCPX v4 = {} bytes",
+            groth16_params.d_deg, full_wire_bytes_v2, full_wire_bytes_v4
         );
         println!(
             "  ZCPX v2 streaming WE     : PASS (compact 3-gate relation, G1=96B, G2=96B, GT=576B, CurveId=Bw6761, {expected_compact_len} bytes, enc {dt_enc:.2?}, dec {dt_dec:.2?})"
@@ -4148,9 +4267,7 @@ fn main() -> ExitCode {
                 .and_then(|()| cmd_ironwood_verify()),
             "groth16-compile" => ensure_no_extra_args("groth16-compile", &mut args)
                 .and_then(|()| cmd_groth16_compile()),
-            "groth16-fused" => {
-                ensure_no_extra_args("groth16-fused", &mut args).and_then(|()| cmd_groth16_fused())
-            }
+            "groth16-fused" => cmd_groth16_fused(&mut args),
             "pallas-groth16" => ensure_no_extra_args("pallas-groth16", &mut args)
                 .and_then(|()| cmd_pallas_groth16()),
             "arch-a-demo" => {

@@ -31,21 +31,19 @@ impl SearchSample {
 
     /// `rInt w = centeredZ (widths P) w`, length `N + 1`.
     pub fn r_int(&self, params: &Params) -> Vec<i128> {
+        self.r_int_iter(params).collect()
+    }
+
+    pub(crate) fn r_int_iter(&self, params: &Params) -> impl Iterator<Item = i128> {
         debug_assert_eq!(self.w.len(), params.n_vars);
-        let center_a = Self::center_a(params);
-        let sum_tail: i128 = self.w.iter().map(|&wi| 2i128 + wi as i128).sum();
-        let r0 = center_a + (2i128 + self.w0 as i128) - (sum_tail / 2);
-        let mut out = Vec::with_capacity(params.n_vars + 1);
-        out.push(r0);
-        for &wi in &self.w {
-            out.push(2i128 + wi as i128);
-        }
-        out
+        let tail = self.w.iter().map(|&wi| 2 + i128::from(wi));
+        let r0 = Self::center_a(params) + 2 + i128::from(self.w0) - tail.clone().sum::<i128>() / 2;
+        std::iter::once(r0).chain(tail)
     }
 
     /// `rField w = centeredF w`, length `N + 1` in prime field `F`.
     pub fn r_field<F: PrimeField>(&self, params: &Params) -> Vec<F> {
-        self.r_int(params).into_iter().map(i128_to_field).collect()
+        self.r_int_iter(params).map(i128_to_field).collect()
     }
 }
 
