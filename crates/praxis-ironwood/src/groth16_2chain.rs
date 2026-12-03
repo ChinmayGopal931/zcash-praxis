@@ -39,7 +39,7 @@ use ark_ec::{
     AffineRepr, CurveGroup,
     pairing::{MillerLoopOutput, Pairing, PairingOutput},
 };
-use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, BigInteger, Field, MontFp, One, PrimeField, Zero};
 use ark_groth16::{Proof, VerifyingKey};
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
@@ -185,6 +185,18 @@ pub struct TwoChainGroth16Metrics {
 // ---------------------------------------------------------------------------
 // Preserved native-Fr algebraic benchmark in Params::main_bn254()
 // ---------------------------------------------------------------------------
+
+const NATIVE_FR6_CURVE_B: Fr = MontFp!("22");
+
+// Public M pinned by the original Fr6 fixture, in Fr6::to_coords order.
+const NATIVE_FR6_TERMINAL: [Fr; 6] = [
+    MontFp!("7924709831219145843760691075401010527844963257974096610325995856733435153577"),
+    MontFp!("3623804385932677290574852455943977034548703014139474428799107503916272034096"),
+    MontFp!("382636755780016160799842430635930562574295890439406527399700163367938254068"),
+    MontFp!("5779512254850662704927874122258593785899884317861953086372576925612626006533"),
+    MontFp!("20760370670252086021563992220808685770794706286411627005624215442978232949489"),
+    MontFp!("4458403323409071179414788773462295125564958026273213855720897785967718663989"),
+];
 
 #[derive(Clone, Debug)]
 struct NativeSymFr {
@@ -423,13 +435,17 @@ impl NativeSymFr6 {
             .inv()
             .ok_or_else(|| PraxisError::InvalidWitness("noninvertible Fr6 Miller line".into()))?;
         let next = Self::alloc(b, h.val.mul_el(h.val).mul_el(inv));
+        Self::enforce_square_div_line(b, &next, h, line);
+        Ok(next)
+    }
+
+    fn enforce_square_div_line(b: &mut BooleanRelationBuilder, next: &Self, h: &Self, line: &Self) {
         let zero = NativeSymFr::from_const(Fr::zero());
         for i in 0..6 {
             let minus_square = h.products(h, i).map(|(coeff, a, b)| (-coeff, a, b));
             let equality: Vec<_> = next.products(line, i).chain(minus_square).collect();
             native_enforce_bilinear(b, &equality, &zero, false, Fr::zero());
         }
-        Ok(next)
     }
 }
 
@@ -470,7 +486,6 @@ fn compile_native_2chain(
         Fr::zero(),
     )
     .unwrap();
-    let b_g1 = ay.val.square() - ax.val.square() * ax.val;
     native_enforce_bilinear(
         &mut b,
         &[
@@ -479,7 +494,7 @@ fn compile_native_2chain(
         ],
         &zero,
         false,
-        b_g1,
+        NATIVE_FR6_CURVE_B,
     );
 
     let c_val = Fr6::new(
@@ -494,15 +509,23 @@ fn compile_native_2chain(
 
     let miller_steps = 64usize;
     let naf_ones: [usize; 10] = [2, 9, 15, 22, 28, 35, 41, 48, 55, 61];
-    let (mut accumulator, addition) = match layout {
-        MillerLoopLayout::Forward => (c_inv_var.clone(), &c_inv_var),
-        MillerLoopLayout::Reciprocal => (c_var.clone(), &c_var),
+    let addition = match layout {
+        MillerLoopLayout::Forward => &c_inv_var,
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => &c_var,
     };
+    let mut accumulator = addition.clone();
+    let terminal = NativeSymFr6::from_const(Fr6::from_coords(NATIVE_FR6_TERMINAL));
 
-    let mut tx = NativeSymFr::alloc(&mut b, Fr::from(31u64));
-    let mut ty = NativeSymFr::alloc(&mut b, Fr::from(37u64));
+    // A_y² − A_x³ = 22 and 22 is a nonsquare, so a = A_x is invertible.
+    // (X, Y, L) = (a² x, a³ y, a λ) preserves doubling and makes the line term −L.
+    let compact = layout == MillerLoopLayout::CompactReciprocal;
+    let scale = if compact { ax.val } else { Fr::one() };
+    let scale2 = scale.square();
+    let mut tx = NativeSymFr::alloc(&mut b, Fr::from(31u64) * scale2);
+    let mut ty = NativeSymFr::alloc(&mut b, Fr::from(37u64) * scale2 * scale);
 
     for step in 0..miller_steps {
+        let last_compact_step = compact && step + 1 == miller_steps;
         let lam_val = (Fr::from(3u64) * tx.val.square()) * (ty.val.double()).inverse().unwrap();
         let lam = NativeSymFr::alloc(&mut b, lam_val);
         native_enforce_bilinear(
@@ -515,36 +538,42 @@ fn compile_native_2chain(
             false,
             Fr::zero(),
         );
-        let neg_2tx = tx.scale(-Fr::from(2u64));
-        let x3 = native_enforce_bilinear(
-            &mut b,
-            &[(Fr::one(), lam.clone(), lam.clone())],
-            &neg_2tx,
-            true,
-            Fr::zero(),
-        )
-        .unwrap();
-        let dx = tx.sub(&x3);
-        let neg_ty = ty.scale(-Fr::one());
-        let y3 = native_enforce_bilinear(
-            &mut b,
-            &[(Fr::one(), lam.clone(), dx)],
-            &neg_ty,
-            true,
-            Fr::zero(),
-        )
-        .unwrap();
-        tx = x3;
-        ty = y3;
+        if !last_compact_step {
+            let neg_2tx = tx.scale(-Fr::from(2u64));
+            let x3 = native_enforce_bilinear(
+                &mut b,
+                &[(Fr::one(), lam.clone(), lam.clone())],
+                &neg_2tx,
+                true,
+                Fr::zero(),
+            )
+            .unwrap();
+            let dx = tx.sub(&x3);
+            let neg_ty = ty.scale(-Fr::one());
+            let y3 = native_enforce_bilinear(
+                &mut b,
+                &[(Fr::one(), lam.clone(), dx)],
+                &neg_ty,
+                true,
+                Fr::zero(),
+            )
+            .unwrap();
+            tx = x3;
+            ty = y3;
+        }
 
-        let neg_lam_ax = native_enforce_bilinear(
-            &mut b,
-            &[(-Fr::one(), lam, ax.clone())],
-            &zero,
-            true,
-            Fr::zero(),
-        )
-        .unwrap();
+        let neg_lam_ax = if compact {
+            lam.scale(-Fr::one())
+        } else {
+            native_enforce_bilinear(
+                &mut b,
+                &[(-Fr::one(), lam, ax.clone())],
+                &zero,
+                true,
+                Fr::zero(),
+            )
+            .unwrap()
+        };
         let d_const = Fr::from((step as u64) + 101);
         let line_val = Fr6::from_coords([
             ay.val,
@@ -566,12 +595,18 @@ fn compile_native_2chain(
             val: line_val,
         };
 
+        if last_compact_step {
+            // The last digit is a doubling. Substitute its public result into M · line = h².
+            assert!(!naf_ones.contains(&step));
+            NativeSymFr6::enforce_square_div_line(&mut b, &terminal, &accumulator, &line_var);
+            break;
+        }
         accumulator = match layout {
             MillerLoopLayout::Forward => {
                 let square = NativeSymFr6::mul(&mut b, &accumulator, &accumulator);
                 NativeSymFr6::mul(&mut b, &square, &line_var)
             }
-            MillerLoopLayout::Reciprocal => {
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
                 NativeSymFr6::square_div_line(&mut b, &accumulator, &line_var)?
             }
         };
@@ -580,26 +615,18 @@ fn compile_native_2chain(
         }
     }
 
-    // The fixture pins the final product to a public constant. In the forward
-    // layout it checks f * M = 1. In reciprocal coordinates the check is h = M.
     match layout {
         MillerLoopLayout::Forward => {
-            let m = NativeSymFr6::from_const(
-                accumulator
-                    .val
-                    .inv()
-                    .expect("final Miller value invertible"),
-            );
-            NativeSymFr6::enforce_mul_eq_const(&mut b, &accumulator, &m, Fr6::ONE);
+            NativeSymFr6::enforce_mul_eq_const(&mut b, &accumulator, &terminal, Fr6::ONE);
         }
         MillerLoopLayout::Reciprocal => {
-            let m = accumulator.val.to_coords();
-            for (coord, value) in accumulator.c.iter().zip(m) {
+            for (coord, value) in accumulator.c.iter().zip(&terminal.c) {
                 let mut gate = Gate::empty();
-                gate.linear = coord.sub(&NativeSymFr::from_const(value)).form;
+                gate.linear = coord.sub(value).form;
                 b.push_gate(gate);
             }
         }
+        MillerLoopLayout::CompactReciprocal => {}
     }
 
     let num_vars = b.num_vars();
@@ -2681,15 +2708,63 @@ mod tests {
             .unwrap();
         assert!(rel.is_witness(&wit));
         assert!(metrics.fits_params_main);
-        assert!(metrics.num_vars <= 182_118);
-        assert!(
-            praxis_core::wire_byte_len_bn254_compact(&p, &rel).unwrap()
-                < praxis_core::wire_byte_len(&p) / 2
+        assert_eq!((metrics.num_vars, metrics.num_gates), (182_118, 714));
+        assert_eq!(
+            praxis_core::wire_byte_len_bn254_compact(&p, &rel).unwrap(),
+            3_970_591_910
         );
+        let public_m = Fr6::from_coords(NATIVE_FR6_TERMINAL);
+        assert_eq!(terminal(&wit, metrics.num_vars), public_m);
         let (_, forward, original) = compile_native_2chain_groth16_in_params_main().unwrap();
         assert_eq!(
-            terminal(&wit, metrics.num_vars).mul_el(terminal(&forward, original.num_vars)),
+            public_m.mul_el(terminal(&forward, original.num_vars)),
             Fr6::ONE
+        );
+    }
+
+    #[test]
+    fn compact_fr6_uses_the_public_terminal_and_scaled_slope() {
+        fn set_ax(witness: &mut [Fr], x: Fr) {
+            let width = Fr::MODULUS_BIT_SIZE as usize;
+            // A_x, A_y and A_x² occupy the first three field coordinates.
+            for (start, value) in [(1, x), (1 + 2 * width, x.square())] {
+                let bits = value.into_bigint();
+                for (i, bit) in witness[start..start + width].iter_mut().enumerate() {
+                    *bit = Fr::from(bits.get_bit(i));
+                }
+            }
+        }
+
+        let params = Params::main_bn254();
+        let (rel, mut witness, metrics) = MillerLoopLayout::CompactReciprocal
+            .compile_native_2chain_in_params_main()
+            .unwrap();
+        assert!(metrics.fits_params_main);
+        assert_eq!((metrics.num_vars, metrics.num_gates), (163_830, 642));
+        assert_eq!(metrics.max_products_per_gate, 17);
+        assert_eq!(
+            praxis_core::wire_byte_len_bn254_compact(&params, &rel).unwrap(),
+            3_576_741_542
+        );
+        assert!(rel.is_witness(&witness));
+
+        // A different cube root of A_x³ keeps the same A_y and scaled Miller trace.
+        let omega = ((-Fr::from(3u64)).sqrt().unwrap() - Fr::one()) / Fr::from(2u64);
+        assert_ne!(omega, Fr::one());
+        assert_eq!(omega.square() * omega, Fr::one());
+        set_ax(&mut witness, Fr::from(3u64) * omega);
+        assert!(rel.is_witness(&witness));
+        assert!(NATIVE_FR6_CURVE_B.legendre().is_qnr());
+        set_ax(&mut witness, Fr::zero());
+        assert!(!rel.is_witness(&witness));
+
+        set_ax(&mut witness, Fr::from(3u64));
+        // The last witness coordinate is the slope. The six terminal gates must detect a change.
+        witness[metrics.num_vars] = Fr::one() - witness[metrics.num_vars];
+        assert!(
+            rel.gates[metrics.num_gates - 6..metrics.num_gates]
+                .iter()
+                .any(|gate| !gate.eval_residual(&witness).is_zero())
         );
     }
 

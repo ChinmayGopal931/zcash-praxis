@@ -3,7 +3,8 @@
 //! Exploits the 2-chain identity `Fq_BLS12_377 == Fr_BW6_761` for **zero CRT overhead**
 //! (one `FqVar` occupies 377 contiguous Boolean wires). Forward Miller gates use
 //! at most 12 products. Reciprocal Miller gates use at most 24 and omit one `Fq12`
-//! witness per doubling or addition. Both layouts use zero carries.
+//! witness per doubling or addition. The compact reciprocal layout also omits
+//! the terminal inverse. All layouts use zero carries.
 //! - **Full cryptographic soundness**:
 //!   - `x[0] == 1` & Booleanity (enforced natively by `Relation<Bw6Fr>::is_witness`).
 //!   - On-curve & non-identity checks for proof points `A, C ∈ E(Fq)` (`y^2 = x^3 + 1`) and
@@ -15,8 +16,8 @@
 //!     loop (`0` extra doublings/variables) with `dx_inv` guards on every `Fq2` addition.
 //!   - Unit-`c0` `034 × 034` sparse line pairing (`l_B'(A)` and linear `l_delta'(C)`).
 //!   - `w0`-free witness-assisted final exponentiation (`c * c_inv == 1`, `c_inv` fused into
-//!     the Miller loop with `M_const` at the LSB `1`-bit, `u = f_end * c^q`, `u * u_inv == 1`,
-//!     `(u^(q^2) * u).c1 == 0`).
+//!     the Miller loop with `M_const` at the LSB `1`-bit, `u = f_end * c^q`,
+//!     `(u^(q^2) * u).c1 == 0` with `u` a unit).
 //!   - `1`-gate `< r_BLS12_377` canonical range check on every public input `x_i`.
 //! - Supports both `PublicInputMode::Pinned` (pinned-statement WE, `~3,688` gates / `~1.39M` vars
 //!   for `L = 1`) and `PublicInputMode::Dynamic` (`w = 4` offset-point windowed MSM in `G1` +
@@ -223,14 +224,14 @@ impl MillerLoopLayout {
                 }
             }
         };
-        // One 12-coordinate Fq12 intermediate per doubling and addition is
-        // eliminated. Preserve the forward profile's spare capacity and keep wr | gates_max.
-        let removed = match self {
+        // Preserve the forward profile's spare capacity and keep wr | gates_max.
+        let miller_updates = BLS12_377_MILLER_STEPS + BLS12_377_ATE_X.count_ones() as usize - 1;
+        let removed_fq12 = match self {
             Self::Forward => 0,
-            Self::Reciprocal => {
-                12 * (BLS12_377_MILLER_STEPS + BLS12_377_ATE_X.count_ones() as usize - 1)
-            }
+            Self::Reciprocal => miller_updates,
+            Self::CompactReciprocal => miller_updates + 1,
         };
+        let removed = 12 * removed_fq12;
         Params::for_bw6_761_circuit(
             n_vars - FQ_BITS * removed,
             (gates_max - removed).next_multiple_of(11),
@@ -2090,7 +2091,7 @@ fn synthesize_bls12_377_groth16(
     // retaining this order preserves the witness for existing ciphertexts.
     let mut accumulator = match layout {
         MillerLoopLayout::Forward => c_inv_sym_fq12.square(&mut b),
-        MillerLoopLayout::Reciprocal => c_sym_fq12.clone(),
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => c_sym_fq12.clone(),
     };
 
     // 6. Optimal Ate Miller loop (63 doublings, 6 additions) with c_inv fused & G2 [X]B == psi(B).
@@ -2132,7 +2133,7 @@ fn synthesize_bls12_377_groth16(
         accumulator = match layout {
             MillerLoopLayout::Forward if step_idx == 0 => accumulator.mul(&mut b, &l_pair),
             MillerLoopLayout::Forward => accumulator.square(&mut b).mul(&mut b, &l_pair),
-            MillerLoopLayout::Reciprocal => {
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
                 MillerProduct::Square(&accumulator).div_by_line(&mut b, &l_pair, strict)?
             }
         };
@@ -2178,7 +2179,7 @@ fn synthesize_bls12_377_groth16(
                     let prod = l_pair_add.mul(&mut b, &factor);
                     accumulator.mul(&mut b, &prod)
                 }
-                MillerLoopLayout::Reciprocal => {
+                MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
                     // f' = f * line * c_inv (* M_const at the last bit).
                     // Therefore h' * line (* M_const) = h * c.
                     if is_last_step {
@@ -2200,31 +2201,38 @@ fn synthesize_bls12_377_groth16(
     SymFq2::enforce_eq_zero(&mut b, &t_b.x.sub(&psi_b_x));
     SymFq2::enforce_eq_zero(&mut b, &t_b.y.sub(&psi_b_y));
 
-    // 8. Final exponentiation: u = f_end * c^q, u * u_inv == 1, (u^(q^2) * u).c1 == 0.
-    // The reciprocal loop produces u_inv, so its inverse supplies u to the final check.
+    // 8. Final exponentiation: u = f_end * c^q, (u^(q^2) * u).c1 == 0.
     let final_factor = match layout {
         MillerLoopLayout::Forward => &c_sym_fq12,
-        MillerLoopLayout::Reciprocal => &c_inv_sym_fq12,
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => &c_inv_sym_fq12,
     };
     let final_product = accumulator.mul(&mut b, &final_factor.frobenius(1));
-    let inverse_val = match final_product.value().inverse() {
-        Some(inv) => inv,
-        None => {
-            if strict {
-                return Err(PraxisError::InvalidWitness(
-                    "final-exp witness u is not invertible".into(),
-                ));
+    let checked = match layout {
+        MillerLoopLayout::CompactReciprocal => {
+            // c*c_inv = 1 and out*line = a*b keep every reciprocal accumulator a unit.
+            // For v = u^-1, Frob²(v)*v is in Fq6× exactly when its inverse is.
+            final_product
+        }
+        MillerLoopLayout::Forward | MillerLoopLayout::Reciprocal => {
+            let inverse_val = match final_product.value().inverse() {
+                Some(inv) => inv,
+                None if strict => {
+                    return Err(PraxisError::InvalidWitness(
+                        "final-exp witness u is not invertible".into(),
+                    ));
+                }
+                None => Fq12::one(),
+            };
+            let inverse_product = SymFq12::alloc(&mut b, inverse_val);
+            final_product.enforce_mul_eq_one(&mut b, &inverse_product);
+            if layout == MillerLoopLayout::Forward {
+                final_product
+            } else {
+                inverse_product
             }
-            Fq12::one()
         }
     };
-    let inverse_product = SymFq12::alloc(&mut b, inverse_val);
-    final_product.enforce_mul_eq_one(&mut b, &inverse_product);
-    let u_sym = match layout {
-        MillerLoopLayout::Forward => &final_product,
-        MillerLoopLayout::Reciprocal => &inverse_product,
-    };
-    u_sym.frobenius(2).enforce_mul_c1_zero(&mut b, u_sym);
+    checked.frobenius(2).enforce_mul_c1_zero(&mut b, &checked);
 
     let max_products_per_gate = b.gates().iter().map(Gate::products).max().unwrap_or(0);
     let metrics = Bls12_377Groth16Metrics {
@@ -2557,44 +2565,60 @@ mod tests {
 
     #[test]
     fn reciprocal_miller_circuit_rejects_an_invalid_pairing_without_host_verification() {
-        let g1 = |n: u64| (G1Affine::generator() * BlsFr::from(n)).into_affine();
-        let g2 = |n: u64| (G2Affine::generator() * BlsFr::from(n)).into_affine();
-        let vk = VerifyingKey {
-            alpha_g1: g1(3),
-            beta_g2: g2(5),
-            gamma_g2: g2(5),
-            delta_g2: g2(7),
-            gamma_abc_g1: vec![g1(13)],
+        use ark_relations::{
+            lc,
+            r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError},
         };
-        // 93*5 = 3*5 + 13*5 + 55*7. Changing A to 94 breaks only the pairing.
-        let mut proof = Proof {
-            a: g1(93),
-            b: g2(5),
-            c: g1(55),
-        };
-        let pvk = prepare_verifying_key(&vk);
-        assert!(Groth16::<Bls12_377>::verify_proof(&pvk, &proof, &[]).unwrap());
-        proof.a = g1(94);
-        assert!(!Groth16::<Bls12_377>::verify_proof(&pvk, &proof, &[]).unwrap());
 
-        let (builder, _) = synthesize_bls12_377_groth16(
-            &vk,
-            &[],
-            &proof,
-            &[],
-            PublicInputMode::Pinned,
-            MillerLoopLayout::Reciprocal,
-            false,
-        )
-        .unwrap();
-        let (relation, witness) = builder.build_unpadded();
-        assert!(!relation.is_witness(&witness));
-        let final_checks = &relation.gates[relation.gates.len() - 6..];
-        assert!(
-            final_checks
-                .iter()
-                .any(|gate| !gate.eval_residual(&witness).is_zero())
-        );
+        #[derive(Clone, Copy)]
+        struct Square(BlsFr);
+        impl ConstraintSynthesizer<BlsFr> for Square {
+            fn generate_constraints(
+                self,
+                cs: ConstraintSystemRef<BlsFr>,
+            ) -> std::result::Result<(), SynthesisError> {
+                let a = cs.new_witness_variable(|| Ok(self.0))?;
+                let out = cs.new_input_variable(|| Ok(self.0.square()))?;
+                cs.enforce_constraint(lc!() + a, lc!() + a, lc!() + out)
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xb153_7704);
+        let circuit = Square(BlsFr::from(3u64));
+        let pk = Groth16::<Bls12_377>::generate_random_parameters_with_reduction(circuit, &mut rng)
+            .unwrap();
+        let proof =
+            Groth16::<Bls12_377>::create_random_proof_with_reduction(circuit, &pk, &mut rng)
+                .unwrap();
+        let pvk = prepare_verifying_key(&pk.vk);
+        let input = circuit.0.square();
+        let wrong = [input + BlsFr::one()];
+        assert!(Groth16::<Bls12_377>::verify_proof(&pvk, &proof, &[input]).unwrap());
+        assert!(!Groth16::<Bls12_377>::verify_proof(&pvk, &proof, &wrong).unwrap());
+        for (layout, mode) in [
+            (MillerLoopLayout::Reciprocal, PublicInputMode::Pinned),
+            (MillerLoopLayout::CompactReciprocal, PublicInputMode::Pinned),
+            (
+                MillerLoopLayout::CompactReciprocal,
+                PublicInputMode::Dynamic,
+            ),
+        ] {
+            let (builder, _) =
+                synthesize_bls12_377_groth16(&pk.vk, &wrong, &proof, &wrong, mode, layout, false)
+                    .unwrap();
+            let (relation, witness) = builder.build_unpadded();
+            let (earlier, final_checks) = relation.gates.split_at(relation.gates.len() - 6);
+            assert!(
+                earlier
+                    .iter()
+                    .all(|gate| gate.eval_residual(&witness).is_zero())
+            );
+            assert!(
+                final_checks
+                    .iter()
+                    .any(|gate| !gate.eval_residual(&witness).is_zero())
+            );
+        }
     }
 
     #[test]

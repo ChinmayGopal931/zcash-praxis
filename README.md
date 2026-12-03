@@ -169,28 +169,29 @@ Measured **end-to-end on disk** on an Apple M1 Max laptop (10 CPU cores + 32-cor
 
 #### Compact ciphertexts
 
-The main benchmark's 391,693-variable parameter set assigns 21,536 ciphertext bytes to each witness column. Its native Fr6 fixture uses 279,654 variables in the forward layout. A reciprocal Miller accumulator reduces this to 182,118 variables and 714 gates. It stores `h = 1/f` and checks `h_next × line = h²` in a single quadratic relation per field coordinate. The same change also applies to the genuine BN254 and BLS12-377 Groth16 verifiers.
+The main benchmark's 391,693-variable parameter set assigns 21,536 ciphertext bytes to each witness column. Its native Fr6 fixture uses 279,654 variables. The reciprocal layout brings this to 182,118 by checking a square and a line multiplication together. The compact reciprocal layout reuses the slope in each of the 64 rounds and checks the public result directly in the last round. This removes another 18,288 variables and leaves 163,830 variables across 642 gates.
 
 | Circuit and encoding | Original bytes | Compact bytes | How checked |
 | --- | ---: | ---: | --- |
 | Main Fr6 benchmark, original circuit, BN254 v3 | 8,483,999,110 | 6,071,127,206 | Converted on disk, whole-file digest matched direct v3 encryption |
 | Main Fr6 benchmark, reciprocal circuit, BN254 v3 | 8,483,999,110 | 3,970,591,910 | Written to disk and decrypted |
+| Main Fr6 benchmark, compact reciprocal circuit, BN254 v3 | 8,483,999,110 | 3,576,741,542 | Written to disk and decrypted |
 | Fr2 fixture padded to the same full main parameters, BN254 v3 | 8,483,999,110 | 108,670,246 | Written to disk and decrypted |
 | Genuine BN254 Groth16 verifier, reciprocal circuit at `Params::for_bn254_in_bn254()`, v3 | 64,041,553,830 | 50,736,720,710 | Exact wire length for the compiled circuit |
-| Genuine BLS12-377 Groth16 verifier, one pinned input, circuit-sized BW6-761 v2 | 73,318,744,807 | 56,983,104,295 | Exact wire length for the compiled circuit |
-| Same BLS12-377 verifier, one dynamic input | 97,188,584,071 | 80,852,943,463 | Exact wire length for the compiled circuit |
+| Genuine BLS12-377 Groth16 verifier, compact reciprocal circuit, one pinned input, circuit-sized BW6-761 v2 | 73,318,744,807 | 56,746,356,871 | Exact wire length for the compiled circuit |
+| Same BLS12-377 verifier, one dynamic input | 97,188,584,071 | 80,616,196,135 | Exact wire length for the compiled circuit |
 
-The reciprocal Fr6 and padded Fr2 runs recovered the original 32-byte message. On an Apple M1 Pro the reciprocal Fr6 run took 201 s to encrypt and 564 s to decrypt. Converting the original Fr6 file took 14.9 s on the local SSD, including the destination sync. Its BLAKE3 digest matched direct v3 encryption with the same coins and seed. The Fr6 fixture exercises synthetic Miller-loop arithmetic. The Groth16 rows use real proofs and exact serialization counts. The BW6-761 rows use smaller circuit capacities and derived search bounds with the original curve, Kummer grid and Module-SIS ring. Security estimates for the resized BW6-761 profiles need independent review.
+Both reciprocal Fr6 layouts and the padded Fr2 fixture recovered the original 32-byte message. The 3.97 GB Fr6 run took 201 s to encrypt and 564 s to decrypt on an Apple M1 Pro. Converting the original Fr6 file took 14.9 s on the local SSD, including the destination sync. Its BLAKE3 digest matched direct v3 encryption with the same coins and seed. The Fr6 fixture exercises synthetic Miller-loop arithmetic. The Groth16 rows use real proofs and exact serialization counts. The BW6-761 rows use smaller circuit capacities and derived search bounds with the original curve, Kummer grid and Module-SIS ring. Security estimates for the resized BW6-761 profiles need independent review.
 
 The v3 writer chooses the layout entirely from the public relation. With the same encryption coins, its body is the corresponding v1 body with unused suffixes removed from L1, L2, GY, R1 and R2. A ciphertext distinguisher for this projection would also distinguish the original ciphertexts. A relation using its last available column has the full v1 length. The v3 reader checks the entire witness and sets unused trailing bits to zero before computing the QAP and decryption scalars. The format applies to raw ciphertexts. Bundles with proofs or hashes over serialized v1 bytes require their own format support.
 
-Use `wire_byte_len_bn254_compact` to calculate a size from the public relation. Use `encrypt_streaming_bn254_compact` and `decrypt_streaming_bn254_compact` for fresh streams. `transcode_bn254_v1_to_compact` converts an existing raw v1 stream given its original public relation. The reciprocal compiler changes the relation and witness layout, so its additional savings require fresh encryption.
+Use `wire_byte_len_bn254_compact` to calculate a size from the public relation. Use `encrypt_streaming_bn254_compact` and `decrypt_streaming_bn254_compact` for fresh streams. `transcode_bn254_v1_to_compact` converts an existing raw v1 stream given its original public relation. Circuit changes require fresh encryption with the matching witness layout. Use `--inverse-miller` for the original reciprocal layout or `--compact-miller` for the smaller one. On BLS12-377, the smaller layout checks the final subfield condition directly on the reciprocal value, saving 4,524 witness bits.
 
 ```sh
-cargo run --release --bin zcash-praxis -- prod-e2e --tier main --compact --inverse-miller --json
+cargo run --release --bin zcash-praxis -- prod-e2e --tier main --compact --compact-miller --json
 cargo run --release --bin zcash-praxis -- prod-e2e --tier padded-fr2 --compact --json
 cargo run --release --bin zcash-praxis -- groth16-fused --inverse-miller
-cargo run --release --bin zcash-praxis -- bw6-demo --mode pinned --inverse-miller --json
+cargo run --release --bin zcash-praxis -- bw6-demo --mode pinned --compact-miller --json
 ```
 
 Setup checks gate cosets by comparing their `U`-th powers. During encryption, QAP evaluation batch-inverts only the denominators for columns and used gate entries. On the reciprocal Fr6 fixture, peak additional heap allocation fell from 413 MB to 42 MB during row construction and from 272 MB to 38 MB during evaluation. The complete precomputed QAP and all evaluations matched the original digests.

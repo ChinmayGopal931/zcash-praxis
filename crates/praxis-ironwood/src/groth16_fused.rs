@@ -3228,7 +3228,7 @@ fn compile_fused_groth16_core(
     let mut t_sym = b_sym.clone();
     let mut accumulator = match layout {
         MillerLoopLayout::Forward => c_inv_fq12.clone(),
-        MillerLoopLayout::Reciprocal => c_fq12.clone(),
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => c_fq12.clone(),
     };
 
     for (&digit4, d_step) in naf4.iter().rev().skip(1).zip(delta_w4.steps.iter()) {
@@ -3275,7 +3275,9 @@ fn compile_fused_groth16_core(
                 let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
                 accumulator = match layout {
                     MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &doubled, &l_add_fc),
-                    MillerLoopLayout::Reciprocal => SymFq12::quotient(&mut b, &doubled, &l_add_fc)?,
+                    MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                        SymFq12::quotient(&mut b, &doubled, &l_add_fc)?
+                    }
                 };
             }
         }
@@ -3293,7 +3295,9 @@ fn compile_fused_groth16_core(
     // This step consumes h = 1/f and returns to the usual forward coordinates.
     let f_1 = match layout {
         MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &accumulator, &l_pair1),
-        MillerLoopLayout::Reciprocal => SymFq12::quotient(&mut b, &l_pair1, &accumulator)?,
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+            SymFq12::quotient(&mut b, &l_pair1, &accumulator)?
+        }
     };
 
     let l_b2 = fused_g2_add_with_target_and_eval_at_g1(&mut b, &t_f1, &q2_sym, &neg_q3_sym, &a_sym);

@@ -33,10 +33,10 @@ use praxis_core::{
 use praxis_ironwood::{
     ArchAPairingWitness, BooleanRelationBuilder, BuyerPaymentProof, Bw6Fr, FQ_BITS, FinalityMode,
     FinalizedBlockSnapshot, Fr2, FullIronwoodActionWitness, FullIronwoodActionWitnessJson,
-    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, PUBLIC_INPUT_BITS,
-    PayToDecryptReceipt, PayToDecryptReceiptJson, PublicInputMode, SecurityProfile, TflProbe,
-    UnlockAuthorization, ZcashRpcClient, ZcashRpcConfig, ZcashRpcOrchardBundle,
-    bls12_377_groth16_params, bls12_377_groth16_params_compact_for_we_test,
+    IronwoodActionPublic, IronwoodActionPublicJson, MerchantListingSecret, MillerLoopLayout,
+    PUBLIC_INPUT_BITS, PayToDecryptReceipt, PayToDecryptReceiptJson, PublicInputMode,
+    SecurityProfile, TflProbe, UnlockAuthorization, ZcashRpcClient, ZcashRpcConfig,
+    ZcashRpcOrchardBundle, bls12_377_groth16_params, bls12_377_groth16_params_compact_for_we_test,
     canonical_le_hex_to_bytes, claim_atomic_swap, claim_secure_swap,
     compile_full_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier,
     compile_native_2chain_groth16_in_params_main, compute_pay_auth_digest,
@@ -78,19 +78,22 @@ CORE COMMANDS:
     ironwood-verify          Verify a complete Zcash Ironwood (NU6.3) ActionSpec witness
     groth16-compile          Prove an Ironwood Action in BN254 Groth16 and compile the full
                              optimal Ate pairing verifier into a Praxis Boolean Relation
-    groth16-fused [--inverse-miller]
+    groth16-fused [--inverse-miller|--compact-miller]
                              Prove trustless in-circuit Pay-to-Decrypt & post-finality Swap
                              in BN254 Groth16 (depth-32 Poseidon Merkle + block finality),
-                             and benchmark unfused vs. 3x88-bit fused vs. Params.main 2-chain
+                             and benchmark unfused vs. 3x88-bit fused vs. Params.main 2-chain.
+                             Both flags use the reciprocal circuit for genuine BN254 proofs.
+                             --compact-miller also reduces the synthetic native Fr6 circuit.
     pallas-groth16           Prove authentic Zcash Ironwood Pallas P128Pow5T3 Poseidon &
                              Sinsemilla doubleAndAdd INSIDE BN254 Groth16 (non-native Fp),
                              verify Zcash RPC JSON roundtrip, and compile to Praxis Relation
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
-    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact] [--inverse-miller] [--keep-files] [--json]
+    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact] [--inverse-miller|--compact-miller] [--keep-files] [--json]
                              Run streaming WE end-to-end. --compact omits public padding in ZCPX v3.
-                             --inverse-miller selects the reciprocal Fr6 layout in the main benchmark.
+                             --compact-miller uses fewer witness variables in the main benchmark.
+                             --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
@@ -102,7 +105,7 @@ CORE COMMANDS:
     zkpoce-demo [--rounds <K>] [--json]
                              Run single-ciphertext zk-PoCE (ZVP2, k=1) vs Cut-and-Choose (ZVWE)
                              benchmark (~20x smaller wire size) & 4 live adversarial cheat checks
-    bw6-demo [--out <FILE.zcpx>] [--mode <pinned|dynamic>] [--inverse-miller] [--seed <U64>] [--json]
+    bw6-demo [--out <FILE.zcpx>] [--mode <pinned|dynamic>] [--inverse-miller|--compact-miller] [--seed <U64>] [--json]
                              Prove real BLS12-377 Groth16, compile zero-CRT native Fr_BW6_761
                              Relation, strictly assign witness, & run ZCPX v2 streaming WE roundtrip
     groth16-bls12-377        Alias for bw6-demo
@@ -272,6 +275,17 @@ fn validate_witness_json_hex(
 
 fn req_opt(val: Option<String>, flag: &str) -> Result<String, String> {
     val.ok_or_else(|| format!("missing required option {flag}"))
+}
+
+fn set_miller_layout(
+    current: &mut MillerLoopLayout,
+    selected: MillerLoopLayout,
+) -> Result<(), String> {
+    if *current != MillerLoopLayout::Forward && *current != selected {
+        return Err("choose one of --inverse-miller and --compact-miller".into());
+    }
+    *current = selected;
+    Ok(())
 }
 
 fn ensure_no_extra_args(cmd: &str, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
@@ -639,11 +653,13 @@ fn cmd_groth16_compile() -> Result<(), String> {
 }
 
 fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
-    use praxis_ironwood::MillerLoopLayout;
     let mut layout = MillerLoopLayout::Forward;
     for arg in args {
         match arg.as_str() {
-            "--inverse-miller" => layout = MillerLoopLayout::Reciprocal,
+            "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
+            "--compact-miller" => {
+                set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
+            }
             _ => return Err(format!("unknown option '{arg}' for groth16-fused")),
         }
     }
@@ -713,7 +729,7 @@ fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
     if fused_rel.is_witness(&bad_wit) {
         return Err("fused verifier accepted tampered witness".into());
     }
-    let compact_size = if layout == MillerLoopLayout::Reciprocal {
+    let compact_size = if layout != MillerLoopLayout::Forward {
         let params = Params::for_bn254_in_bn254();
         if fused_rel.n_vars > params.n_vars {
             return Err("fused relation exceeds the BN254 verifier profile".into());
@@ -776,7 +792,7 @@ fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
         );
     }
     println!(
-        "  Native-Fr 2-chain (k=6)  : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?}) [Params.main fit: {}]",
+        "  Synthetic Fr6 ({layout:?}): {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?}) [Params.main fit: {}]",
         chain_m.num_vars,
         chain_m.num_gates,
         chain_m.max_products_per_gate,
@@ -1238,7 +1254,6 @@ fn run_prod_e2e_tier(
 }
 
 fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
-    use praxis_ironwood::MillerLoopLayout;
     let mut tier = "all".to_string();
     let mut options = ProdE2eOptions::default();
     let mut layout = MillerLoopLayout::Forward;
@@ -1247,7 +1262,10 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         match arg.as_str() {
             "--tier" => tier = req_opt(args.next(), "--tier")?,
             "--compact" => options.compact = true,
-            "--inverse-miller" => layout = MillerLoopLayout::Reciprocal,
+            "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
+            "--compact-miller" => {
+                set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
+            }
             "--keep-files" => options.keep_files = true,
             "--json" => options.json_out = true,
             other => return Err(format!("unknown option '{other}' for prod-e2e")),
@@ -1263,8 +1281,8 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     }
 
     let g_prod = Params::main_bn254().g;
-    if layout == MillerLoopLayout::Reciprocal && !matches!(tier.as_str(), "main" | "all") {
-        return Err("--inverse-miller applies to the main tier".into());
+    if layout != MillerLoopLayout::Forward && !matches!(tier.as_str(), "main" | "all") {
+        return Err("the reciprocal Miller layouts apply to the main tier".into());
     }
     let mut reports = Vec::new();
 
@@ -1333,6 +1351,7 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         let name = match layout {
             MillerLoopLayout::Forward => "params-main-bn254",
             MillerLoopLayout::Reciprocal => "params-main-bn254-reciprocal",
+            MillerLoopLayout::CompactReciprocal => "params-main-bn254-compact-reciprocal",
         };
         reports.push(run_prod_e2e_tier(name, params, rel, wit, options)?);
     }
@@ -3829,7 +3848,6 @@ impl ConstraintSynthesizer<BlsFr> for Bls12_377DemoCircuit {
 }
 
 fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
-    use praxis_ironwood::MillerLoopLayout;
     let mut layout = MillerLoopLayout::Forward;
     let mut out_path: Option<PathBuf> = None;
     let mut mode = PublicInputMode::Pinned;
@@ -3857,7 +3875,10 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --seed: {e}"))?;
             }
-            "--inverse-miller" => layout = MillerLoopLayout::Reciprocal,
+            "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
+            "--compact-miller" => {
+                set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
+            }
             "--json" => json_out = true,
             other => return Err(format!("unknown option '{other}' for bw6-demo")),
         }
@@ -3866,6 +3887,11 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let mode_str = match mode {
         PublicInputMode::Pinned => "pinned",
         PublicInputMode::Dynamic => "dynamic",
+    };
+    let layout_name = match layout {
+        MillerLoopLayout::Forward => "forward",
+        MillerLoopLayout::Reciprocal => "reciprocal",
+        MillerLoopLayout::CompactReciprocal => "compact-reciprocal",
     };
 
     // (a) Construct and prove a real ark_groth16::Proof<Bls12_377> (L = 1 public input)
@@ -4090,7 +4116,8 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         let mut payload = serde_json::json!({
             "status": "pass",
             "mode": mode_str,
-            "inverse_miller": layout == MillerLoopLayout::Reciprocal,
+            "inverse_miller": layout != MillerLoopLayout::Forward,
+            "miller_layout": layout_name,
             "seed": seed,
             "num_public_inputs": metrics.num_public_inputs,
             "crt_overhead": 0,
@@ -4127,8 +4154,8 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "  Mode                     : {mode_str} (L = {} public input)",
             metrics.num_public_inputs
         );
-        if layout == MillerLoopLayout::Reciprocal {
-            println!("  Miller accumulator       : reciprocal");
+        if layout != MillerLoopLayout::Forward {
+            println!("  Miller accumulator       : {layout_name}");
         }
         println!("  BLS12-377 Groth16 verify : PASS ({dt_g16:.2?})");
         println!(
@@ -4137,7 +4164,9 @@ fn cmd_bw6_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         );
         let assign_method = match layout {
             MillerLoopLayout::Forward => "assign_bls12_377_groth16_witness_for_vk",
-            MillerLoopLayout::Reciprocal => "MillerLoopLayout::assign_bls12_377_witness",
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                "MillerLoopLayout::assign_bls12_377_witness"
+            }
         };
         println!("  Strict witness assign    : PASS ({assign_method})");
         println!(

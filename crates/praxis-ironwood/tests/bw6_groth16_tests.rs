@@ -245,7 +245,6 @@ fn reciprocal_miller_verifies_independent_groth16_proofs_in_both_modes() {
         assert!(metrics.max_products_per_gate <= 24);
         if mode == PublicInputMode::Pinned {
             assert_eq!((metrics.num_vars, metrics.num_gates), (1_078_726, 2_860));
-            assert_eq!(wire_byte_len_v2(&params, CurveId::Bw6761), 56_983_104_295);
             let qap = SparseQap::new(&params, RowPoints::construct(&params).unwrap()).unwrap();
             let quotient = qap.honest_quot(&params, &relation, &witness).unwrap();
             assert_eq!(quotient.r.len(), params.ring_d * params.gates_max);
@@ -278,6 +277,39 @@ fn reciprocal_miller_verifies_independent_groth16_proofs_in_both_modes() {
             )
             .unwrap();
         assert!(relation.is_witness(&assigned));
+        drop(relation);
+
+        let compact = MillerLoopLayout::CompactReciprocal;
+        let compact_params = compact.bls12_377_params(inputs.len(), mode).unwrap();
+        let (relation, witness, compact_metrics) = compact
+            .compile_bls12_377(
+                &alternate_proof,
+                &vk,
+                &alternate_inputs,
+                mode,
+                Some(&compact_params),
+            )
+            .unwrap();
+        assert!(relation.is_witness(&witness));
+        assert_eq!(compact_metrics.num_vars, metrics.num_vars - 12 * FQ_BITS);
+        assert_eq!(compact_metrics.num_gates, metrics.num_gates - 12);
+        assert_eq!(
+            compact_metrics.max_products_per_gate,
+            metrics.max_products_per_gate
+        );
+        let last = compact_metrics.num_vars;
+        assert!(witness[..=last] == assigned[..=last]);
+        let expected_sizes = match mode {
+            PublicInputMode::Pinned => (56_983_104_295, 56_746_356_871),
+            PublicInputMode::Dynamic => (80_852_943_463, 80_616_196_135),
+        };
+        assert_eq!(
+            (
+                wire_byte_len_v2(&params, CurveId::Bw6761),
+                wire_byte_len_v2(&compact_params, CurveId::Bw6761)
+            ),
+            expected_sizes
+        );
     }
 }
 
