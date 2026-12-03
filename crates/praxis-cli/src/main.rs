@@ -1161,10 +1161,13 @@ fn run_prod_e2e_tier(
         let file = fs::File::create(&tmp_path)
             .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        let encrypt = if compact {
-            praxis_core::encrypt_streaming_bn254_compact
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if compact {
+            (
+                praxis_core::encrypt_streaming_bn254_compact,
+                "encrypt_streaming_bn254_compact",
+            )
         } else {
-            encrypt_streaming_bn254
+            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
         };
         encrypt(
             &mut writer,
@@ -1174,7 +1177,7 @@ fn run_prod_e2e_tier(
             &secret_msg,
             &mut rng,
         )
-        .map_err(|e| format!("{tier_name}: encrypt_streaming_bn254 failed: {e}"))?;
+        .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
         writer
             .flush()
             .map_err(|e| format!("{tier_name}: flush failed: {e}"))?;
@@ -1205,13 +1208,16 @@ fn run_prod_e2e_tier(
         let file = fs::File::open(&tmp_path)
             .map_err(|e| format!("{tier_name}: open {} failed: {e}", tmp_path.display()))?;
         let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
-        let decrypt = if compact {
-            praxis_core::decrypt_streaming_bn254_compact
+        let (decrypt, decrypt_name): (fn(_, _, _, _, _) -> _, _) = if compact {
+            (
+                praxis_core::decrypt_streaming_bn254_compact,
+                "decrypt_streaming_bn254_compact",
+            )
         } else {
-            decrypt_streaming_bn254
+            (decrypt_streaming_bn254, "decrypt_streaming_bn254")
         };
         decrypt(&mut reader, &pp, &Blake3FormOracle, &Blake3Kdf, &full_wit)
-            .map_err(|e| format!("{tier_name}: decrypt_streaming_bn254 failed: {e}"))?
+            .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
     };
     let decrypt_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let decrypt_mib_s = wire_mib / (decrypt_ms / 1000.0);
