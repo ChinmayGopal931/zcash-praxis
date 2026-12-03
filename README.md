@@ -173,14 +173,14 @@ The main benchmark's 391,693-variable parameter set assigns 21,536 ciphertext by
 
 | Circuit and encoding | Original bytes | Compact bytes | How checked |
 | --- | ---: | ---: | --- |
-| Main Fr6 benchmark, original circuit, BN254 v3 | 8,483,999,110 | 6,071,127,206 | Exact wire length |
+| Main Fr6 benchmark, original circuit, BN254 v3 | 8,483,999,110 | 6,071,127,206 | Converted on disk, whole-file digest matched direct v3 encryption |
 | Main Fr6 benchmark, reciprocal circuit, BN254 v3 | 8,483,999,110 | 3,970,591,910 | Written to disk and decrypted |
 | Fr2 fixture padded to the same full main parameters, BN254 v3 | 8,483,999,110 | 108,670,246 | Written to disk and decrypted |
 | Genuine BN254 Groth16 verifier, reciprocal circuit at `Params::for_bn254_in_bn254()`, v3 | 64,041,553,830 | 50,736,720,710 | Exact wire length for the compiled circuit |
 | Genuine BLS12-377 Groth16 verifier, one pinned input, circuit-sized BW6-761 v2 | 73,318,744,807 | 56,983,104,295 | Exact wire length for the compiled circuit |
 | Same BLS12-377 verifier, one dynamic input | 97,188,584,071 | 80,852,943,463 | Exact wire length for the compiled circuit |
 
-Both on-disk runs recovered the original 32-byte message. On an Apple M1 Pro the main Fr6 run took 201 s to encrypt and 564 s to decrypt. The Fr6 fixture exercises synthetic Miller-loop arithmetic. The Groth16 rows use real proofs and exact serialization counts. The BW6-761 rows use smaller circuit capacities and derived search bounds with the original curve, Kummer grid and Module-SIS ring. Security estimates for the resized BW6-761 profiles need independent review.
+The reciprocal Fr6 and padded Fr2 runs recovered the original 32-byte message. On an Apple M1 Pro the reciprocal Fr6 run took 201 s to encrypt and 564 s to decrypt. Converting the original Fr6 file took 14.9 s on the local SSD, including the destination sync. Its BLAKE3 digest matched direct v3 encryption with the same coins and seed. The Fr6 fixture exercises synthetic Miller-loop arithmetic. The Groth16 rows use real proofs and exact serialization counts. The BW6-761 rows use smaller circuit capacities and derived search bounds with the original curve, Kummer grid and Module-SIS ring. Security estimates for the resized BW6-761 profiles need independent review.
 
 The v3 writer chooses the layout entirely from the public relation. With the same encryption coins, its body is the corresponding v1 body with unused suffixes removed from L1, L2, GY, R1 and R2. A ciphertext distinguisher for this projection would also distinguish the original ciphertexts. A relation using its last available column has the full v1 length. The v3 reader checks the entire witness and sets unused trailing bits to zero before computing the QAP and decryption scalars. The format applies to raw ciphertexts. Bundles with proofs or hashes over serialized v1 bytes require their own format support.
 
