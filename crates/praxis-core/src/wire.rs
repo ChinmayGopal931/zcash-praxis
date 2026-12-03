@@ -12,6 +12,7 @@ use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::Rng;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::io::{Read, Write};
 
 use crate::dec::honest_cross_scalars;
@@ -26,8 +27,9 @@ use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups};
 use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
 use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
-use crate::published::{CrossIdx, count_g1, count_g2};
+use crate::published::{CrossIdx, count_g1, count_g1_for_columns, count_g2, count_g2_for_columns};
 use crate::qap::poly_coeff;
+use crate::relation::Relation;
 use crate::search::{c_x, find_t_auto_windowed};
 use crate::stack::honest_tie_scalars;
 
@@ -37,6 +39,8 @@ pub const WIRE_MAGIC: [u8; 4] = *b"ZCPX";
 pub const WIRE_VERSION: u16 = 1;
 /// Wire format version 2 (dual-curve header with explicit `CurveId`).
 pub const WIRE_VERSION_V2: u16 = 2;
+/// ZCPX v3: BN254 streaming with unused trailing witness columns omitted.
+pub const WIRE_VERSION_BN254_COMPACT: u16 = 3;
 
 /// Compressed BN254 group element sizes in bytes (`ark-serialize` canonical compressed format).
 pub const BN254_G1_COMPRESSED_BYTES: usize = 32;
@@ -129,6 +133,155 @@ pub const fn wire_byte_len(params: &Params) -> usize {
         + count_g1(params) * BN254_G1_COMPRESSED_BYTES
         + count_g2(params) * BN254_G2_COMPRESSED_BYTES
         + BN254_GT_COMPRESSED_BYTES
+}
+
+#[derive(Clone, Copy)]
+enum Bn254Rows {
+    Full,
+    Compact { columns: usize },
+}
+
+impl Bn254Rows {
+    fn compact(params: &Params, relation: &Relation) -> Result<Self> {
+        params.validate_bn254()?;
+        relation.check_in_shape(params)?;
+        // Wire zero is the fixed 1, even in a circuit without any gates referencing a wire.
+        // Counting every referenced index (including zero coefficients) makes the layout
+        // depend solely on the supplied public gate representation.
+        let last = relation
+            .gates
+            .iter()
+            .flat_map(|gate| {
+                gate.left
+                    .iter()
+                    .chain(&gate.right)
+                    .chain(std::iter::once(&gate.linear))
+            })
+            .flatten()
+            .map(|&(index, _)| index)
+            .max()
+            .unwrap_or(0);
+        Ok(Self::Compact { columns: last + 1 })
+    }
+
+    fn columns(self, params: &Params) -> usize {
+        match self {
+            Self::Full => params.n_vars + 1,
+            Self::Compact { columns } => columns,
+        }
+    }
+
+    fn framing(self, params: &Params) -> (u16, [u8; 32]) {
+        match self {
+            Self::Full => (WIRE_VERSION, params_fingerprint(params)),
+            Self::Compact { columns } => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"zcash-praxis/compact-rows/bn254/v3");
+                h.update(&params_fingerprint_v2(params, CurveId::Bn254));
+                h.update(&(columns as u64).to_le_bytes());
+                (WIRE_VERSION_BN254_COMPACT, *h.finalize().as_bytes())
+            }
+        }
+    }
+
+    fn read_header(self, r: &mut impl Read, params: &Params) -> Result<Header> {
+        let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
+        let mut magic = [0; 4];
+        r.read_exact(&mut magic).map_err(io_err)?;
+        if magic != WIRE_MAGIC {
+            return Err(PraxisError::DecryptionError(
+                "invalid ciphertext magic".into(),
+            ));
+        }
+        let (expected_version, expected_fingerprint) = self.framing(params);
+        let mut version = [0; 2];
+        r.read_exact(&mut version).map_err(io_err)?;
+        let version = u16::from_le_bytes(version);
+        if version != expected_version {
+            return Err(PraxisError::DecryptionError(format!(
+                "unsupported wire version {version}"
+            )));
+        }
+        let mut fingerprint = [0; 32];
+        r.read_exact(&mut fingerprint).map_err(io_err)?;
+        if fingerprint != expected_fingerprint {
+            return Err(PraxisError::DecryptionError(
+                "ciphertext Params fingerprint mismatch".into(),
+            ));
+        }
+        let mut seed = [0; 32];
+        let mut cm = [0; 32];
+        r.read_exact(&mut seed).map_err(io_err)?;
+        r.read_exact(&mut cm).map_err(io_err)?;
+        Ok(Header { seed, cm })
+    }
+
+    fn write_header(self, w: &mut impl Write, params: &Params, header: &Header) -> Result<()> {
+        let io_err = |e: std::io::Error| PraxisError::EncryptionError(format!("write failed: {e}"));
+        let (version, fingerprint) = self.framing(params);
+        w.write_all(&WIRE_MAGIC).map_err(io_err)?;
+        w.write_all(&version.to_le_bytes()).map_err(io_err)?;
+        w.write_all(&fingerprint).map_err(io_err)?;
+        w.write_all(&header.seed).map_err(io_err)?;
+        w.write_all(&header.cm).map_err(io_err)
+    }
+}
+
+/// Exact ZCPX v3 length for this public BN254 relation and its original parameters.
+///
+/// Only the prefix through the last publicly referenced variable is serialized in
+/// L1, L2, GY, R1 and R2. Every auxiliary group element and the full row totals retain
+/// their v1 values. Dense relations use the same number of bytes as v1.
+pub fn wire_byte_len_bn254_compact(params: &Params, relation: &Relation) -> Result<usize> {
+    let columns = Bn254Rows::compact(params, relation)?.columns(params) as u64;
+    let size = WIRE_HEADER_BYTES as u64
+        + count_g1_for_columns(params, columns) * BN254_G1_COMPRESSED_BYTES as u64
+        + count_g2_for_columns(params, columns) * BN254_G2_COMPRESSED_BYTES as u64
+        + BN254_GT_COMPRESSED_BYTES as u64;
+    usize::try_from(size)
+        .map_err(|_| PraxisError::InvalidParams("compact wire size exceeds usize".into()))
+}
+
+/// Convert one raw BN254 v1 ciphertext into v3 using only its public relation and parameters.
+/// The v1 frame identifies its parameters, so the caller supplies the original relation.
+/// The converter checks the magic, version, parameter fingerprint and required body length.
+/// It copies compressed points as opaque bytes, leaving group validation to ciphertext readers.
+///
+/// Stops immediately after the GT element, leaving any subsequent input unread. An error can
+/// leave a partial frame in `w`. The caller handles any buffering and final flush of the sink.
+pub fn transcode_bn254_v1_to_compact<R: Read, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    params: &Params,
+    relation: &Relation,
+) -> Result<Header> {
+    let compact = Bn254Rows::compact(params, relation)?;
+    let header = Bn254Rows::Full.read_header(r, params)?;
+    compact.write_header(w, params, &header)?;
+
+    let kept = compact.columns(params) as u64;
+    let dropped = params.n_vars as u64 + 1 - kept;
+    let g1 = BN254_G1_COMPRESSED_BYTES as u64;
+    let g2 = BN254_G2_COMPRESSED_BYTES as u64;
+    // Each section has variable-width rows followed by a span of fixed auxiliary points.
+    // G1 has L1/L2, auxiliaries, then GY. Each G2 sector has R1/R2 over its three leg kinds.
+    let g2_sector = (2 * 3 * params.k2, g2, count_g2_for_columns(params, 0) / 2);
+    let sections = [
+        (2 * params.k1, g1, count_g1_for_columns(params, 0)),
+        (1, g1, 0),
+        g2_sector,
+        g2_sector,
+    ];
+    let mut buffer = vec![0; 64 * 1024];
+    for (rows, point_bytes, auxiliary_points) in sections {
+        for _ in 0..rows {
+            copy_exact_wire_bytes(r, w, kept * point_bytes, &mut buffer)?;
+            copy_exact_wire_bytes(r, &mut std::io::sink(), dropped * point_bytes, &mut buffer)?;
+        }
+        copy_exact_wire_bytes(r, w, auxiliary_points * point_bytes, &mut buffer)?;
+    }
+    copy_exact_wire_bytes(r, w, BN254_GT_COMPRESSED_BYTES as u64, &mut buffer)?;
+    Ok(header)
 }
 
 /// Exact serialized byte size of a compressed `ZCPX` v2 ciphertext for `params` and `curve_id`.
@@ -321,13 +474,7 @@ pub fn write_ciphertext_bn254<W: Write>(
             "ciphertext element counts do not match Params".into(),
         ));
     }
-    let io_err = |e: std::io::Error| PraxisError::EncryptionError(format!("write failed: {e}"));
-
-    w.write_all(&WIRE_MAGIC).map_err(io_err)?;
-    w.write_all(&WIRE_VERSION.to_le_bytes()).map_err(io_err)?;
-    w.write_all(&params_fingerprint(params)).map_err(io_err)?;
-    w.write_all(&ct.header.seed).map_err(io_err)?;
-    w.write_all(&ct.header.cm).map_err(io_err)?;
+    Bn254Rows::Full.write_header(w, params, &ct.header)?;
 
     // Exact order of Praxis.g1Order (`Praxis/Published.lean`):
     // L1, L2, totL1, totL2, QP, RP (non-multiples of U), GY
@@ -377,37 +524,7 @@ pub fn read_ciphertext_bn254<R: Read>(
     params: &Params,
 ) -> Result<Ciphertext<Bn254Groups>> {
     params.validate_bn254()?;
-    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).map_err(io_err)?;
-    if magic != WIRE_MAGIC {
-        return Err(PraxisError::DecryptionError(
-            "invalid ciphertext magic".into(),
-        ));
-    }
-
-    let mut ver_bytes = [0u8; 2];
-    r.read_exact(&mut ver_bytes).map_err(io_err)?;
-    let ver = u16::from_le_bytes(ver_bytes);
-    if ver != WIRE_VERSION {
-        return Err(PraxisError::DecryptionError(format!(
-            "unsupported wire version {ver}"
-        )));
-    }
-
-    let mut fp = [0u8; 32];
-    r.read_exact(&mut fp).map_err(io_err)?;
-    if fp != params_fingerprint(params) {
-        return Err(PraxisError::DecryptionError(
-            "ciphertext Params fingerprint mismatch".into(),
-        ));
-    }
-
-    let mut seed = [0u8; 32];
-    let mut cm = [0u8; 32];
-    r.read_exact(&mut seed).map_err(io_err)?;
-    r.read_exact(&mut cm).map_err(io_err)?;
+    let header = Bn254Rows::Full.read_header(r, params)?;
 
     let n_cols = params.n_vars + 1;
     let mut l1 = Vec::with_capacity(params.k1.min(INITIAL_WIRE_VEC_CAP));
@@ -468,7 +585,7 @@ pub fn read_ciphertext_bn254<R: Read>(
         g2_plain,
         g2_alpha,
         gt,
-        header: Header { seed, cm },
+        header,
     })
 }
 
@@ -733,15 +850,26 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
     }
 }
 
-fn skip_exact<R: Read>(r: &mut R, mut n_bytes: usize, scratch: &mut [u8]) -> Result<()> {
+fn copy_exact_wire_bytes<R: Read, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    mut n_bytes: u64,
+    scratch: &mut [u8],
+) -> Result<()> {
     debug_assert!(!scratch.is_empty());
-    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
     while n_bytes > 0 {
-        let step = n_bytes.min(scratch.len());
-        r.read_exact(&mut scratch[..step]).map_err(io_err)?;
-        n_bytes -= step;
+        let step = n_bytes.min(scratch.len() as u64) as usize;
+        r.read_exact(&mut scratch[..step])
+            .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+        w.write_all(&scratch[..step])
+            .map_err(|e| PraxisError::EncryptionError(format!("write failed: {e}")))?;
+        n_bytes -= step as u64;
     }
     Ok(())
+}
+
+fn skip_exact<R: Read>(r: &mut R, n_bytes: usize, scratch: &mut [u8]) -> Result<()> {
+    copy_exact_wire_bytes(r, &mut std::io::sink(), n_bytes as u64, scratch)
 }
 
 #[inline]
@@ -1246,10 +1374,39 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     seed: Seed,
     coins: &Coins,
 ) -> Result<Header> {
+    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), Bn254Rows::Full)
+}
+
+/// Deterministic raw ZCPX v3 encryption with explicit randomness. For fixed coins, the
+/// body is the corresponding v1 body with publicly unused column suffixes deleted.
+pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kdf>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    seed: Seed,
+    coins: &Coins,
+) -> Result<Header> {
+    let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
+    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), rows)
+}
+
+fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    randomness: (Seed, &Coins),
+    rows: Bn254Rows,
+) -> Result<Header> {
+    let (seed, coins) = randomness;
     let p = &pp.params;
     p.validate_bounds()?;
     coins.check_valid_sparse(pp)?;
     let n_cols = p.n_vars + 1;
+    let wire_cols = rows.columns(p);
 
     // 1. Sparse QAP evaluation at tau in O(D + nnz(S))
     let qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
@@ -1268,12 +1425,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     let cm = kdf.mask_msg::<Bn254Groups>(&key_gt, msg);
     let header = Header { seed, cm };
 
-    let io_err = |e: std::io::Error| PraxisError::EncryptionError(format!("write failed: {e}"));
-    w.write_all(&WIRE_MAGIC).map_err(io_err)?;
-    w.write_all(&WIRE_VERSION.to_le_bytes()).map_err(io_err)?;
-    w.write_all(&params_fingerprint(p)).map_err(io_err)?;
-    w.write_all(&header.seed).map_err(io_err)?;
-    w.write_all(&header.cm).map_err(io_err)?;
+    rows.write_header(w, p, &header)?;
 
     // 3. Stream G1 in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY
     let mut g1_writer = G1BatchWriter::new(w);
@@ -1283,7 +1435,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     for k1 in 0..p.k1 {
         let pk1 = pi_at_raw(pp.beta, coins, k1);
         tot_l1_exps.push(pk1 * sum_y);
-        g1_writer.push_scaled(pk1, y_slice)?;
+        g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
     }
 
     let mut l2_base = vec![Fr::zero(); n_cols];
@@ -1305,7 +1457,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     for k1 in 0..p.k1 {
         let pk1 = pi_at_raw(pp.beta, coins, k1);
         tot_l2_exps.push(pk1 * sum_l2_base);
-        g1_writer.push_scaled(pk1, &l2_base)?;
+        g1_writer.push_scaled(pk1, &l2_base[..wire_cols])?;
     }
     drop(l2_base);
 
@@ -1326,7 +1478,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
         tau_pow *= coins.s.tau;
     }
 
-    g1_writer.push_scaled(coins.s.zeta4, y_slice)?;
+    g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
     g1_writer.flush()?;
     drop(g1_writer);
 
@@ -1401,6 +1553,13 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     let sum_mask_eo1: Fr = mask_eo1.iter().copied().sum();
     let sum_mask_eo2: Fr = mask_eo2.iter().copied().sum();
 
+    // Totals above are over the original full rows. Only these serialized point arrays
+    // omit the public padding, so we can skip its scalar multiplications entirely.
+    let r_plus_a = &r_plus_a[..wire_cols];
+    let b_minus_y = &b_minus_y[..wire_cols];
+    let mask_v_base = &mask_v_base[..wire_cols];
+    let mask_eo1 = &mask_eo1[..wire_cols];
+    let mask_eo2 = &mask_eo2[..wire_cols];
     let mut g2_writer = G2BatchWriter::new(w);
     for sector_scale in [Fr::one(), coins.s.alpha] {
         // R1 rows
@@ -1417,7 +1576,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
             match leg.kind {
                 LegKind::V => {
                     tot_r1.push(s_a * sum_r_plus_a + s_b * sum_b_minus_y + s_m1 * sum_mask_v);
-                    g2_writer.push_r1_v_row(s_a, s_b, s_m1, &r_plus_a, &b_minus_y, &mask_v_base)?;
+                    g2_writer.push_r1_v_row(s_a, s_b, s_m1, r_plus_a, b_minus_y, mask_v_base)?;
                 }
                 LegKind::E | LegKind::O => {
                     let s_m2 = -(sector_scale * eps_inv * bp_ux);
@@ -1428,7 +1587,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
                             + s_m2 * sum_mask_eo2,
                     );
                     g2_writer.push_r1_eo_row(
-                        s_a, s_b, s_m1, s_m2, &r_plus_a, &b_minus_y, &mask_eo1, &mask_eo2,
+                        s_a, s_b, s_m1, s_m2, r_plus_a, b_minus_y, mask_eo1, mask_eo2,
                     )?;
                 }
             }
@@ -1438,7 +1597,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
             let lscale = leg_scale_raw(p, coins, leg);
             let s_r2 = sector_scale * lscale * om22_inv;
             tot_r2.push(s_r2 * sum_b_minus_y);
-            g2_writer.push_scaled(s_r2, &b_minus_y)?;
+            g2_writer.push_scaled(s_r2, b_minus_y)?;
         }
         g2_writer.extend_from_slice(&tot_r1)?;
         g2_writer.extend_from_slice(&tot_r2)?;
@@ -1509,10 +1668,36 @@ pub fn encrypt_streaming_bn254<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     msg: &Msg,
     rng: &mut R,
 ) -> Result<Header> {
+    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, Bn254Rows::Full)
+}
+
+/// Randomized ZCPX v3 encryption for a BN254 relation, preserving full-size cryptographic
+/// parameters while omitting unused trailing columns. This format requires the v3 reader.
+pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+) -> Result<Header> {
+    let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
+    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows)
+}
+
+fn encrypt_bn254_randomized<W: Write, H: FormOracle, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+    rows: Bn254Rows,
+) -> Result<Header> {
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     let coins = Coins::sample_valid_sparse(pp, rng);
-    encrypt_streaming_bn254_with_coins(w, pp, form_oracle, kdf, msg, seed, &coins)
+    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, &coins), rows)
 }
 
 /// True constant-memory streaming BN254 decryption directly from any `Read` source.
@@ -1527,6 +1712,31 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     kdf: &K,
     x: &[Fr],
 ) -> Result<Option<Msg>> {
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, Bn254Rows::Full)
+}
+
+/// Open a raw ZCPX v3 stream. Supply the full-length witness accepted by the original
+/// relation. Unreferenced trailing Boolean bits are canonically set to zero for the QAP,
+/// forms and search as well as the row dot products. All point checks used by v1 apply.
+pub fn decrypt_streaming_bn254_compact<R: Read, H: FormOracle, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Fr],
+) -> Result<Option<Msg>> {
+    let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows)
+}
+
+fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Fr],
+    rows: Bn254Rows,
+) -> Result<Option<Msg>> {
     let p = &pp.params;
     p.validate_bounds()?;
     if !pp.relation.is_witness(x) {
@@ -1536,31 +1746,14 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     }
 
     let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).map_err(io_err)?;
-    if magic != WIRE_MAGIC {
-        return Err(PraxisError::DecryptionError(
-            "invalid ciphertext magic".into(),
-        ));
+    let Header { seed, cm } = rows.read_header(r, p)?;
+
+    let n_cols = rows.columns(p);
+    let mut witness = Cow::Borrowed(x);
+    if x[n_cols..].iter().any(|v| !v.is_zero()) {
+        witness.to_mut()[n_cols..].fill(Fr::zero());
     }
-    let mut ver_bytes = [0u8; 2];
-    r.read_exact(&mut ver_bytes).map_err(io_err)?;
-    if u16::from_le_bytes(ver_bytes) != WIRE_VERSION {
-        return Err(PraxisError::DecryptionError(
-            "unsupported wire version".into(),
-        ));
-    }
-    let mut fp = [0u8; 32];
-    r.read_exact(&mut fp).map_err(io_err)?;
-    if fp != params_fingerprint(p) {
-        return Err(PraxisError::DecryptionError(
-            "ciphertext Params fingerprint mismatch".into(),
-        ));
-    }
-    let mut seed = [0u8; 32];
-    let mut cm = [0u8; 32];
-    r.read_exact(&mut seed).map_err(io_err)?;
-    r.read_exact(&mut cm).map_err(io_err)?;
+    let x = witness.as_ref();
 
     // Compute witness-side scalars up front before streaming group elements without materializing v
     let (weights, quot_res) = std::thread::scope(|s| {
@@ -1577,7 +1770,6 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     let (_tp, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
     let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
 
-    let n_cols = p.n_vars + 1;
     let x_slice = &x[..n_cols];
     let legs = leg_list(p);
     let cells = cell_list(p);

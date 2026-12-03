@@ -32,12 +32,15 @@ pub use qap::{QapData, QapTauEval, RowPoints, SparseQap};
 pub use relation::{Gate, Relation, SparseForm};
 pub use search::{find_t_auto, find_t_bsgs, find_t_kangaroo, find_t_kangaroo_parallel};
 pub use wire::{
-    WIRE_HEADER_BYTES, WIRE_HEADER_BYTES_V2, WIRE_VERSION, WIRE_VERSION_V2,
-    checked_wire_byte_len_v2, decrypt_streaming_bn254, decrypt_streaming_bw6_761,
-    encrypt_streaming_bn254, encrypt_streaming_bn254_with_coins, encrypt_streaming_bw6_761,
+    WIRE_HEADER_BYTES, WIRE_HEADER_BYTES_V2, WIRE_VERSION, WIRE_VERSION_BN254_COMPACT,
+    WIRE_VERSION_V2, checked_wire_byte_len_v2, decrypt_streaming_bn254,
+    decrypt_streaming_bn254_compact, decrypt_streaming_bw6_761, encrypt_streaming_bn254,
+    encrypt_streaming_bn254_compact, encrypt_streaming_bn254_compact_with_coins,
+    encrypt_streaming_bn254_with_coins, encrypt_streaming_bw6_761,
     encrypt_streaming_bw6_761_with_coins, params_fingerprint, params_fingerprint_v2,
-    read_ciphertext_bn254, read_ciphertext_bn254_v2, read_ciphertext_bw6_761, wire_byte_len,
-    wire_byte_len_v2, write_ciphertext_bn254, write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
+    read_ciphertext_bn254, read_ciphertext_bn254_v2, read_ciphertext_bw6_761,
+    transcode_bn254_v1_to_compact, wire_byte_len, wire_byte_len_bn254_compact, wire_byte_len_v2,
+    write_ciphertext_bn254, write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
 };
 
 #[cfg(test)]
