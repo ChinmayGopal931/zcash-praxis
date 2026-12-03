@@ -131,7 +131,7 @@ xychart-beta
 
 ## Verified Benchmarks & Circuit Metrics
 
-All numbers below are measured on Apple Silicon (10 cores / Apple M1 Max Metal GPU, `--release` with `lto = "thin"`, `codegen-units = 1`, `ark-ff/{parallel,asm}`, `ark-ec/parallel`, `ark-poly/parallel`, `blake3/rayon`, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM streaming decrypt, zero-expansion streaming forms, and `O(D log D)` `SparseQap`; **594/594 default (`593` default + `1` `--ignored`) & 613/613 `--features gpu --include-ignored` tests passing** (`276/276` `praxis-core --features gpu` non-ignored + `19/19` live Metal GPU tests), 0 `clippy` warnings):
+The following table reports the original benchmarks on a 10-core Apple M1 Max with Metal, release builds (`lto = "thin"`, `codegen-units = 1`), parallel arkworks and BLAKE3, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM, streaming forms, and `SparseQap`.
 
 | Component / Benchmark | Measured Metric |
 |---|---|
@@ -193,6 +193,8 @@ cargo run --release --bin zcash-praxis -- groth16-fused --inverse-miller
 cargo run --release --bin zcash-praxis -- bw6-demo --mode pinned --inverse-miller --json
 ```
 
+Setup checks gate cosets by comparing their `U`-th powers. During encryption, QAP evaluation batch-inverts only the denominators for columns and used gate entries. On the reciprocal Fr6 fixture, peak additional heap allocation fell from 413 MB to 42 MB during row construction and from 272 MB to 38 MB during evaluation. The complete precomputed QAP and all evaluations matched the original digests.
+
 Decryption also uses FFTs for dense Kummer, tie and cross polynomials. Median times for that coefficient stage over three alternating release runs with eight Rayon threads on an M1 Pro were 10.33 s to 82 ms for BN254 and 31.49 s to 109 ms for BW6-761. The benchmark checks the full coefficient output against upstream digests. Complete decryption also includes witness evaluation, streaming point operations and the discrete-log search.
 
 ```sh
@@ -216,16 +218,16 @@ Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_op
 
 ## Quickstart & CLI Reference
 
-### Run the Full Test Suite (594 Default / 613 GPU Tests)
+### Run the test suite
 
 ```bash
-# Default workspace release suite (593 non-ignored tests across praxis-core, praxis-ironwood, praxis-cli)
+# Default workspace release suite
 cargo test --workspace --release
 
-# Full default suite including the 7.90 GiB Params::main_bn254() smoke test (594/594 tests)
+# Include the 7.90 GiB Params::main_bn254() smoke test and coefficient benchmark
 cargo test --workspace --release -- --include-ignored
 
-# Apple Silicon Metal GPU suite (adds 19 live Metal GPU tests; 612 non-ignored / 613 with --include-ignored)
+# Include the Apple Silicon Metal GPU tests
 cargo test --workspace --features gpu --release
 ```
 
