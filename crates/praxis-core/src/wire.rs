@@ -145,9 +145,7 @@ impl Bn254Rows {
     fn compact(params: &Params, relation: &Relation) -> Result<Self> {
         params.validate_bn254()?;
         relation.check_in_shape(params)?;
-        // Wire zero is the fixed 1, even in a circuit without any gates referencing a wire.
-        // Counting every referenced index (including zero coefficients) makes the layout
-        // depend solely on the supplied public gate representation.
+        // Keep wire zero and every listed index, including zero-coefficient terms.
         let last = relation
             .gates
             .iter()
@@ -242,13 +240,11 @@ pub fn wire_byte_len_bn254_compact(params: &Params, relation: &Relation) -> Resu
         .map_err(|_| PraxisError::InvalidParams("compact wire size exceeds usize".into()))
 }
 
-/// Convert one raw BN254 v1 ciphertext into v3 using only its public relation and parameters.
-/// The v1 frame identifies its parameters, so the caller supplies the original relation.
-/// The converter checks the magic, version, parameter fingerprint and required body length.
-/// It copies compressed points as opaque bytes, leaving group validation to ciphertext readers.
+/// Convert one raw BN254 v1 frame using its original public relation. The v3 fingerprint
+/// binds the parameters and retained column count. The converter checks framing and
+/// length. The ciphertext reader validates points.
 ///
-/// Stops immediately after the GT element, leaving any subsequent input unread. An error can
-/// leave a partial frame in `w`. The caller handles any buffering and final flush of the sink.
+/// Stops after the GT element. An I/O error can leave a partial frame in `w`.
 pub fn transcode_bn254_v1_to_compact<R: Read, W: Write>(
     r: &mut R,
     w: &mut W,
@@ -1553,8 +1549,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let sum_mask_eo1: Fr = mask_eo1.iter().copied().sum();
     let sum_mask_eo2: Fr = mask_eo2.iter().copied().sum();
 
-    // Totals above are over the original full rows. Only these serialized point arrays
-    // omit the public padding, so we can skip its scalar multiplications entirely.
+    // Totals cover the full rows. Only the retained prefix is encoded.
     let r_plus_a = &r_plus_a[..wire_cols];
     let b_minus_y = &b_minus_y[..wire_cols];
     let mask_v_base = &mask_v_base[..wire_cols];

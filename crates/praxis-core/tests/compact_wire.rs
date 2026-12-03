@@ -18,7 +18,6 @@ fn public_params(last: usize) -> SparsePublicParams {
     let p = Params::toy_bn254();
     let mut relation = Relation::new(p.n_vars, p.gates_max);
     if last != 0 {
-        // x1 * x2 = x_last; only indices <= last appear in the public description.
         relation.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
         relation.gates[0].linear.push((last, Fr::one()));
     }
@@ -26,8 +25,7 @@ fn public_params(last: usize) -> SparsePublicParams {
     SparsePublicParams::setup(p, relation, qap).unwrap()
 }
 
-// An independent projection of the published v1 index order, including all auxiliary
-// points and both sectors. The compact encoder never materializes this reference.
+// Reference projection using the published v1 index order.
 fn project_v1_body(mut body: &[u8], p: &Params, last: usize) -> Vec<u8> {
     let mut expected = Vec::new();
     for index in g1_order(p) {
@@ -87,6 +85,13 @@ fn compact_bytes_are_the_public_projection_of_v1_and_decrypt_for_any_valid_paddi
         assert_eq!(&compact[..4], &full[..4]);
         assert_eq!(&compact[4..6], &WIRE_VERSION_BN254_COMPACT.to_le_bytes());
         assert_ne!(&compact[6..38], &full[6..38]);
+        if last == 3 {
+            let fingerprint = blake3::Hash::from_hex(
+                "bc48931f88f273a046edcb89473a05aca3d6906e6b6d1e69a2c9488c1742890e",
+            )
+            .unwrap();
+            assert_eq!(&compact[6..38], fingerprint.as_bytes());
+        }
         assert_eq!(
             &compact[38..WIRE_HEADER_BYTES],
             &full[38..WIRE_HEADER_BYTES]
@@ -108,7 +113,7 @@ fn compact_bytes_are_the_public_projection_of_v1_and_decrypt_for_any_valid_paddi
         assert_eq!(stream, b"next frame");
 
         for padding_bit in [false, true] {
-            let mut bits = [true; 4];
+            let mut bits = [true, false, false, false];
             bits[last..].fill(padding_bit);
             let witness = Relation::witness_from_bits(&bits);
             assert_eq!(
@@ -232,7 +237,6 @@ fn transcode_checks_the_v1_framing_and_propagates_read_and_write_errors() {
         matches!(result, Err(PraxisError::DecryptionError(s)) if s.contains("injected read failure"))
     );
 
-    // A bounded slice reports WriteZero as soon as a point no longer fits.
     let mut short_sink = [0u8; WIRE_HEADER_BYTES + 1];
     let result = transcode_bn254_v1_to_compact(
         &mut bytes.as_slice(),

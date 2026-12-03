@@ -2396,16 +2396,16 @@ impl SymFq12 {
         fq12_from_coords(std::array::from_fn(|i| self.c[i].fq_val))
     }
 
-    // At these Miller steps either the numerator or the denominator is already
-    // constrained to be nonzero. Cross-multiplication therefore fixes the quotient.
+    // Callers establish that at least one operand is nonzero, making the quotient unique.
     fn quotient(
         b: &mut BooleanRelationBuilder,
         numerator: &Self,
         denominator: &Self,
     ) -> Result<Self> {
-        let inverse = denominator.fq12_val().inverse().ok_or_else(|| {
-            PraxisError::InvalidWitness("zero divisor in reciprocal Miller loop".into())
-        })?;
+        let inverse = denominator
+            .fq12_val()
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidWitness("zero divisor in Miller loop".into()))?;
         let out = Self::alloc(b, numerator.fq12_val() * inverse);
         Self::enforce_mul_eq_lin(b, &out, denominator, numerator);
         Ok(out)
@@ -3216,45 +3216,12 @@ fn compile_fused_groth16_core(
     let f5_p2 = SymFq12::mul_fused(&mut b, &f5_pair, &p2_sym);
     let f7_pair = SymFq12::mul_fused(&mut b, &f5_p2, &p7_step_sym);
 
-    // Combine f_{d, pair} and c^{-d} into fc_d = f_{d, pair} * c^{-d} via exact linear-RHS
-    // constraints (sound since c * c_inv == 1 => c^d != 0):
-    //   fc_p5 * c5 == f5_pair,  fc_p7 * c7 == f7_pair,
-    //   fc_m3 * f3_pair == c3,  fc_m5 * f5_pair == c5,  fc_m7 * f7_pair == c7.
-    let c5_inv_val = c5
-        .fq12_val()
-        .inverse()
-        .ok_or_else(|| PraxisError::InvalidWitness("c^5 is zero".into()))?;
-    let c7_inv_val = c7
-        .fq12_val()
-        .inverse()
-        .ok_or_else(|| PraxisError::InvalidWitness("c^7 is zero".into()))?;
-    let f3_pair_inv_val = f3_pair
-        .fq12_val()
-        .inverse()
-        .ok_or_else(|| PraxisError::InvalidWitness("f3_pair is zero".into()))?;
-    let f5_pair_inv_val = f5_pair
-        .fq12_val()
-        .inverse()
-        .ok_or_else(|| PraxisError::InvalidWitness("f5_pair is zero".into()))?;
-    let f7_pair_inv_val = f7_pair
-        .fq12_val()
-        .inverse()
-        .ok_or_else(|| PraxisError::InvalidWitness("f7_pair is zero".into()))?;
-
-    let fc_p5 = SymFq12::alloc(&mut b, f5_pair.fq12_val() * c5_inv_val);
-    SymFq12::enforce_mul_eq_lin(&mut b, &fc_p5, &c5, &f5_pair);
-
-    let fc_p7 = SymFq12::alloc(&mut b, f7_pair.fq12_val() * c7_inv_val);
-    SymFq12::enforce_mul_eq_lin(&mut b, &fc_p7, &c7, &f7_pair);
-
-    let fc_m3 = SymFq12::alloc(&mut b, f3_pair_inv_val * c3.fq12_val());
-    SymFq12::enforce_mul_eq_lin(&mut b, &fc_m3, &f3_pair, &c3);
-
-    let fc_m5 = SymFq12::alloc(&mut b, f5_pair_inv_val * c5.fq12_val());
-    SymFq12::enforce_mul_eq_lin(&mut b, &fc_m5, &f5_pair, &c5);
-
-    let fc_m7 = SymFq12::alloc(&mut b, f7_pair_inv_val * c7.fq12_val());
-    SymFq12::enforce_mul_eq_lin(&mut b, &fc_m7, &f7_pair, &c7);
+    // Each NAF quotient contains a power of the constrained unit c.
+    let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
+    let fc_p7 = SymFq12::quotient(&mut b, &f7_pair, &c7)?;
+    let fc_m3 = SymFq12::quotient(&mut b, &c3, &f3_pair)?;
+    let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
+    let fc_m7 = SymFq12::quotient(&mut b, &c7, &f7_pair)?;
 
     // 3. Fused 65-step optimal Ate Miller loop with w=4 NAF for (B, delta, c),
     //    2T + Q no-y2, 034 x 034 sparse pairing, and iter-0 c_inv2 reuse.

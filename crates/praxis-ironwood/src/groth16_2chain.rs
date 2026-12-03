@@ -400,7 +400,9 @@ impl NativeSymFr6 {
         let zero = NativeSymFr::from_const(Fr::zero());
         let c = std::array::from_fn(|i| {
             let products: Vec<_> = a.products(y, i).collect();
-            native_enforce_bilinear(b, &products, &zero, true, Fr::zero()).unwrap()
+            let out = native_enforce_bilinear(b, &products, &zero, true, Fr::zero()).unwrap();
+            debug_assert_eq!(out.val, val.to_coords()[i]);
+            out
         });
         Self { c, val }
     }

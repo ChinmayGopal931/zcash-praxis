@@ -193,7 +193,7 @@ cargo run --release --bin zcash-praxis -- groth16-fused --inverse-miller
 cargo run --release --bin zcash-praxis -- bw6-demo --mode pinned --inverse-miller --json
 ```
 
-Decryption also uses FFTs for dense Kummer, tie and cross polynomials. Median times for that coefficient stage over three alternating release runs with eight Rayon threads on an M1 Pro were 10.33 s to 83 ms for BN254 and 32.25 s to 116 ms for BW6-761. The benchmark checks the full coefficient output against upstream digests. Complete decryption also includes witness evaluation, streaming point operations and the discrete-log search.
+Decryption also uses FFTs for dense Kummer, tie and cross polynomials. Median times for that coefficient stage over three alternating release runs with eight Rayon threads on an M1 Pro were 10.33 s to 82 ms for BN254 and 31.49 s to 109 ms for BW6-761. The benchmark checks the full coefficient output against upstream digests. Complete decryption also includes witness evaluation, streaming point operations and the discrete-log search.
 
 ```sh
 RAYON_NUM_THREADS=8 cargo test --release -p praxis-core --test decryption_coefficients -- --ignored --nocapture

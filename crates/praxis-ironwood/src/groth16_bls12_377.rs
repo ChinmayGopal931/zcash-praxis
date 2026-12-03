@@ -171,8 +171,7 @@ pub fn bls12_377_groth16_params(num_public_inputs: usize, mode: PublicInputMode)
 }
 
 impl MillerLoopLayout {
-    /// BW6-761 capacity for this BLS12-377 verifier layout. Both layouts use the
-    /// same curve, Kummer grid, Module-SIS ring and search width.
+    /// Size the BW6-761 profile for this circuit layout, preserving its spare capacity.
     pub fn bls12_377_params(
         self,
         num_public_inputs: usize,
@@ -724,6 +723,71 @@ struct SymFq12 {
     c1: SymFq6,
 }
 
+#[derive(Clone, Copy)]
+enum MillerProduct<'a> {
+    Square(&'a SymFq12),
+    Mul(&'a SymFq12, &'a SymFq12),
+}
+
+impl<'a> MillerProduct<'a> {
+    fn factors(self) -> (&'a SymFq12, &'a SymFq12) {
+        match self {
+            Self::Square(x) => (x, x),
+            Self::Mul(x, y) => (x, y),
+        }
+    }
+
+    fn add_to(self, gates: &mut [Gate<Bw6Fr>; 12], sign: Bw6Fr) {
+        let (x, y) = self.factors();
+        let a = x.power_basis();
+        let b = y.power_basis().map(SymFq::to_sparse_form);
+        let neg_five = -Bw6Fr::from(5u64);
+        let square = matches!(self, Self::Square(_));
+        for (i, left) in a.into_iter().enumerate() {
+            for (j, right) in b.iter().enumerate().skip(if square { i } else { 0 }) {
+                let degree = i + j;
+                let mut coeff = if degree >= 12 { sign * neg_five } else { sign };
+                if square && i != j {
+                    coeff.double_in_place();
+                }
+                if !right.is_empty() {
+                    let left_form = left.scale(coeff).to_sparse_form();
+                    if !left_form.is_empty() {
+                        gates[degree % 12].add_product(left_form, right.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // c * c_inv = 1 makes the numerator a unit at every step, so out * line = product fixes out.
+    fn div_by_line(
+        self,
+        b: &mut BooleanRelationBuilder<Bw6Fr>,
+        line: &SymFq12,
+        strict: bool,
+    ) -> Result<SymFq12> {
+        let (x, y) = self.factors();
+        let value = match line.value().inverse() {
+            Some(inv) => x.value() * y.value() * inv,
+            None if strict => {
+                return Err(PraxisError::InvalidWitness(
+                    "zero Miller line product".into(),
+                ));
+            }
+            None => Fq12::zero(),
+        };
+        let out = SymFq12::alloc(b, value);
+        let mut gates = std::array::from_fn(|_| Gate::empty());
+        MillerProduct::Mul(&out, line).add_to(&mut gates, Bw6Fr::one());
+        self.add_to(&mut gates, -Bw6Fr::one());
+        for gate in gates {
+            b.push_gate(gate);
+        }
+        Ok(out)
+    }
+}
+
 impl SymFq12 {
     fn alloc(b: &mut BooleanRelationBuilder<Bw6Fr>, v: Fq12) -> Self {
         Self {
@@ -779,58 +843,6 @@ impl SymFq12 {
         [
             &a.c0, &b.c0, &c.c0, &d.c0, &e.c0, &f.c0, &a.c1, &b.c1, &c.c1, &d.c1, &e.c1, &f.c1,
         ]
-    }
-
-    /// Add the coefficients of ±x*y to twelve quadratic gates, reducing w^12 to -5.
-    fn add_product_to(gates: &mut [Gate<Bw6Fr>; 12], x: &Self, y: &Self, sign: Bw6Fr) {
-        let a = x.power_basis();
-        let b = y.power_basis().map(SymFq::to_sparse_form);
-        let neg_five = -Bw6Fr::from(5u64);
-        let square = std::ptr::eq(x, y);
-        for (i, left) in a.into_iter().enumerate() {
-            for (j, right) in b.iter().enumerate().skip(if square { i } else { 0 }) {
-                let degree = i + j;
-                let mut coeff = if degree >= 12 { sign * neg_five } else { sign };
-                if square && i != j {
-                    coeff.double_in_place();
-                }
-                if !right.is_empty() {
-                    let left_form = left.scale(coeff).to_sparse_form();
-                    if !left_form.is_empty() {
-                        gates[degree % 12].add_product(left_form, right.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    /// Allocate h' and enforce h' * line = self * factor. In the reciprocal
-    /// Miller loop the RHS is nonzero by induction from c*c_inv = 1. This
-    /// both constrains h' uniquely and rules out a zero line in the circuit.
-    fn mul_div(
-        &self,
-        b: &mut BooleanRelationBuilder<Bw6Fr>,
-        factor: &Self,
-        line: &Self,
-        strict: bool,
-    ) -> Result<Self> {
-        let value = match line.value().inverse() {
-            Some(inv) => self.value() * factor.value() * inv,
-            None if strict => {
-                return Err(PraxisError::InvalidWitness(
-                    "zero Miller line product".into(),
-                ));
-            }
-            None => Fq12::zero(),
-        };
-        let out = Self::alloc(b, value);
-        let mut gates = std::array::from_fn(|_| Gate::empty());
-        Self::add_product_to(&mut gates, &out, line, Bw6Fr::one());
-        Self::add_product_to(&mut gates, self, factor, -Bw6Fr::one());
-        for gate in gates {
-            b.push_gate(gate);
-        }
-        Ok(out)
     }
 
     /// Full `Fq12` multiplication (`<= 12` `Fq` products per output coordinate -> `12` gates, `12` `FqVar`s).
@@ -2121,7 +2133,7 @@ fn synthesize_bls12_377_groth16(
             MillerLoopLayout::Forward if step_idx == 0 => accumulator.mul(&mut b, &l_pair),
             MillerLoopLayout::Forward => accumulator.square(&mut b).mul(&mut b, &l_pair),
             MillerLoopLayout::Reciprocal => {
-                accumulator.mul_div(&mut b, &accumulator, &l_pair, strict)?
+                MillerProduct::Square(&accumulator).div_by_line(&mut b, &l_pair, strict)?
             }
         };
 
@@ -2172,7 +2184,11 @@ fn synthesize_bls12_377_groth16(
                     if is_last_step {
                         l_pair_add = l_pair_add.scale_const(sol.m_const);
                     }
-                    accumulator.mul_div(&mut b, &c_sym_fq12, &l_pair_add, strict)?
+                    MillerProduct::Mul(&accumulator, &c_sym_fq12).div_by_line(
+                        &mut b,
+                        &l_pair_add,
+                        strict,
+                    )?
                 }
             };
         }
@@ -2185,8 +2201,7 @@ fn synthesize_bls12_377_groth16(
     SymFq2::enforce_eq_zero(&mut b, &t_b.y.sub(&psi_b_y));
 
     // 8. Final exponentiation: u = f_end * c^q, u * u_inv == 1, (u^(q^2) * u).c1 == 0.
-    // In reciprocal mode this product is u_inv. The next equation constrains
-    // its inverse to be exactly the forward circuit's u for the final check.
+    // The reciprocal loop produces u_inv, so its inverse supplies u to the final check.
     let final_factor = match layout {
         MillerLoopLayout::Forward => &c_sym_fq12,
         MillerLoopLayout::Reciprocal => &c_inv_sym_fq12,
@@ -2508,8 +2523,12 @@ mod tests {
         let c = SymFq12::alloc(&mut builder, Fq12::rand(&mut rng));
         let line = SymFq12::alloc(&mut builder, Fq12::rand(&mut rng));
         let first_output = builder.num_vars() + 1;
-        let square = a.mul_div(&mut builder, &a, &line, true).unwrap();
-        let product = square.mul_div(&mut builder, &c, &line, true).unwrap();
+        let square = MillerProduct::Square(&a)
+            .div_by_line(&mut builder, &line, true)
+            .unwrap();
+        let product = MillerProduct::Mul(&square, &c)
+            .div_by_line(&mut builder, &line, true)
+            .unwrap();
         assert_eq!(square.value() * line.value(), a.value().square());
         assert_eq!(product.value() * line.value(), square.value() * c.value());
         let (relation, mut witness) = builder.build_unpadded();
@@ -2524,8 +2543,14 @@ mod tests {
         let mut builder = BooleanRelationBuilder::<Bw6Fr>::new_for_field();
         let a = SymFq12::alloc(&mut builder, Fq12::one());
         let zero = SymFq12::alloc(&mut builder, Fq12::zero());
-        assert!(a.mul_div(&mut builder, &a, &zero, true).is_err());
-        a.mul_div(&mut builder, &a, &zero, false).unwrap();
+        assert!(
+            MillerProduct::Square(&a)
+                .div_by_line(&mut builder, &zero, true)
+                .is_err()
+        );
+        MillerProduct::Square(&a)
+            .div_by_line(&mut builder, &zero, false)
+            .unwrap();
         let (relation, witness) = builder.build_unpadded();
         assert!(!relation.is_witness(&witness));
     }

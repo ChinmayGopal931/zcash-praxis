@@ -163,7 +163,6 @@ fn reciprocal_miller_relation_accepts_independent_proofs_of_the_same_statement()
     let (relation, witness, metrics) = layout.compile_bn254(&package(41), None).unwrap();
     assert!(relation.is_witness(&witness));
     let original = Params::for_bn254_in_bn254();
-    // Over one fifth of the original boolean witness and gates can be omitted.
     assert!(metrics.num_vars <= original.n_vars * 4 / 5);
     assert!(metrics.num_gates <= original.gates_max * 4 / 5);
     assert!(metrics.max_products_per_gate <= original.products_max);

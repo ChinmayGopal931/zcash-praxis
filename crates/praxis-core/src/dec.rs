@@ -9,7 +9,7 @@ use crate::groups::BilinearGroups;
 use crate::keys::{Kdf, Msg};
 use crate::kummer::{HonestWeights, raw_mul_fast, sigma};
 use crate::params::{Params, i128_to_field};
-use crate::published::Sector;
+use crate::published::{CrossIdx, Sector};
 use crate::qap::{HonestQuotient, poly_coeff};
 use crate::search::{c_x, find_t_auto_windowed};
 use crate::stack::honest_tie_scalars;
@@ -55,22 +55,23 @@ pub fn honest_cross_scalars<F: PrimeField + FftField>(
     let z_neg = sigma(-F::one(), 1, z);
     let z_neg_beta = sigma(-beta, 1, z);
     let z_mm1 = sigma(beta, params.m - 1, z);
-    let mut c1_eps = raw_mul_fast(&u_theta, &z_neg);
-    for (value, v) in c1_eps.iter_mut().zip(raw_mul_fast(&v_theta, &z_mm1)) {
-        *value -= v;
-    }
-    // Canonical CrossIdx order: C1Eps, C2Eps, C3Eps, C2Div, C3Div.
-    let mut out = [
-        c1_eps,
-        raw_mul_fast(&u_theta, &z_neg_beta),
-        raw_mul_fast(&v_theta, &z_neg_beta),
-        raw_mul_fast(&u_div, &z_mm1),
-        raw_mul_fast(&u_div, &z_neg),
-    ];
-    for poly in &mut out {
+    CrossIdx::ALL.map(|index| {
+        let mut poly = match index {
+            CrossIdx::C1Eps => {
+                let mut poly = raw_mul_fast(&u_theta, &z_neg);
+                for (value, v) in poly.iter_mut().zip(raw_mul_fast(&v_theta, &z_mm1)) {
+                    *value -= v;
+                }
+                poly
+            }
+            CrossIdx::C2Eps => raw_mul_fast(&u_theta, &z_neg_beta),
+            CrossIdx::C3Eps => raw_mul_fast(&v_theta, &z_neg_beta),
+            CrossIdx::C2Div => raw_mul_fast(&u_div, &z_mm1),
+            CrossIdx::C3Div => raw_mul_fast(&u_div, &z_neg),
+        };
         poly.truncate(2 * n - 1);
-    }
-    out
+        poly
+    })
 }
 
 /// Helper: compute subset/linear sum `∑_i x[i] * pts[i]` in `G1`.

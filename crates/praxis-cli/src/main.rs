@@ -767,12 +767,12 @@ fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
         base_m.num_vars, base_m.num_gates, base_m.max_products_per_gate, dt_base
     );
     println!(
-        "  Fused 3x88-bit BN254 CRT ({layout:?}) : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
+        "  Fused 3x88-bit BN254 CRT : {:>10} vars, {:>7} gates, max {:>4} prod/gate ({:.2?})",
         fused_m.num_vars, fused_m.num_gates, fused_m.max_products_per_gate, dt_fused
     );
     if let Some(size) = compact_size {
         println!(
-            "  Fused verifier ZCPX v3   : {size} bytes at Params::for_bn254_in_bn254() (calculated)"
+            "  Reciprocal Miller, ZCPX v3: {size} bytes at Params::for_bn254_in_bn254() (calculated)"
         );
     }
     println!(
