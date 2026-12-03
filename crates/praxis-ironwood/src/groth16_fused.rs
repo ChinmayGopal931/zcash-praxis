@@ -2414,11 +2414,31 @@ impl SymFq12 {
     // h' * line = h². Initialization at c, with c * c_inv = 1, makes h a unit.
     // Thus this equation also forces both h' and line to be units at every doubling.
     fn square_div_line(b: &mut BooleanRelationBuilder, h: &Self, line: &Self) -> Result<Self> {
-        let inverse = line.fq12_val().inverse().ok_or_else(|| {
-            PraxisError::InvalidWitness("zero line in reciprocal Miller loop".into())
+        Self::product_div(b, h, h, line)
+    }
+
+    // out * denominator = a * y without storing a * y. Callers make one side a unit,
+    // which makes the other side one too and the quotient unique.
+    fn product_div(
+        b: &mut BooleanRelationBuilder,
+        a: &Self,
+        y: &Self,
+        denominator: &Self,
+    ) -> Result<Self> {
+        let inverse = denominator.fq12_val().inverse().ok_or_else(|| {
+            PraxisError::InvalidWitness("zero divisor in reciprocal Miller loop".into())
         })?;
-        let out = Self::alloc(b, h.fq12_val().square() * inverse);
-        Self::enforce_mul_eq_mul(b, &out, line, h, h);
+        let out = Self::alloc(b, a.fq12_val() * y.fq12_val() * inverse);
+        Self::enforce_mul_eq_mul(b, &out, denominator, a, y);
+        Ok(out)
+    }
+
+    fn inverse(b: &mut BooleanRelationBuilder, a: &Self) -> Result<Self> {
+        let value = a.fq12_val().inverse().ok_or_else(|| {
+            PraxisError::InvalidWitness("zero divisor in reciprocal Miller loop".into())
+        })?;
+        let out = Self::alloc(b, value);
+        Self::enforce_mul_eq_const(b, &out, a, Fq12::one());
         Ok(out)
     }
 
@@ -3214,14 +3234,34 @@ fn compile_fused_groth16_core(
     let f3_p2 = SymFq12::mul_fused(&mut b, &f3_pair, &p2_sym);
     let f5_pair = SymFq12::mul_fused(&mut b, &f3_p2, &p5_step_sym);
     let f5_p2 = SymFq12::mul_fused(&mut b, &f5_pair, &p2_sym);
-    let f7_pair = SymFq12::mul_fused(&mut b, &f5_p2, &p7_step_sym);
 
-    // Each NAF quotient contains a power of the constrained unit c.
-    let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
-    let fc_p7 = SymFq12::quotient(&mut b, &f7_pair, &c7)?;
-    let fc_m3 = SymFq12::quotient(&mut b, &c3, &f3_pair)?;
-    let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
-    let fc_m7 = SymFq12::quotient(&mut b, &c7, &f7_pair)?;
+    // Each NAF quotient contains a power of the constrained unit c. The compact layout
+    // divides by each digit's inverse factor, so it needs fc_p3 in place of fc_m3, and
+    // checks fc_p7 * c7 = f5_p2 * p7_step without storing f7_pair. Its factors are units:
+    // fc_m5 * f5_pair = c5 makes f5_pair, and so its factor f3_pair, a unit, and
+    // fc_m7 * fc_p7 = 1 covers both sevens.
+    let compact = layout == MillerLoopLayout::CompactReciprocal;
+    let [fc_d5, fc_d7, fc_dm3, fc_dm5, fc_dm7] = if compact {
+        let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
+        let fc_p7 = SymFq12::product_div(&mut b, &f5_p2, &p7_step_sym, &c7)?;
+        let fc_p3 = SymFq12::quotient(&mut b, &f3_pair, &c3)?;
+        let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
+        let fc_m7 = SymFq12::inverse(&mut b, &fc_p7)?;
+        [fc_m5, fc_m7, fc_p3, fc_p5, fc_p7]
+    } else {
+        let f7_pair = SymFq12::mul_fused(&mut b, &f5_p2, &p7_step_sym);
+        let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
+        let fc_p7 = SymFq12::quotient(&mut b, &f7_pair, &c7)?;
+        let fc_m3 = SymFq12::quotient(&mut b, &c3, &f3_pair)?;
+        let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
+        let fc_m7 = SymFq12::quotient(&mut b, &c7, &f7_pair)?;
+        [fc_p5, fc_p7, fc_m3, fc_m5, fc_m7]
+    };
+    let (fc_d1, fc_dm1) = if compact {
+        (&c_fq12, &c_inv_fq12)
+    } else {
+        (&c_inv_fq12, &c_fq12)
+    };
 
     // 3. Fused 65-step optimal Ate Miller loop with w=4 NAF for (B, delta, c),
     //    2T + Q no-y2, 034 x 034 sparse pairing, and iter-0 c_inv2 reuse.
@@ -3255,13 +3295,13 @@ fn compile_fused_groth16_core(
             }
             DeltaW4Step::DoubleAndAdd(l_d_dbl_line, l_d_add_line) => {
                 let (q_add, fc_d) = match digit4 {
-                    5 => (&b5_sym, &fc_p5),
-                    7 => (&b7_sym, &fc_p7),
-                    -3 => (&neg_b3_sym, &fc_m3),
-                    -5 => (&neg_b5_sym, &fc_m5),
-                    -7 => (&neg_b7_sym, &fc_m7),
-                    1 => (&b_sym, &c_inv_fq12),
-                    -1 => (&neg_b_sym, &c_fq12),
+                    5 => (&b5_sym, &fc_d5),
+                    7 => (&b7_sym, &fc_d7),
+                    -3 => (&neg_b3_sym, &fc_dm3),
+                    -5 => (&neg_b5_sym, &fc_dm5),
+                    -7 => (&neg_b7_sym, &fc_dm7),
+                    1 => (&b_sym, fc_d1),
+                    -1 => (&neg_b_sym, fc_dm1),
                     other => unreachable!("unexpected w=4 NAF digit {other}"),
                 };
                 let (t3, l_b_dbl, l_b_add) =
@@ -3272,11 +3312,18 @@ fn compile_fused_groth16_core(
                 let l_pair_dbl = SymFq12::mul_fused(&mut b, &l_b_dbl, &l_d_dbl);
                 let l_pair_add = SymFq12::mul_fused(&mut b, &l_b_add, &l_d_add);
                 let doubled = double_with_line(&mut b, &l_pair_dbl)?;
-                let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
-                accumulator = match layout {
-                    MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &doubled, &l_add_fc),
-                    MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
-                        SymFq12::quotient(&mut b, &doubled, &l_add_fc)?
+                accumulator = if compact {
+                    // h' * l_pair_add = doubled * fc_d. Both factors on the right are units.
+                    SymFq12::product_div(&mut b, &doubled, fc_d, &l_pair_add)?
+                } else {
+                    let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
+                    match layout {
+                        MillerLoopLayout::Forward => {
+                            SymFq12::mul_fused(&mut b, &doubled, &l_add_fc)
+                        }
+                        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                            SymFq12::quotient(&mut b, &doubled, &l_add_fc)?
+                        }
                     }
                 };
             }
@@ -3291,12 +3338,16 @@ fn compile_fused_groth16_core(
 
     let (t_f1, l_b1) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &q1_sym, &a_sym);
     let l_d1 = fused_eval_const_line_at_g1(&mut b, &delta_w4.frob1_line, &neg_c_sym);
-    let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
     // This step consumes h = 1/f and returns to the usual forward coordinates.
-    let f_1 = match layout {
-        MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &accumulator, &l_pair1),
-        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
-            SymFq12::quotient(&mut b, &l_pair1, &accumulator)?
+    let f_1 = if compact {
+        SymFq12::product_div(&mut b, &l_b1, &l_d1, &accumulator)?
+    } else {
+        let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
+        match layout {
+            MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &accumulator, &l_pair1),
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                SymFq12::quotient(&mut b, &l_pair1, &accumulator)?
+            }
         }
     };
 
