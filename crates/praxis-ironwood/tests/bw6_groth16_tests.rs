@@ -249,8 +249,6 @@ fn reciprocal_miller_verifies_independent_groth16_proofs_in_both_modes() {
             let quotient = qap.honest_quot(&params, &relation, &witness).unwrap();
             assert_eq!(quotient.r.len(), params.ring_d * params.gates_max);
         }
-        drop(witness);
-
         // New proof randomness in both modes and a different statement in dynamic mode.
         let a = if mode == PublicInputMode::Pinned {
             7
@@ -281,16 +279,10 @@ fn reciprocal_miller_verifies_independent_groth16_proofs_in_both_modes() {
 
         let compact = MillerLoopLayout::CompactReciprocal;
         let compact_params = compact.bls12_377_params(inputs.len(), mode).unwrap();
-        let (relation, witness, compact_metrics) = compact
-            .compile_bls12_377(
-                &alternate_proof,
-                &vk,
-                &alternate_inputs,
-                mode,
-                Some(&compact_params),
-            )
+        let (relation, mut compact_witness, compact_metrics) = compact
+            .compile_bls12_377(&proof, &vk, &inputs, mode, Some(&compact_params))
             .unwrap();
-        assert!(relation.is_witness(&witness));
+        assert!(relation.is_witness(&compact_witness));
         assert_eq!(compact_metrics.num_vars, metrics.num_vars - 12 * FQ_BITS);
         assert_eq!(compact_metrics.num_gates, metrics.num_gates - 12);
         assert_eq!(
@@ -298,7 +290,9 @@ fn reciprocal_miller_verifies_independent_groth16_proofs_in_both_modes() {
             metrics.max_products_per_gate
         );
         let last = compact_metrics.num_vars;
-        assert!(witness[..=last] == assigned[..=last]);
+        assert!(compact_witness[..=last] == witness[..=last]);
+        compact_witness[..=last].copy_from_slice(&assigned[..=last]);
+        assert!(relation.is_witness(&compact_witness));
         let expected_sizes = match mode {
             PublicInputMode::Pinned => (56_983_104_295, 56_746_356_871),
             PublicInputMode::Dynamic => (80_852_943_463, 80_616_196_135),
