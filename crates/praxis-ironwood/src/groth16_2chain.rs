@@ -43,7 +43,7 @@ use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
 use ark_groth16::{Proof, VerifyingKey};
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
-use crate::compiler::{BitVar, BooleanRelationBuilder};
+use crate::compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 use crate::k6_curve::{
     CP6_ATE_C0, CP6_ATE_C1, CP6_TWIST_FROB_X, CP6_U_BN, Cp6, Fp, Fp3, Fp6, G1Affine, G1Projective,
     G2Affine,
@@ -319,163 +319,115 @@ impl NativeSymFr6 {
         }
     }
 
+    // Coefficients of the product in the Fr6 tower basis used by Fr6::mul_el.
+    const PRODUCTS: [&'static [(u64, usize, usize)]; 6] = [
+        &[
+            (1, 0, 0),
+            (5, 1, 1),
+            (1, 2, 4),
+            (5, 3, 5),
+            (1, 4, 2),
+            (5, 5, 3),
+            (5, 2, 5),
+            (5, 3, 4),
+            (5, 4, 3),
+            (5, 5, 2),
+        ],
+        &[
+            (1, 0, 1),
+            (1, 1, 0),
+            (1, 2, 4),
+            (5, 3, 5),
+            (1, 4, 2),
+            (5, 5, 3),
+            (1, 2, 5),
+            (1, 3, 4),
+            (1, 4, 3),
+            (1, 5, 2),
+        ],
+        &[
+            (1, 0, 2),
+            (5, 1, 3),
+            (1, 2, 0),
+            (5, 3, 1),
+            (1, 4, 4),
+            (5, 5, 5),
+            (5, 4, 5),
+            (5, 5, 4),
+        ],
+        &[
+            (1, 0, 3),
+            (1, 1, 2),
+            (1, 2, 1),
+            (1, 3, 0),
+            (1, 4, 4),
+            (5, 5, 5),
+            (1, 4, 5),
+            (1, 5, 4),
+        ],
+        &[
+            (1, 0, 4),
+            (5, 1, 5),
+            (1, 4, 0),
+            (5, 5, 1),
+            (1, 2, 2),
+            (5, 3, 3),
+        ],
+        &[
+            (1, 0, 5),
+            (1, 1, 4),
+            (1, 4, 1),
+            (1, 5, 0),
+            (1, 2, 3),
+            (1, 3, 2),
+        ],
+    ];
+
+    fn products(
+        &self,
+        rhs: &Self,
+        coord: usize,
+    ) -> impl Iterator<Item = (Fr, NativeSymFr, NativeSymFr)> {
+        Self::PRODUCTS[coord]
+            .iter()
+            .map(move |&(coefficient, i, j)| {
+                (Fr::from(coefficient), self.c[i].clone(), rhs.c[j].clone())
+            })
+    }
+
     fn mul(b: &mut BooleanRelationBuilder, a: &Self, y: &Self) -> Self {
         let val = a.val.mul_el(y.val);
-        let one = Fr::one();
-        let five = Fr::from(5u64);
         let zero = NativeSymFr::from_const(Fr::zero());
-
-        let pairs: [Vec<(Fr, usize, usize)>; 6] = [
-            vec![
-                (one, 0, 0),
-                (five, 1, 1),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (five, 2, 5),
-                (five, 3, 4),
-                (five, 4, 3),
-                (five, 5, 2),
-            ],
-            vec![
-                (one, 0, 1),
-                (one, 1, 0),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (one, 2, 5),
-                (one, 3, 4),
-                (one, 4, 3),
-                (one, 5, 2),
-            ],
-            vec![
-                (one, 0, 2),
-                (five, 1, 3),
-                (one, 2, 0),
-                (five, 3, 1),
-                (one, 4, 4),
-                (five, 5, 5),
-                (five, 4, 5),
-                (five, 5, 4),
-            ],
-            vec![
-                (one, 0, 3),
-                (one, 1, 2),
-                (one, 2, 1),
-                (one, 3, 0),
-                (one, 4, 4),
-                (five, 5, 5),
-                (one, 4, 5),
-                (one, 5, 4),
-            ],
-            vec![
-                (one, 0, 4),
-                (five, 1, 5),
-                (one, 4, 0),
-                (five, 5, 1),
-                (one, 2, 2),
-                (five, 3, 3),
-            ],
-            vec![
-                (one, 0, 5),
-                (one, 1, 4),
-                (one, 4, 1),
-                (one, 5, 0),
-                (one, 2, 3),
-                (one, 3, 2),
-            ],
-        ];
-
-        let c = std::array::from_fn(|k| {
-            let prods: Vec<(Fr, NativeSymFr, NativeSymFr)> = pairs[k]
-                .iter()
-                .map(|&(alpha, u, v)| (alpha, a.c[u].clone(), y.c[v].clone()))
-                .collect();
-            let out = native_enforce_bilinear(b, &prods, &zero, true, Fr::zero()).unwrap();
-            debug_assert_eq!(out.val, val.to_coords()[k]);
-            out
+        let c = std::array::from_fn(|i| {
+            let products: Vec<_> = a.products(y, i).collect();
+            native_enforce_bilinear(b, &products, &zero, true, Fr::zero()).unwrap()
         });
         Self { c, val }
     }
 
     fn enforce_mul_eq_const(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, target: Fr6) {
-        let target_c = target.to_coords();
-        let one = Fr::one();
-        let five = Fr::from(5u64);
         let zero = NativeSymFr::from_const(Fr::zero());
-
-        let pairs: [Vec<(Fr, usize, usize)>; 6] = [
-            vec![
-                (one, 0, 0),
-                (five, 1, 1),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (five, 2, 5),
-                (five, 3, 4),
-                (five, 4, 3),
-                (five, 5, 2),
-            ],
-            vec![
-                (one, 0, 1),
-                (one, 1, 0),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (one, 2, 5),
-                (one, 3, 4),
-                (one, 4, 3),
-                (one, 5, 2),
-            ],
-            vec![
-                (one, 0, 2),
-                (five, 1, 3),
-                (one, 2, 0),
-                (five, 3, 1),
-                (one, 4, 4),
-                (five, 5, 5),
-                (five, 4, 5),
-                (five, 5, 4),
-            ],
-            vec![
-                (one, 0, 3),
-                (one, 1, 2),
-                (one, 2, 1),
-                (one, 3, 0),
-                (one, 4, 4),
-                (five, 5, 5),
-                (one, 4, 5),
-                (one, 5, 4),
-            ],
-            vec![
-                (one, 0, 4),
-                (five, 1, 5),
-                (one, 4, 0),
-                (five, 5, 1),
-                (one, 2, 2),
-                (five, 3, 3),
-            ],
-            vec![
-                (one, 0, 5),
-                (one, 1, 4),
-                (one, 4, 1),
-                (one, 5, 0),
-                (one, 2, 3),
-                (one, 3, 2),
-            ],
-        ];
-
-        for (k, &tk) in target_c.iter().enumerate() {
-            let prods: Vec<(Fr, NativeSymFr, NativeSymFr)> = pairs[k]
-                .iter()
-                .map(|&(alpha, u, v)| (alpha, a.c[u].clone(), y.c[v].clone()))
-                .collect();
-            native_enforce_bilinear(b, &prods, &zero, false, tk);
+        for (i, t) in target.to_coords().into_iter().enumerate() {
+            let products: Vec<_> = a.products(y, i).collect();
+            native_enforce_bilinear(b, &products, &zero, false, t);
         }
+    }
+
+    // h = 1/f, so h_next * line = h². Since h starts at the unit c, this
+    // equality forces both factors on the left to remain units.
+    fn square_div_line(b: &mut BooleanRelationBuilder, h: &Self, line: &Self) -> Result<Self> {
+        let inv = line
+            .val
+            .inv()
+            .ok_or_else(|| PraxisError::InvalidWitness("noninvertible Fr6 Miller line".into()))?;
+        let next = Self::alloc(b, h.val.mul_el(h.val).mul_el(inv));
+        let zero = NativeSymFr::from_const(Fr::zero());
+        for i in 0..6 {
+            let minus_square = h.products(h, i).map(|(coeff, a, b)| (-coeff, a, b));
+            let equality: Vec<_> = next.products(line, i).chain(minus_square).collect();
+            native_enforce_bilinear(b, &equality, &zero, false, Fr::zero());
+        }
+        Ok(next)
     }
 }
 
@@ -487,6 +439,21 @@ impl NativeSymFr6 {
 /// [`compile_cp6_2chain_groth16_verifier`] for genuine `Cp6` `ark_groth16::Proof<Cp6>` verification.
 pub fn compile_native_2chain_groth16_in_params_main()
 -> Result<(Relation<Fr>, Vec<Fr>, TwoChainGroth16Metrics)> {
+    MillerLoopLayout::Forward.compile_native_2chain_in_params_main()
+}
+
+impl MillerLoopLayout {
+    /// Compile the native Fr6 benchmark with the original public parameter dimensions.
+    pub fn compile_native_2chain_in_params_main(
+        self,
+    ) -> Result<(Relation<Fr>, Vec<Fr>, TwoChainGroth16Metrics)> {
+        compile_native_2chain(self)
+    }
+}
+
+fn compile_native_2chain(
+    layout: MillerLoopLayout,
+) -> Result<(Relation<Fr>, Vec<Fr>, TwoChainGroth16Metrics)> {
     let params = Params::main_bn254();
     let mut b = BooleanRelationBuilder::new();
     let zero = NativeSymFr::from_const(Fr::zero());
@@ -525,7 +492,10 @@ pub fn compile_native_2chain_groth16_in_params_main()
 
     let miller_steps = 64usize;
     let naf_ones: [usize; 10] = [2, 9, 15, 22, 28, 35, 41, 48, 55, 61];
-    let mut f_var = c_inv_var.clone();
+    let (mut accumulator, addition) = match layout {
+        MillerLoopLayout::Forward => (c_inv_var.clone(), &c_inv_var),
+        MillerLoopLayout::Reciprocal => (c_var.clone(), &c_var),
+    };
 
     let mut tx = NativeSymFr::alloc(&mut b, Fr::from(31u64));
     let mut ty = NativeSymFr::alloc(&mut b, Fr::from(37u64));
@@ -594,17 +564,41 @@ pub fn compile_native_2chain_groth16_in_params_main()
             val: line_val,
         };
 
-        let f2 = NativeSymFr6::mul(&mut b, &f_var, &f_var);
-        f_var = NativeSymFr6::mul(&mut b, &f2, &line_var);
-
+        accumulator = match layout {
+            MillerLoopLayout::Forward => {
+                let square = NativeSymFr6::mul(&mut b, &accumulator, &accumulator);
+                NativeSymFr6::mul(&mut b, &square, &line_var)
+            }
+            MillerLoopLayout::Reciprocal => {
+                NativeSymFr6::square_div_line(&mut b, &accumulator, &line_var)?
+            }
+        };
         if naf_ones.contains(&step) {
-            f_var = NativeSymFr6::mul(&mut b, &f_var, &c_inv_var);
+            accumulator = NativeSymFr6::mul(&mut b, &accumulator, addition);
         }
     }
 
-    let m_const_val = f_var.val.inv().expect("final Miller value invertible");
-    let m_const = NativeSymFr6::from_const(m_const_val);
-    NativeSymFr6::enforce_mul_eq_const(&mut b, &f_var, &m_const, Fr6::ONE);
+    // The fixture pins the final product to a public constant. In the forward
+    // layout it checks f * M = 1. In reciprocal coordinates the check is h = M.
+    match layout {
+        MillerLoopLayout::Forward => {
+            let m = NativeSymFr6::from_const(
+                accumulator
+                    .val
+                    .inv()
+                    .expect("final Miller value invertible"),
+            );
+            NativeSymFr6::enforce_mul_eq_const(&mut b, &accumulator, &m, Fr6::ONE);
+        }
+        MillerLoopLayout::Reciprocal => {
+            let m = accumulator.val.to_coords();
+            for (coord, value) in accumulator.c.iter().zip(m) {
+                let mut gate = Gate::empty();
+                gate.linear = coord.sub(&NativeSymFr::from_const(value)).form;
+                b.push_gate(gate);
+            }
+        }
+    }
 
     let num_vars = b.num_vars();
     let num_gates = b.num_gates();
@@ -2644,6 +2638,57 @@ mod tests {
         let mut bad = wit;
         bad[1] = Fr::one() - bad[1];
         assert!(!rel.is_witness(&bad));
+    }
+
+    #[test]
+    fn reciprocal_fr6_step_is_the_inverse_of_the_forward_step() {
+        let h = Fr6::from_coords([2u64, 3, 5, 7, 11, 13].map(Fr::from));
+        let line = Fr6::from_coords([17u64, 19, 23, 29, 31, 37].map(Fr::from));
+        let mut b = BooleanRelationBuilder::new();
+        let h_var = NativeSymFr6::alloc(&mut b, h);
+        let line_var = NativeSymFr6::alloc(&mut b, line);
+        let next = NativeSymFr6::square_div_line(&mut b, &h_var, &line_var).unwrap();
+        let forward = h.inv().unwrap().square().mul_el(line);
+        assert_eq!(next.val.mul_el(forward), Fr6::ONE);
+        let zero = NativeSymFr6::from_const(Fr6::from_coords([Fr::zero(); 6]));
+        assert!(NativeSymFr6::square_div_line(&mut b, &h_var, &zero).is_err());
+        let (rel, mut wit) = b.build_unpadded();
+        assert!(rel.is_witness(&wit));
+        let output_bit = next.c[0].form[0].0;
+        wit[output_bit] = Fr::one() - wit[output_bit];
+        assert!(!rel.is_witness(&wit));
+    }
+
+    #[test]
+    fn reciprocal_fr6_fits_in_half_the_original_ciphertext_at_main_params() {
+        // Both layouts allocate six little-endian field coordinates immediately
+        // before checking the public terminal value, then pad the witness.
+        fn terminal(witness: &[Fr], last: usize) -> Fr6 {
+            let width = Fr::MODULUS_BIT_SIZE as usize;
+            let start = last + 1 - 6 * width;
+            Fr6::from_coords(std::array::from_fn(|i| {
+                let bits = &witness[start + i * width..start + (i + 1) * width];
+                bits.iter()
+                    .rev()
+                    .fold(Fr::zero(), |v, bit| v.double() + bit)
+            }))
+        }
+        let p = Params::main_bn254();
+        let (rel, wit, metrics) = MillerLoopLayout::Reciprocal
+            .compile_native_2chain_in_params_main()
+            .unwrap();
+        assert!(rel.is_witness(&wit));
+        assert!(metrics.fits_params_main);
+        assert!(metrics.num_vars <= 182_118);
+        assert!(
+            praxis_core::wire_byte_len_bn254_compact(&p, &rel).unwrap()
+                < praxis_core::wire_byte_len(&p) / 2
+        );
+        let (_, forward, original) = compile_native_2chain_groth16_in_params_main().unwrap();
+        assert_eq!(
+            terminal(&wit, metrics.num_vars).mul_el(terminal(&forward, original.num_vars)),
+            Fr6::ONE
+        );
     }
 
     #[test]

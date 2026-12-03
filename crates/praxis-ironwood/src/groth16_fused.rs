@@ -56,7 +56,7 @@ use ark_ec::AffineRepr;
 use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
-use crate::compiler::{BitVar, BooleanRelationBuilder};
+use crate::compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::groth16_pairing::{
     AffineLine, BN254_ATE_LOOP_COUNT, FullGroth16VerifierMetrics, Groth16PairingWitness,
@@ -2396,6 +2396,32 @@ impl SymFq12 {
         fq12_from_coords(std::array::from_fn(|i| self.c[i].fq_val))
     }
 
+    // At these Miller steps either the numerator or the denominator is already
+    // constrained to be nonzero. Cross-multiplication therefore fixes the quotient.
+    fn quotient(
+        b: &mut BooleanRelationBuilder,
+        numerator: &Self,
+        denominator: &Self,
+    ) -> Result<Self> {
+        let inverse = denominator.fq12_val().inverse().ok_or_else(|| {
+            PraxisError::InvalidWitness("zero divisor in reciprocal Miller loop".into())
+        })?;
+        let out = Self::alloc(b, numerator.fq12_val() * inverse);
+        Self::enforce_mul_eq_lin(b, &out, denominator, numerator);
+        Ok(out)
+    }
+
+    // h' * line = h². Initialization at c, with c * c_inv = 1, makes h a unit.
+    // Thus this equation also forces both h' and line to be units at every doubling.
+    fn square_div_line(b: &mut BooleanRelationBuilder, h: &Self, line: &Self) -> Result<Self> {
+        let inverse = line.fq12_val().inverse().ok_or_else(|| {
+            PraxisError::InvalidWitness("zero line in reciprocal Miller loop".into())
+        })?;
+        let out = Self::alloc(b, h.fq12_val().square() * inverse);
+        Self::enforce_mul_eq_mul(b, &out, line, h, h);
+        Ok(out)
+    }
+
     fn enforce_mul_eq_const(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, target: Fq12) {
         let table = fq12_mul_table();
         let target_c = fq12_to_coords(target);
@@ -2988,7 +3014,7 @@ fn precompute_delta_w4_lines(delta: G2Affine, naf4: &[i8]) -> DeltaW4Precomp {
 pub fn compile_fused_groth16_pairing_verifier(
     pkg: &IronwoodGroth16Package,
 ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
-    compile_fused_groth16_core(pkg, None)
+    MillerLoopLayout::Forward.compile_bn254(pkg, None)
 }
 
 /// Compile the **complete BN254 Groth16 optimal Ate pairing verifier** padded to `params`
@@ -2998,12 +3024,25 @@ pub fn compile_fused_groth16_pairing_verifier_in_params(
     pkg: &IronwoodGroth16Package,
     params: &Params,
 ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
-    compile_fused_groth16_core(pkg, Some(params))
+    MillerLoopLayout::Forward.compile_bn254(pkg, Some(params))
+}
+
+impl MillerLoopLayout {
+    /// Compile the fused BN254 verifier with this accumulator layout. With no
+    /// supplied parameters the relation is returned at its exact circuit size.
+    pub fn compile_bn254(
+        self,
+        pkg: &IronwoodGroth16Package,
+        params: Option<&Params>,
+    ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
+        compile_fused_groth16_core(pkg, params, self)
+    }
 }
 
 fn compile_fused_groth16_core(
     pkg: &IronwoodGroth16Package,
     params: Option<&Params>,
+    layout: MillerLoopLayout,
 ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
     let pw = Groth16PairingWitness::compute(pkg)?;
     debug_assert!(!pkg.proof.a.is_zero() && !pkg.proof.b.is_zero() && !pkg.proof.c.is_zero());
@@ -3136,7 +3175,8 @@ fn compile_fused_groth16_core(
     let c3 = SymFq12::mul_fused(&mut b, &c2, &c_fq12);
     let c5 = SymFq12::mul_fused(&mut b, &c3, &c2);
     let c7 = SymFq12::mul_fused(&mut b, &c5, &c2);
-    let c_inv2 = SymFq12::square_fused(&mut b, &c_inv_fq12);
+    let mut first_square =
+        (layout == MillerLoopLayout::Forward).then(|| SymFq12::square_fused(&mut b, &c_inv_fq12));
 
     // Precompute 2B, 3B, 5B, 7B + pairing-line factors f_{d, pair} = f_{d,B}(A) * f_{d,delta}(-C)
     let (b2_sym, lb_bb) = fused_g2_double_and_eval_at_g1(&mut b, &b_sym, &a_sym);
@@ -3219,20 +3259,23 @@ fn compile_fused_groth16_core(
     // 3. Fused 65-step optimal Ate Miller loop with w=4 NAF for (B, delta, c),
     //    2T + Q no-y2, 034 x 034 sparse pairing, and iter-0 c_inv2 reuse.
     let mut t_sym = b_sym.clone();
-    let mut f_sym = c_inv_fq12.clone();
+    let mut accumulator = match layout {
+        MillerLoopLayout::Forward => c_inv_fq12.clone(),
+        MillerLoopLayout::Reciprocal => c_fq12.clone(),
+    };
 
-    for (iter_idx, (&digit4, d_step)) in naf4
-        .iter()
-        .rev()
-        .skip(1)
-        .zip(delta_w4.steps.iter())
-        .enumerate()
-    {
-        let f2 = if iter_idx == 0 {
-            c_inv2.clone()
-        } else {
-            SymFq12::square_fused(&mut b, &f_sym)
-        };
+    for (&digit4, d_step) in naf4.iter().rev().skip(1).zip(delta_w4.steps.iter()) {
+        // Keep the forward layout's original allocation order for stored ciphertexts.
+        let forward_square = (layout == MillerLoopLayout::Forward).then(|| {
+            first_square
+                .take()
+                .unwrap_or_else(|| SymFq12::square_fused(&mut b, &accumulator))
+        });
+        let double_with_line =
+            |b: &mut BooleanRelationBuilder, line: &SymFq12| match &forward_square {
+                Some(square) => Ok(SymFq12::mul_fused(b, square, line)),
+                None => SymFq12::square_div_line(b, &accumulator, line),
+            };
 
         match d_step {
             DeltaW4Step::Double(l_d_line) => {
@@ -3241,7 +3284,7 @@ fn compile_fused_groth16_core(
                 t_sym = t2;
                 let l_d = fused_eval_const_line_at_g1(&mut b, l_d_line, &neg_c_sym);
                 let l_pair = SymFq12::mul_fused(&mut b, &l_b, &l_d);
-                f_sym = SymFq12::mul_fused(&mut b, &f2, &l_pair);
+                accumulator = double_with_line(&mut b, &l_pair)?;
             }
             DeltaW4Step::DoubleAndAdd(l_d_dbl_line, l_d_add_line) => {
                 let (q_add, fc_d) = match digit4 {
@@ -3261,9 +3304,12 @@ fn compile_fused_groth16_core(
                 let l_d_add = fused_eval_const_line_at_g1(&mut b, l_d_add_line, &neg_c_sym);
                 let l_pair_dbl = SymFq12::mul_fused(&mut b, &l_b_dbl, &l_d_dbl);
                 let l_pair_add = SymFq12::mul_fused(&mut b, &l_b_add, &l_d_add);
-                let f_dbl = SymFq12::mul_fused(&mut b, &f2, &l_pair_dbl);
+                let doubled = double_with_line(&mut b, &l_pair_dbl)?;
                 let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
-                f_sym = SymFq12::mul_fused(&mut b, &f_dbl, &l_add_fc);
+                accumulator = match layout {
+                    MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &doubled, &l_add_fc),
+                    MillerLoopLayout::Reciprocal => SymFq12::quotient(&mut b, &doubled, &l_add_fc)?,
+                };
             }
         }
     }
@@ -3277,7 +3323,11 @@ fn compile_fused_groth16_core(
     let (t_f1, l_b1) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &q1_sym, &a_sym);
     let l_d1 = fused_eval_const_line_at_g1(&mut b, &delta_w4.frob1_line, &neg_c_sym);
     let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
-    let f_1 = SymFq12::mul_fused(&mut b, &f_sym, &l_pair1);
+    // This step consumes h = 1/f and returns to the usual forward coordinates.
+    let f_1 = match layout {
+        MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &accumulator, &l_pair1),
+        MillerLoopLayout::Reciprocal => SymFq12::quotient(&mut b, &l_pair1, &accumulator)?,
+    };
 
     let l_b2 = fused_g2_add_with_target_and_eval_at_g1(&mut b, &t_f1, &q2_sym, &neg_q3_sym, &a_sym);
     let l_d2 = fused_eval_const_line_at_g1(&mut b, &delta_w4.frob2_line, &neg_c_sym);
