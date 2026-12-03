@@ -878,46 +878,36 @@ fn validate_g2_affine(aff: G2Affine) -> Result<G2Affine> {
     Ok(aff)
 }
 
-fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
-    debug_assert_eq!(raw.len() % BN254_G1_COMPRESSED_BYTES, 0);
-    if raw.len() < PAR_FOLD_THRESHOLD * BN254_G1_COMPRESSED_BYTES {
-        return raw
-            .chunks_exact(BN254_G1_COMPRESSED_BYTES)
-            .map(|slot| {
-                G1Affine::deserialize_compressed(slot).map_err(|e| {
-                    PraxisError::DecryptionError(format!("G1 deserialize failed: {e}"))
-                })
-            })
-            .collect();
+fn decode_point_chunk<const POINT_BYTES: usize, T: Send>(
+    raw: &[u8],
+    decode: impl Fn(&[u8]) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let (slots, remainder) = raw.as_chunks::<POINT_BYTES>();
+    debug_assert!(remainder.is_empty());
+    if slots.len() < PAR_FOLD_THRESHOLD {
+        slots.iter().map(|slot| decode(slot)).collect()
+    } else {
+        slots.par_iter().map(|slot| decode(slot)).collect()
     }
-    raw.par_chunks_exact(BN254_G1_COMPRESSED_BYTES)
-        .map(|slot| {
-            G1Affine::deserialize_compressed(slot)
-                .map_err(|e| PraxisError::DecryptionError(format!("G1 deserialize failed: {e}")))
-        })
-        .collect()
+}
+
+fn decode_g1(slot: &[u8]) -> Result<G1Affine> {
+    G1Affine::deserialize_compressed(slot)
+        .map_err(|e| PraxisError::DecryptionError(format!("G1 deserialize failed: {e}")))
+}
+
+fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
+    decode_point_chunk::<BN254_G1_COMPRESSED_BYTES, _>(raw, decode_g1)
+}
+
+fn decode_g2(slot: &[u8]) -> Result<G2Affine> {
+    G2Affine::deserialize_compressed_unchecked(slot)
+        .map_err(|e| PraxisError::DecryptionError(format!("G2 deserialize failed: {e}")))
+        .and_then(validate_g2_affine)
 }
 
 fn deser_g2_chunk_unchecked(raw: &[u8]) -> Result<Vec<G2Affine>> {
-    debug_assert_eq!(raw.len() % BN254_G2_COMPRESSED_BYTES, 0);
-    if raw.len() < PAR_FOLD_THRESHOLD * BN254_G2_COMPRESSED_BYTES {
-        return raw
-            .chunks_exact(BN254_G2_COMPRESSED_BYTES)
-            .map(|slot| {
-                let aff = G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                    PraxisError::DecryptionError(format!("G2 deserialize failed: {e}"))
-                })?;
-                validate_g2_affine(aff)
-            })
-            .collect();
-    }
-    raw.par_chunks_exact(BN254_G2_COMPRESSED_BYTES)
-        .map(|slot| {
-            let aff = G2Affine::deserialize_compressed_unchecked(slot)
-                .map_err(|e| PraxisError::DecryptionError(format!("G2 deserialize failed: {e}")))?;
-            validate_g2_affine(aff)
-        })
-        .collect()
+    decode_point_chunk::<BN254_G2_COMPRESSED_BYTES, _>(raw, decode_g2)
 }
 
 fn msm_g1(pts: &[G1Affine], scalars: &[Fr]) -> G1Projective {
@@ -1221,53 +1211,65 @@ where
 }
 
 fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1Projective> {
-    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-    let n_cols = x.len();
     let mut acc = G1Projective::zero();
-    let mut offset = 0usize;
-    while offset < n_cols {
-        let chunk_cols = (n_cols - offset).min(DEC_ROW_FOLD_CHUNK_PTS);
-        let byte_len = chunk_cols * BN254_G1_COMPRESSED_BYTES;
-        r.read_exact(&mut chunk_buf[..byte_len]).map_err(io_err)?;
-        let raw = &chunk_buf[..byte_len];
-        let x_slice = &x[offset..offset + chunk_cols];
-        if chunk_cols < PAR_FOLD_THRESHOLD {
-            for (slot, &xi) in raw
-                .chunks_exact(BN254_G1_COMPRESSED_BYTES)
-                .zip(x_slice.iter())
-            {
-                if !xi.is_zero() {
-                    let aff = G1Affine::deserialize_compressed(slot).map_err(|e| {
-                        PraxisError::DecryptionError(format!("G1 deserialize failed: {e}"))
-                    })?;
-                    if xi.is_one() {
-                        acc += &aff;
-                    } else {
-                        acc += G1Projective::from(aff) * xi;
-                    }
+    for bits in x.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
+        let raw = &mut chunk_buf[..bits.len() * BN254_G1_COMPRESSED_BYTES];
+        r.read_exact(raw)
+            .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+        let (slots, _) = raw.as_chunks::<BN254_G1_COMPRESSED_BYTES>();
+        if bits.len() < PAR_FOLD_THRESHOLD {
+            for (slot, bit) in slots.iter().zip(bits) {
+                if !bit.is_zero() {
+                    acc += decode_g1(slot)?;
                 }
             }
         } else {
-            let chunk_acc = raw
-                .par_chunks_exact(BN254_G1_COMPRESSED_BYTES)
-                .zip(x_slice.par_iter())
-                .try_fold(G1Projective::zero, |mut a, (slot, &xi)| {
-                    if !xi.is_zero() {
-                        let aff = G1Affine::deserialize_compressed(slot).map_err(|e| {
-                            PraxisError::DecryptionError(format!("G1 deserialize failed: {e}"))
-                        })?;
-                        if xi.is_one() {
-                            a += &aff;
-                        } else {
-                            a += G1Projective::from(aff) * xi;
-                        }
+            acc += slots
+                .par_iter()
+                .zip(bits)
+                .try_fold(G1Projective::zero, |mut sum, (slot, bit)| {
+                    if !bit.is_zero() {
+                        sum += decode_g1(slot)?;
                     }
-                    Ok(a)
+                    Ok(sum)
                 })
                 .try_reduce(G1Projective::zero, |a, b| Ok(a + b))?;
-            acc += chunk_acc;
         }
-        offset += chunk_cols;
+    }
+    Ok(acc)
+}
+
+// The witness is already Boolean. Record and sum each selected point in wire order.
+fn fold_checked_row<P: SWCurveConfig>(
+    r: &mut impl Read,
+    x: &[P::ScalarField],
+    chunk_buf: &mut [u8],
+    point_bytes: usize,
+    decode: impl Fn(&[u8]) -> Result<Affine<P>> + Sync,
+    mut record: impl FnMut(&[Affine<P>]),
+) -> Result<Projective<P>> {
+    let mut acc = Projective::<P>::zero();
+    for bits in x.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
+        let raw = &mut chunk_buf[..bits.len() * point_bytes];
+        r.read_exact(raw)
+            .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+        if bits.len() < PAR_FOLD_THRESHOLD {
+            for (slot, bit) in raw.chunks_exact(point_bytes).zip(bits) {
+                if !bit.is_zero() {
+                    let point = decode(slot)?;
+                    record(std::slice::from_ref(&point));
+                    acc += point;
+                }
+            }
+        } else {
+            let points: Vec<_> = raw
+                .par_chunks_exact(point_bytes)
+                .zip(bits)
+                .filter_map(|(slot, bit)| (!bit.is_zero()).then(|| decode(slot)))
+                .collect::<Result<_>>()?;
+            record(&points);
+            acc += points.par_iter().sum::<Projective<P>>();
+        }
     }
     Ok(acc)
 }
@@ -1276,86 +1278,16 @@ fn fold_g2_row<R: Read>(
     r: &mut R,
     x: &[Fr],
     chunk_buf: &mut [u8],
-    decoded_affs: &mut Vec<G2Affine>,
-    decoded_scalars: &mut Vec<Fr>,
-    g2_checker: &mut G2SubgroupChecker,
+    checker: &mut G2SubgroupChecker,
 ) -> Result<G2Projective> {
-    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-    let n_cols = x.len();
-    let mut acc = G2Projective::zero();
-    let mut offset = 0usize;
-    while offset < n_cols {
-        let chunk_cols = (n_cols - offset).min(DEC_ROW_FOLD_CHUNK_PTS);
-        let byte_len = chunk_cols * BN254_G2_COMPRESSED_BYTES;
-        r.read_exact(&mut chunk_buf[..byte_len]).map_err(io_err)?;
-        let raw = &chunk_buf[..byte_len];
-        let x_slice = &x[offset..offset + chunk_cols];
-        decoded_affs.clear();
-        decoded_scalars.clear();
-        if chunk_cols < PAR_FOLD_THRESHOLD {
-            for (slot, &xj) in raw
-                .chunks_exact(BN254_G2_COMPRESSED_BYTES)
-                .zip(x_slice.iter())
-            {
-                if !xj.is_zero() {
-                    let aff = G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                        PraxisError::DecryptionError(format!("G2 deserialize failed: {e}"))
-                    })?;
-                    let aff = validate_g2_affine(aff)?;
-                    decoded_affs.push(aff);
-                    decoded_scalars.push(xj);
-                }
-            }
-            g2_checker.record_slice(decoded_affs);
-            for (&aff, &xj) in decoded_affs.iter().zip(decoded_scalars.iter()) {
-                if xj.is_one() {
-                    acc += &aff;
-                } else {
-                    acc += G2Projective::from(aff) * xj;
-                }
-            }
-        } else {
-            let pairs: Vec<(G2Affine, Fr)> = raw
-                .par_chunks_exact(BN254_G2_COMPRESSED_BYTES)
-                .zip(x_slice.par_iter())
-                .filter_map(|(slot, &xj)| {
-                    if xj.is_zero() {
-                        None
-                    } else {
-                        Some(
-                            G2Affine::deserialize_compressed_unchecked(slot)
-                                .map_err(|e| {
-                                    PraxisError::DecryptionError(format!(
-                                        "G2 deserialize failed: {e}"
-                                    ))
-                                })
-                                .and_then(validate_g2_affine)
-                                .map(|aff| (aff, xj)),
-                        )
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for &(aff, xj) in &pairs {
-                decoded_affs.push(aff);
-                decoded_scalars.push(xj);
-            }
-            g2_checker.record_slice(decoded_affs);
-            let chunk_acc = pairs
-                .par_iter()
-                .fold(G2Projective::zero, |mut a, &(aff, xj)| {
-                    if xj.is_one() {
-                        a += &aff;
-                    } else {
-                        a += G2Projective::from(aff) * xj;
-                    }
-                    a
-                })
-                .reduce(G2Projective::zero, |a, b| a + b);
-            acc += chunk_acc;
-        }
-        offset += chunk_cols;
-    }
-    Ok(acc)
+    fold_checked_row(
+        r,
+        x,
+        chunk_buf,
+        BN254_G2_COMPRESSED_BYTES,
+        decode_g2,
+        |points| checker.record_slice(points),
+    )
 }
 
 struct RowBase<F> {
@@ -1914,8 +1846,6 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let mut g2_chunk_buf =
         vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G2_COMPRESSED_BYTES];
     let mut g2_checker = G2SubgroupChecker::new();
-    let mut decoded_affs = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
-    let mut decoded_scalars = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
     let mut g2_raw_buf = Vec::new();
     let mut g2_col_pts = Vec::new();
     let mut g2_scalars = Vec::new();
@@ -1923,25 +1853,11 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let mut eval_sector = |r: &mut R| -> Result<(PairingOutput<Bn254>, PairingOutput<Bn254>)> {
         let mut r1_x = Vec::with_capacity(legs.len());
         for _ in 0..legs.len() {
-            r1_x.push(fold_g2_row(
-                r,
-                x_slice,
-                &mut g2_chunk_buf,
-                &mut decoded_affs,
-                &mut decoded_scalars,
-                &mut g2_checker,
-            )?);
+            r1_x.push(fold_g2_row(r, x_slice, &mut g2_chunk_buf, &mut g2_checker)?);
         }
         let mut r2_x = Vec::with_capacity(legs.len());
         for _ in 0..legs.len() {
-            r2_x.push(fold_g2_row(
-                r,
-                x_slice,
-                &mut g2_chunk_buf,
-                &mut decoded_affs,
-                &mut decoded_scalars,
-                &mut g2_checker,
-            )?);
+            r2_x.push(fold_g2_row(r, x_slice, &mut g2_chunk_buf, &mut g2_checker)?);
         }
         skip_exact(
             r,
@@ -2978,50 +2894,24 @@ impl<'a, W: Write> Bw6G2BatchWriter<'a, W> {
     }
 }
 
+fn decode_bw6_g1(slot: &[u8]) -> Result<Bw6G1Affine> {
+    Bw6G1Affine::deserialize_compressed_unchecked(slot)
+        .map_err(|e| PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}")))
+        .and_then(validate_bw6_g1_affine)
+}
+
 fn deser_g1_chunk_unchecked_bw6(raw: &[u8]) -> Result<Vec<Bw6G1Affine>> {
-    debug_assert_eq!(raw.len() % BW6_761_G1_COMPRESSED_BYTES, 0);
-    if raw.len() < PAR_FOLD_THRESHOLD * BW6_761_G1_COMPRESSED_BYTES {
-        return raw
-            .chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
-            .map(|slot| {
-                let aff = Bw6G1Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                    PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}"))
-                })?;
-                validate_bw6_g1_affine(aff)
-            })
-            .collect();
-    }
-    raw.par_chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
-        .map(|slot| {
-            let aff = Bw6G1Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}"))
-            })?;
-            validate_bw6_g1_affine(aff)
-        })
-        .collect()
+    decode_point_chunk::<BW6_761_G1_COMPRESSED_BYTES, _>(raw, decode_bw6_g1)
+}
+
+fn decode_bw6_g2(slot: &[u8]) -> Result<Bw6G2Affine> {
+    Bw6G2Affine::deserialize_compressed_unchecked(slot)
+        .map_err(|e| PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}")))
+        .and_then(validate_bw6_g2_affine)
 }
 
 fn deser_g2_chunk_unchecked_bw6(raw: &[u8]) -> Result<Vec<Bw6G2Affine>> {
-    debug_assert_eq!(raw.len() % BW6_761_G2_COMPRESSED_BYTES, 0);
-    if raw.len() < PAR_FOLD_THRESHOLD * BW6_761_G2_COMPRESSED_BYTES {
-        return raw
-            .chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
-            .map(|slot| {
-                let aff = Bw6G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                    PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}"))
-                })?;
-                validate_bw6_g2_affine(aff)
-            })
-            .collect();
-    }
-    raw.par_chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
-        .map(|slot| {
-            let aff = Bw6G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}"))
-            })?;
-            validate_bw6_g2_affine(aff)
-        })
-        .collect()
+    decode_point_chunk::<BW6_761_G2_COMPRESSED_BYTES, _>(raw, decode_bw6_g2)
 }
 
 fn msm_g1_bw6(pts: &[Bw6G1Affine], scalars: &[Bw6Fr]) -> Bw6G1Projective {
@@ -3070,172 +2960,32 @@ fn fold_g1_row_bw6_761<R: Read>(
     r: &mut R,
     x: &[Bw6Fr],
     chunk_buf: &mut [u8],
-    decoded_affs: &mut Vec<Bw6G1Affine>,
-    decoded_scalars: &mut Vec<Bw6Fr>,
-    g1_checker: &mut Bw6SubgroupChecker<ark_bw6_761::g1::Config>,
+    checker: &mut Bw6SubgroupChecker<ark_bw6_761::g1::Config>,
 ) -> Result<Bw6G1Projective> {
-    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-    let n_cols = x.len();
-    let mut acc = Bw6G1Projective::zero();
-    let mut offset = 0usize;
-    while offset < n_cols {
-        let chunk_cols = (n_cols - offset).min(DEC_ROW_FOLD_CHUNK_PTS);
-        let byte_len = chunk_cols * BW6_761_G1_COMPRESSED_BYTES;
-        r.read_exact(&mut chunk_buf[..byte_len]).map_err(io_err)?;
-        let raw = &chunk_buf[..byte_len];
-        let x_slice = &x[offset..offset + chunk_cols];
-        decoded_affs.clear();
-        decoded_scalars.clear();
-        if chunk_cols < PAR_FOLD_THRESHOLD {
-            for (slot, &xi) in raw
-                .chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
-                .zip(x_slice.iter())
-            {
-                if !xi.is_zero() {
-                    let aff = Bw6G1Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                        PraxisError::DecryptionError(format!("BW6-761 G1 deserialize failed: {e}"))
-                    })?;
-                    let aff = validate_bw6_g1_affine(aff)?;
-                    decoded_affs.push(aff);
-                    decoded_scalars.push(xi);
-                }
-            }
-            g1_checker.record_slice(decoded_affs);
-            for (&aff, &xi) in decoded_affs.iter().zip(decoded_scalars.iter()) {
-                if xi.is_one() {
-                    acc += &aff;
-                } else {
-                    acc += Bw6G1Projective::from(aff) * xi;
-                }
-            }
-        } else {
-            let pairs: Vec<(Bw6G1Affine, Bw6Fr)> = raw
-                .par_chunks_exact(BW6_761_G1_COMPRESSED_BYTES)
-                .zip(x_slice.par_iter())
-                .filter_map(|(slot, &xi)| {
-                    if xi.is_zero() {
-                        None
-                    } else {
-                        Some(
-                            Bw6G1Affine::deserialize_compressed_unchecked(slot)
-                                .map_err(|e| {
-                                    PraxisError::DecryptionError(format!(
-                                        "BW6-761 G1 deserialize failed: {e}"
-                                    ))
-                                })
-                                .and_then(validate_bw6_g1_affine)
-                                .map(|aff| (aff, xi)),
-                        )
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for &(aff, xi) in &pairs {
-                decoded_affs.push(aff);
-                decoded_scalars.push(xi);
-            }
-            g1_checker.record_slice(decoded_affs);
-            let chunk_acc = pairs
-                .par_iter()
-                .fold(Bw6G1Projective::zero, |mut a, &(aff, xi)| {
-                    if xi.is_one() {
-                        a += &aff;
-                    } else {
-                        a += Bw6G1Projective::from(aff) * xi;
-                    }
-                    a
-                })
-                .reduce(Bw6G1Projective::zero, |a, b| a + b);
-            acc += chunk_acc;
-        }
-        offset += chunk_cols;
-    }
-    Ok(acc)
+    fold_checked_row(
+        r,
+        x,
+        chunk_buf,
+        BW6_761_G1_COMPRESSED_BYTES,
+        decode_bw6_g1,
+        |points| checker.record_slice(points),
+    )
 }
 
 fn fold_g2_row_bw6_761<R: Read>(
     r: &mut R,
     x: &[Bw6Fr],
     chunk_buf: &mut [u8],
-    decoded_affs: &mut Vec<Bw6G2Affine>,
-    decoded_scalars: &mut Vec<Bw6Fr>,
-    g2_checker: &mut Bw6SubgroupChecker<ark_bw6_761::g2::Config>,
+    checker: &mut Bw6SubgroupChecker<ark_bw6_761::g2::Config>,
 ) -> Result<Bw6G2Projective> {
-    let io_err = |e: std::io::Error| PraxisError::DecryptionError(format!("read failed: {e}"));
-    let n_cols = x.len();
-    let mut acc = Bw6G2Projective::zero();
-    let mut offset = 0usize;
-    while offset < n_cols {
-        let chunk_cols = (n_cols - offset).min(DEC_ROW_FOLD_CHUNK_PTS);
-        let byte_len = chunk_cols * BW6_761_G2_COMPRESSED_BYTES;
-        r.read_exact(&mut chunk_buf[..byte_len]).map_err(io_err)?;
-        let raw = &chunk_buf[..byte_len];
-        let x_slice = &x[offset..offset + chunk_cols];
-        decoded_affs.clear();
-        decoded_scalars.clear();
-        if chunk_cols < PAR_FOLD_THRESHOLD {
-            for (slot, &xj) in raw
-                .chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
-                .zip(x_slice.iter())
-            {
-                if !xj.is_zero() {
-                    let aff = Bw6G2Affine::deserialize_compressed_unchecked(slot).map_err(|e| {
-                        PraxisError::DecryptionError(format!("BW6-761 G2 deserialize failed: {e}"))
-                    })?;
-                    let aff = validate_bw6_g2_affine(aff)?;
-                    decoded_affs.push(aff);
-                    decoded_scalars.push(xj);
-                }
-            }
-            g2_checker.record_slice(decoded_affs);
-            for (&aff, &xj) in decoded_affs.iter().zip(decoded_scalars.iter()) {
-                if xj.is_one() {
-                    acc += &aff;
-                } else {
-                    acc += Bw6G2Projective::from(aff) * xj;
-                }
-            }
-        } else {
-            let pairs: Vec<(Bw6G2Affine, Bw6Fr)> = raw
-                .par_chunks_exact(BW6_761_G2_COMPRESSED_BYTES)
-                .zip(x_slice.par_iter())
-                .filter_map(|(slot, &xj)| {
-                    if xj.is_zero() {
-                        None
-                    } else {
-                        Some(
-                            Bw6G2Affine::deserialize_compressed_unchecked(slot)
-                                .map_err(|e| {
-                                    PraxisError::DecryptionError(format!(
-                                        "BW6-761 G2 deserialize failed: {e}"
-                                    ))
-                                })
-                                .and_then(validate_bw6_g2_affine)
-                                .map(|aff| (aff, xj)),
-                        )
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for &(aff, xj) in &pairs {
-                decoded_affs.push(aff);
-                decoded_scalars.push(xj);
-            }
-            g2_checker.record_slice(decoded_affs);
-            let chunk_acc = pairs
-                .par_iter()
-                .fold(Bw6G2Projective::zero, |mut a, &(aff, xj)| {
-                    if xj.is_one() {
-                        a += &aff;
-                    } else {
-                        a += Bw6G2Projective::from(aff) * xj;
-                    }
-                    a
-                })
-                .reduce(Bw6G2Projective::zero, |a, b| a + b);
-            acc += chunk_acc;
-        }
-        offset += chunk_cols;
-    }
-    Ok(acc)
+    fold_checked_row(
+        r,
+        x,
+        chunk_buf,
+        BW6_761_G2_COMPRESSED_BYTES,
+        decode_bw6_g2,
+        |points| checker.record_slice(points),
+    )
 }
 
 /// True streaming BW6-761 encryption directly to any `Write` sink using `SparsePublicParams<Bw6Fr>`,
@@ -3516,8 +3266,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
         vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BW6_761_G1_COMPRESSED_BYTES];
     let mut g1_checker =
         Bw6SubgroupChecker::<ark_bw6_761::g1::Config>::with_chunk_and_label(DEC_G1_CHUNK_PTS, "G1");
-    let mut g1_decoded_affs = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
-    let mut g1_decoded_scalars = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
 
     let mut l1_x = Vec::with_capacity(p.k1);
     for _ in 0..p.k1 {
@@ -3525,8 +3273,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
             r,
             x_slice,
             &mut g1_chunk_buf,
-            &mut g1_decoded_affs,
-            &mut g1_decoded_scalars,
             &mut g1_checker,
         )?);
     }
@@ -3536,8 +3282,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
             r,
             x_slice,
             &mut g1_chunk_buf,
-            &mut g1_decoded_affs,
-            &mut g1_decoded_scalars,
             &mut g1_checker,
         )?);
     }
@@ -3633,18 +3377,9 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
         remaining_rp -= len;
     }
 
-    let gy_x = fold_g1_row_bw6_761(
-        r,
-        x_slice,
-        &mut g1_chunk_buf,
-        &mut g1_decoded_affs,
-        &mut g1_decoded_scalars,
-        &mut g1_checker,
-    )?;
+    let gy_x = fold_g1_row_bw6_761(r, x_slice, &mut g1_chunk_buf, &mut g1_checker)?;
     g1_checker.verify_and_reset()?;
     drop(g1_chunk_buf);
-    drop(g1_decoded_affs);
-    drop(g1_decoded_scalars);
     drop(g1_raw_buf);
     drop(g1_scalars);
     drop(a_indices);
@@ -3669,8 +3404,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
         vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BW6_761_G2_COMPRESSED_BYTES];
     let mut g2_checker =
         Bw6SubgroupChecker::<ark_bw6_761::g2::Config>::with_chunk_and_label(DEC_G2_CHUNK_PTS, "G2");
-    let mut decoded_affs = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
-    let mut decoded_scalars = Vec::with_capacity(n_cols.min(DEC_ROW_FOLD_CHUNK_PTS));
     let mut g2_raw_buf = Vec::new();
     let mut g2_col_pts = Vec::new();
     let mut g2_scalars = Vec::new();
@@ -3682,8 +3415,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
                 r,
                 x_slice,
                 &mut g2_chunk_buf,
-                &mut decoded_affs,
-                &mut decoded_scalars,
                 &mut g2_checker,
             )?);
         }
@@ -3693,8 +3424,6 @@ pub fn decrypt_streaming_bw6_761<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
                 r,
                 x_slice,
                 &mut g2_chunk_buf,
-                &mut decoded_affs,
-                &mut decoded_scalars,
                 &mut g2_checker,
             )?);
         }
@@ -3983,6 +3712,53 @@ mod tests {
     use ark_bn254::Fr;
     use ark_ff::One;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn checked_row_records_selected_points_in_wire_order() {
+        fn check<P: SWCurveConfig>(
+            point_bytes: usize,
+            decode: impl Fn(&[u8]) -> Result<Affine<P>> + Sync,
+        ) {
+            let points = [1, 2, 3].map(|k| Affine::<P>::generator().mul_bigint([k]).into_affine());
+            let slots = points.map(|p| {
+                let mut bytes = Vec::new();
+                p.serialize_compressed(&mut bytes).unwrap();
+                bytes
+            });
+            for (len, stride) in [
+                (17, 2),
+                (PAR_FOLD_THRESHOLD + 1, 1),
+                (DEC_ROW_FOLD_CHUNK_PTS + 17, 19),
+            ] {
+                let mut wire = Vec::new();
+                let mut bits = Vec::new();
+                let mut expected = Vec::new();
+                for i in 0..len {
+                    let selected = i % stride == 0;
+                    bits.push(P::ScalarField::from(u64::from(selected)));
+                    wire.extend_from_slice(&slots[i % slots.len()]);
+                    if selected {
+                        expected.push(points[i % points.len()]);
+                    }
+                }
+                let mut recorded = Vec::new();
+                let mut input = wire.as_slice();
+                let mut buf = vec![0; len.min(DEC_ROW_FOLD_CHUNK_PTS) * point_bytes];
+                let sum =
+                    fold_checked_row(&mut input, &bits, &mut buf, point_bytes, &decode, |p| {
+                        recorded.extend_from_slice(p)
+                    })
+                    .unwrap();
+                assert_eq!(recorded, expected);
+                assert_eq!(sum, expected.iter().sum::<Projective<P>>());
+                assert!(input.is_empty());
+            }
+        }
+
+        check(BN254_G2_COMPRESSED_BYTES, decode_g2);
+        check(BW6_761_G1_COMPRESSED_BYTES, decode_bw6_g1);
+        check(BW6_761_G2_COMPRESSED_BYTES, decode_bw6_g2);
+    }
 
     #[test]
     fn main_bn254_wire_size_is_about_7_88_gib() {
