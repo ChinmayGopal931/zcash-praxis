@@ -1210,7 +1210,10 @@ where
     }
 }
 
+// `x` must be Boolean, as `Relation::is_witness` checks: a point whose entry is nonzero is
+// added once, never scaled.
 fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1Projective> {
+    debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
     let mut acc = G1Projective::zero();
     for bits in x.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
         let raw = &mut chunk_buf[..bits.len() * BN254_G1_COMPRESSED_BYTES];
@@ -1239,7 +1242,7 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
     Ok(acc)
 }
 
-// The witness is already Boolean. Record and sum each selected point in wire order.
+// `x` must be Boolean, as for `fold_g1_row`. Record and sum each selected point in wire order.
 fn fold_checked_row<P: SWCurveConfig>(
     r: &mut impl Read,
     x: &[P::ScalarField],
@@ -1248,6 +1251,7 @@ fn fold_checked_row<P: SWCurveConfig>(
     decode: impl Fn(&[u8]) -> Result<Affine<P>> + Sync,
     mut record: impl FnMut(&[Affine<P>]),
 ) -> Result<Projective<P>> {
+    debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
     let mut acc = Projective::<P>::zero();
     for bits in x.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
         let raw = &mut chunk_buf[..bits.len() * point_bytes];
