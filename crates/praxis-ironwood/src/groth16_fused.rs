@@ -1760,6 +1760,13 @@ fn fused_g2_double_and_eval_at_g1(
     t: &SymG2,
     a: &SymG1,
 ) -> (SymG2, SymFq12) {
+    let (t2, lam) = fused_g2_double_slope(b, t);
+    let line = fused_line_034(b, &lam, &t.x, &t.y, a);
+    (t2, line)
+}
+
+/// Affine doubling `T -> 2T` on BN254 `G2`, returning `2T` and the tangent slope.
+fn fused_g2_double_slope(b: &mut BooleanRelationBuilder, t: &SymG2) -> (SymG2, SymFq2) {
     let (t2_val, line_val) = affine_double_g2(t.value);
     let lam = SymFq2::alloc(b, line_val.lambda);
     let x3 = SymFq2::alloc(b, t2_val.x);
@@ -1796,6 +1803,25 @@ fn fused_g2_double_and_eval_at_g1(
     let neg_y_sum = t.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
+    (
+        SymG2 {
+            x: x3,
+            y: y3,
+            value: t2_val,
+        },
+        lam,
+    )
+}
+
+/// The line with slope `lam` through `(x, y)` on the twist, evaluated at `A` as the
+/// sparse `034` element `y_A + (-lam * x_A) w + (lam * x - y) w^3`.
+fn fused_line_034(
+    b: &mut BooleanRelationBuilder,
+    lam: &SymFq2,
+    x: &SymFq2,
+    y: &SymFq2,
+    a: &SymG1,
+) -> SymFq12 {
     let neg_lam_xa0 = enforce_fq_bilinear_eq(
         b,
         &[(-1, lam.c0.clone(), a.x.clone())],
@@ -1815,10 +1841,10 @@ fn fused_g2_double_and_eval_at_g1(
     let neg_mu0 = enforce_fq_bilinear_eq(
         b,
         &[
-            (1, lam.c0.clone(), t.x.c0.clone()),
-            (-1, lam.c1.clone(), t.x.c1.clone()),
+            (1, lam.c0.clone(), x.c0.clone()),
+            (-1, lam.c1.clone(), x.c1.clone()),
         ],
-        &[(-1, t.y.c0.clone())],
+        &[(-1, y.c0.clone())],
         Fq::zero(),
         true,
     )
@@ -1826,16 +1852,16 @@ fn fused_g2_double_and_eval_at_g1(
     let neg_mu1 = enforce_fq_bilinear_eq(
         b,
         &[
-            (1, lam.c0.clone(), t.x.c1.clone()),
-            (1, lam.c1.clone(), t.x.c0.clone()),
+            (1, lam.c0.clone(), x.c1.clone()),
+            (1, lam.c1.clone(), x.c0.clone()),
         ],
-        &[(-1, t.y.c1.clone())],
+        &[(-1, y.c1.clone())],
         Fq::zero(),
         true,
     )
     .unwrap();
 
-    let line = SymFq12::from_sparse_034(
+    SymFq12::from_sparse_034(
         a.y.clone(),
         SymFq2 {
             c0: SymFq::from_var(neg_lam_xa0),
@@ -1845,30 +1871,34 @@ fn fused_g2_double_and_eval_at_g1(
             c0: SymFq::from_var(neg_mu0),
             c1: SymFq::from_var(neg_mu1),
         },
-    );
-
-    (
-        SymG2 {
-            x: x3,
-            y: y3,
-            value: t2_val,
-        },
-        line,
     )
 }
 
-/// Affine double-and-add `T -> 2T + Q` on BN254 `G2` eliminating `y2` and its 2 CRT checks:
-///
-/// Using `y2 = lam1 * (x_T - x2) - y_T`, the addition slope check `lam2 * (x_Q - x2) = y_Q - y2`
-/// becomes `lam2 * (x_Q - x2) + lam1 * (x_T - x2) - (y_T + y_Q) == 0`, while `y3` and `mu2`
-/// are computed directly from `Q = (x_Q, y_Q)` on the same line:
-/// `lam2 * (x_Q - x3) - (y_Q + y3) == 0` and `-mu2 = lam2 * x_Q - y_Q`.
 fn fused_g2_double_and_add_no_y2(
     b: &mut BooleanRelationBuilder,
     t: &SymG2,
     q: &SymG2,
     a: &SymG1,
 ) -> (SymG2, SymFq12, SymFq12) {
+    let (t3, lam1, lam2) = fused_g2_double_and_add_no_y2_slopes(b, t, q);
+    let line_dbl = fused_line_034(b, &lam1, &t.x, &t.y, a);
+    let line_add = fused_line_034(b, &lam2, &q.x, &q.y, a);
+    (t3, line_dbl, line_add)
+}
+
+/// Affine double-and-add `T -> 2T + Q` on BN254 `G2` eliminating `y2` and its 2 CRT checks,
+/// returning `2T + Q`, the tangent slope at `T` and the slope of the line through `2T`
+/// and `Q`.
+///
+/// Using `y2 = lam1 * (x_T - x2) - y_T`, the addition slope check `lam2 * (x_Q - x2) = y_Q - y2`
+/// becomes `lam2 * (x_Q - x2) + lam1 * (x_T - x2) - (y_T + y_Q) == 0`, while `y3` is
+/// computed directly from `Q = (x_Q, y_Q)` on the same line:
+/// `lam2 * (x_Q - x3) - (y_Q + y3) == 0`. The addition line is evaluated through `Q`.
+fn fused_g2_double_and_add_no_y2_slopes(
+    b: &mut BooleanRelationBuilder,
+    t: &SymG2,
+    q: &SymG2,
+) -> (SymG2, SymFq2, SymFq2) {
     let (t2_val, line_dbl_val) = affine_double_g2(t.value);
     let (t3_val, line_add_val) = affine_add_g2(t2_val, q.value);
 
@@ -1945,117 +1975,14 @@ fn fused_g2_double_and_add_no_y2(
     let neg_y_qy3 = q.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam2, &dx_qx3, &neg_y_qy3);
 
-    // 5. Line evaluations at A = (a.x, a.y)
-    let neg_lam1_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam1.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam1_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam1.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1_0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam1.c0.clone(), t.x.c0.clone()),
-            (-1, lam1.c1.clone(), t.x.c1.clone()),
-        ],
-        &[(-1, t.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1_1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam1.c0.clone(), t.x.c1.clone()),
-            (1, lam1.c1.clone(), t.x.c0.clone()),
-        ],
-        &[(-1, t.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    let line_dbl = SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam1_xa0),
-            c1: SymFq::from_var(neg_lam1_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu1_0),
-            c1: SymFq::from_var(neg_mu1_1),
-        },
-    );
-
-    let neg_lam2_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam2.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam2_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam2.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu2_0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam2.c0.clone(), q.x.c0.clone()),
-            (-1, lam2.c1.clone(), q.x.c1.clone()),
-        ],
-        &[(-1, q.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu2_1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam2.c0.clone(), q.x.c1.clone()),
-            (1, lam2.c1.clone(), q.x.c0.clone()),
-        ],
-        &[(-1, q.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    let line_add = SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam2_xa0),
-            c1: SymFq::from_var(neg_lam2_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu2_0),
-            c1: SymFq::from_var(neg_mu2_1),
-        },
-    );
-
     (
         SymG2 {
             x: x3,
             y: y3,
             value: t3_val,
         },
-        line_dbl,
-        line_add,
+        lam1,
+        lam2,
     )
 }
 
@@ -2066,6 +1993,18 @@ fn fused_g2_add_with_target_and_eval_at_g1(
     target: &SymG2,
     a: &SymG1,
 ) -> SymFq12 {
+    let lam = fused_g2_add_with_target_slope(b, t, q, target);
+    fused_line_034(b, &lam, &t.x, &t.y, a)
+}
+
+/// Enforce `T + Q == target` on BN254 `G2`, returning the slope of the line through `T`
+/// and `Q`.
+fn fused_g2_add_with_target_slope(
+    b: &mut BooleanRelationBuilder,
+    t: &SymG2,
+    q: &SymG2,
+    target: &SymG2,
+) -> SymFq2 {
     let (_t3_val, line_val) = affine_add_g2(t.value, q.value);
     let lam = SymFq2::alloc(b, line_val.lambda);
 
@@ -2080,56 +2019,7 @@ fn fused_g2_add_with_target_and_eval_at_g1(
     let neg_y_sum = t.y.neg().sub(&target.y);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
-    let neg_lam_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c0.clone()),
-            (-1, lam.c1.clone(), t.x.c1.clone()),
-        ],
-        &[(-1, t.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c1.clone()),
-            (1, lam.c1.clone(), t.x.c0.clone()),
-        ],
-        &[(-1, t.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam_xa0),
-            c1: SymFq::from_var(neg_lam_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu0),
-            c1: SymFq::from_var(neg_mu1),
-        },
-    )
+    lam
 }
 
 fn fused_g2_add_and_eval_at_g1(
@@ -2138,6 +2028,14 @@ fn fused_g2_add_and_eval_at_g1(
     q: &SymG2,
     a: &SymG1,
 ) -> (SymG2, SymFq12) {
+    let (t3, lam) = fused_g2_add_slope(b, t, q);
+    let line = fused_line_034(b, &lam, &t.x, &t.y, a);
+    (t3, line)
+}
+
+/// Affine addition `T + Q` on BN254 `G2`, returning the sum and the slope of the line
+/// through `T` and `Q`.
+fn fused_g2_add_slope(b: &mut BooleanRelationBuilder, t: &SymG2, q: &SymG2) -> (SymG2, SymFq2) {
     let (t3_val, line_val) = affine_add_g2(t.value, q.value);
     let lam = SymFq2::alloc(b, line_val.lambda);
     let x3 = SymFq2::alloc(b, t3_val.x);
@@ -2154,64 +2052,13 @@ fn fused_g2_add_and_eval_at_g1(
     let neg_y_sum = t.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
-    let neg_lam_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c0.clone()),
-            (-1, lam.c1.clone(), t.x.c1.clone()),
-        ],
-        &[(-1, t.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c1.clone()),
-            (1, lam.c1.clone(), t.x.c0.clone()),
-        ],
-        &[(-1, t.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    let line = SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam_xa0),
-            c1: SymFq::from_var(neg_lam_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu0),
-            c1: SymFq::from_var(neg_mu1),
-        },
-    );
-
     (
         SymG2 {
             x: x3,
             y: y3,
             value: t3_val,
         },
-        line,
+        lam,
     )
 }
 
