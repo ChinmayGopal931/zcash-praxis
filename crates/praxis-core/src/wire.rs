@@ -1118,12 +1118,13 @@ fn msm_g2(pts: &[G2Affine], scalars: &[Fr]) -> G2Projective {
 /// Independent trials in `G2SubgroupChecker`. A recorded point with a nonzero cofactor
 /// component passes one trial with probability at most `1 / BN254_G2_COFACTOR_MIN_PRIME`,
 /// so it passes all trials with probability at most `10069^-10 < 2^-132`.
-const BN254_G2_SUBGROUP_TRIALS: usize = 10;
+pub const BN254_G2_SUBGROUP_TRIALS: usize = 10;
 /// Smallest prime factor of the BN254 `G2` cofactor `h2 = 2p - r`. Trial coefficients come
 /// from the `10069` consecutive integers `[-5034, 5034]`, so they are pairwise distinct
 /// modulo every prime dividing `h2`.
-const BN254_G2_COFACTOR_MIN_PRIME: u64 = 10_069;
-const BN254_G2_COEFF_MAX: i16 = (BN254_G2_COFACTOR_MIN_PRIME / 2) as i16;
+pub const BN254_G2_COFACTOR_MIN_PRIME: u64 = 10_069;
+/// Largest trial coefficient magnitude, `(10069 - 1) / 2`.
+pub const BN254_G2_COEFF_MAX: i16 = (BN254_G2_COFACTOR_MIN_PRIME / 2) as i16;
 /// Bits of `|c|` for a trial coefficient `c`; one window of this width covers all of them.
 const BN254_G2_COEFF_BITS: u32 = BN254_G2_COEFF_MAX.ilog2() + 1;
 /// Points buffered per `G2SubgroupChecker` flush (`32,768` affine points, 4.25 MiB).
@@ -1218,8 +1219,14 @@ fn g2_subgroup_trial(pts: &[G2Affine]) -> G2Projective {
 }
 
 /// Returns `sum c_i P_i` for BN254 `G2` points and coefficients `c_i` in `[-5034, 5034]`,
-/// using bucket sums over a low window of `|c_i|` and a high window for the rest.
-fn msm_g2_small_bn254(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
+/// using bucket sums over a low window of `|c_i|` and a high window for the rest. Runs on
+/// the calling thread.
+///
+/// # Panics
+///
+/// If `pts` and `coeffs` differ in length or a coefficient is out of range.
+pub fn msm_g2_small_bn254(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
+    assert_eq!(pts.len(), coeffs.len());
     let lo_bits = if pts.len() >= G2_CHECK_ONE_WINDOW_MIN_PTS {
         BN254_G2_COEFF_BITS
     } else {
@@ -1231,6 +1238,7 @@ fn msm_g2_small_bn254(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
     let mut hi = vec![G2Projective::zero(); max >> lo_bits];
     for (pt, &c) in pts.iter().zip(coeffs) {
         let m = usize::from(c.unsigned_abs());
+        assert!(m <= max, "coefficient {c} outside [-5034, 5034]");
         let pt = if c < 0 { -*pt } else { *pt };
         if m & mask != 0 {
             lo[(m & mask) - 1] += &pt;
@@ -5063,6 +5071,12 @@ mod tests {
             assert_eq!(msm_g2_small_bn254(&pts, &coeffs), naive, "n = {n}");
         }
         assert!(msm_g2_small_bn254(&[], &[]).is_zero());
+    }
+
+    #[test]
+    #[should_panic(expected = "outside [-5034, 5034]")]
+    fn msm_g2_small_rejects_out_of_range_coefficient() {
+        let _ = msm_g2_small_bn254(&honest_g2_points(1, 7), &[BN254_G2_COEFF_MAX + 1]);
     }
 
     #[test]
