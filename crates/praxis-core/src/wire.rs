@@ -1,4 +1,4 @@
-use ark_bn254::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_bn254::{Bn254, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_bw6_761::{
     BW6_761, Fq as Bw6Fq, Fr as Bw6Fr, G1Affine as Bw6G1Affine, G1Projective as Bw6G1Projective,
     G2Affine as Bw6G2Affine, G2Projective as Bw6G2Projective,
@@ -23,7 +23,7 @@ use crate::enc::{
 use crate::error::{PraxisError, Result};
 use crate::forms::{FormOracle, Seed};
 use crate::grid::{Cell, Leg, LegKind, TieIdx, cell_list, leg_list};
-use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups};
+use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups, batch_inversion_serial};
 use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
 use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
@@ -1135,6 +1135,8 @@ const G2_CHECK_EXACT_MAX_PTS: usize = 24;
 /// ones use a 7-bit and a 6-bit window (`166` buckets).
 const G2_CHECK_ONE_WINDOW_MIN_PTS: usize = 12_288;
 const G2_CHECK_SPLIT_LO_BITS: u32 = 7;
+/// Points per bucket-filling pass in `msm_g2_small_bn254`, bounding its scratch memory.
+const G2_MSM_PIECE_PTS: usize = 8_192;
 
 /// Streaming prime-order subgroup check for BN254 `G2` points decoded with on-curve
 /// validation only. Each flush adds `sum c_i P_i` to every trial accumulator, with fresh
@@ -1219,8 +1221,9 @@ fn g2_subgroup_trial(pts: &[G2Affine]) -> G2Projective {
 }
 
 /// Returns `sum c_i P_i` for BN254 `G2` points and coefficients `c_i` in `[-5034, 5034]`,
-/// using bucket sums over a low window of `|c_i|` and a high window for the rest. Runs on
-/// the calling thread.
+/// using bucket sums over a low window of `|c_i|` and a high window for the rest. Buckets
+/// are filled with affine additions that share one inversion per round. Runs on the calling
+/// thread.
 ///
 /// # Panics
 ///
@@ -1234,33 +1237,175 @@ pub fn msm_g2_small_bn254(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
     };
     let max = BN254_G2_COEFF_MAX as usize;
     let mask = (1usize << lo_bits) - 1;
-    let mut lo = vec![G2Projective::zero(); mask.min(max)];
-    let mut hi = vec![G2Projective::zero(); max >> lo_bits];
-    for (pt, &c) in pts.iter().zip(coeffs) {
+    let n_lo = mask.min(max);
+    // Bucket ids of `c`: the low digit in `[0, n_lo)`, the high digit after it.
+    let ids = |c: i16| {
         let m = usize::from(c.unsigned_abs());
         assert!(m <= max, "coefficient {c} outside [-5034, 5034]");
-        let pt = if c < 0 { -*pt } else { *pt };
-        if m & mask != 0 {
-            lo[(m & mask) - 1] += &pt;
+        let lo = (m & mask).checked_sub(1);
+        let hi = (m >> lo_bits).checked_sub(1).map(|h| n_lo + h);
+        [lo, hi].into_iter().flatten()
+    };
+    let mut buckets = vec![G2Affine::zero(); n_lo + (max >> lo_bits)];
+    let mut counts = vec![0usize; buckets.len()];
+    let mut ends = vec![0usize; buckets.len()];
+    let mut scratch = Vec::new();
+    let mut segs = Vec::new();
+    let mut den = Vec::new();
+    for (pts, coeffs) in pts
+        .chunks(G2_MSM_PIECE_PTS)
+        .zip(coeffs.chunks(G2_MSM_PIECE_PTS))
+    {
+        // Lay out one segment per bucket: its current value, then its points in input order.
+        for (count, b) in counts.iter_mut().zip(&buckets) {
+            *count = usize::from(!b.infinity);
         }
-        if m >> lo_bits != 0 {
-            hi[(m >> lo_bits) - 1] += &pt;
+        for &c in coeffs {
+            for id in ids(c) {
+                counts[id] += 1;
+            }
+        }
+        let mut total = 0;
+        for (end, &count) in ends.iter_mut().zip(&counts) {
+            *end = total;
+            total += count;
+        }
+        scratch.clear();
+        scratch.resize(total, G2Affine::zero());
+        for (end, b) in ends.iter_mut().zip(&buckets) {
+            if !b.infinity {
+                scratch[*end] = *b;
+                *end += 1;
+            }
+        }
+        for (pt, &c) in pts.iter().zip(coeffs) {
+            let pt = if c < 0 { -*pt } else { *pt };
+            for id in ids(c) {
+                scratch[ends[id]] = pt;
+                ends[id] += 1;
+            }
+        }
+        segs.clear();
+        segs.extend(
+            ends.iter()
+                .zip(&counts)
+                .filter(|&(_, &count)| count > 1)
+                .map(|(&end, &count)| (end - count, count)),
+        );
+        reduce_segments_affine(&mut scratch, &mut segs, &mut den);
+        for ((b, &end), &count) in buckets.iter_mut().zip(&ends).zip(&counts) {
+            *b = if count == 0 {
+                G2Affine::zero()
+            } else {
+                scratch[end - count]
+            };
         }
     }
-    let mut sum = bucket_sum(&hi);
+    let (lo, hi) = buckets.split_at(n_lo);
+    let mut sum = bucket_sum(hi);
     for _ in 0..lo_bits {
         sum.double_in_place();
     }
-    sum + bucket_sum(&lo)
+    sum + bucket_sum(lo)
 }
 
-/// Returns `sum_k (k + 1) * buckets[k]` in `2 * buckets.len()` additions.
-fn bucket_sum(buckets: &[G2Projective]) -> G2Projective {
-    let mut running = G2Projective::zero();
+/// Replaces each segment `pts[start..start + len]` by its sum at `pts[start]`, halving every
+/// segment per round with affine additions that share one batched inversion.
+fn reduce_segments_affine(
+    pts: &mut [G2Affine],
+    segs: &mut Vec<(usize, usize)>,
+    den: &mut Vec<Fq2>,
+) {
+    while !segs.is_empty() {
+        den.clear();
+        for &(start, len) in segs.iter() {
+            for k in 0..len / 2 {
+                den.push(affine_add_den(&pts[start + 2 * k], &pts[start + 2 * k + 1]));
+            }
+        }
+        batch_inversion_serial(den);
+        let mut inv = den.iter();
+        for (start, len) in segs.iter_mut() {
+            for k in 0..*len / 2 {
+                let (a, b) = (pts[*start + 2 * k], pts[*start + 2 * k + 1]);
+                pts[*start + k] = affine_add_with_inv(&a, &b, inv.next().unwrap());
+            }
+            if *len % 2 == 1 {
+                pts[*start + *len / 2] = pts[*start + *len - 1];
+            }
+            *len = len.div_ceil(2);
+        }
+        segs.retain(|&(_, len)| len > 1);
+    }
+}
+
+/// Denominator inverted for `a + b`: `x_b - x_a` for distinct `x`, `2y` for doubling, and
+/// zero when the sum needs no inversion (an identity input, or `b = -a`).
+fn affine_add_den(a: &G2Affine, b: &G2Affine) -> Fq2 {
+    if a.infinity || b.infinity {
+        Fq2::zero()
+    } else if a.x != b.x {
+        b.x - a.x
+    } else if a.y == b.y && !a.y.is_zero() {
+        a.y.double()
+    } else {
+        Fq2::zero()
+    }
+}
+
+/// Returns `a + b` given `inv`, the inverse of `affine_add_den(a, b)`. Uses `a = 0` in the
+/// BN254 `G2` curve equation.
+fn affine_add_with_inv(a: &G2Affine, b: &G2Affine, inv: &Fq2) -> G2Affine {
+    if a.infinity {
+        return *b;
+    }
+    if b.infinity {
+        return *a;
+    }
+    let (lambda, x3) = if a.x != b.x {
+        let lambda = (b.y - a.y) * inv;
+        (lambda, lambda.square() - a.x - b.x)
+    } else if a.y == b.y && !a.y.is_zero() {
+        let x2 = a.x.square();
+        let lambda = (x2.double() + x2) * inv;
+        (lambda, lambda.square() - a.x.double())
+    } else {
+        return G2Affine::zero();
+    };
+    let y3 = lambda * (a.x - x3) - a.y;
+    G2Affine::new_unchecked(x3, y3)
+}
+
+/// Returns `sum_k (k + 1) * buckets[k]` in about `2 * buckets.len()` affine additions. With
+/// `A_0 = 0` and `A_k = buckets[k - 1]`, each level uses
+/// `sum_k k A_k = 2 sum_j j (A_2j + A_2j+1) + sum_j A_2j+1`.
+fn bucket_sum(buckets: &[G2Affine]) -> G2Projective {
+    let mut level = Vec::with_capacity(buckets.len() + 1);
+    level.push(G2Affine::zero());
+    level.extend_from_slice(buckets);
+    let mut odds = Vec::with_capacity(buckets.len());
+    let mut odd_segs = Vec::new();
+    let mut segs = Vec::new();
+    let mut den = Vec::new();
+    while level.len() > 1 {
+        let start = odds.len();
+        odds.extend(level.iter().skip(1).step_by(2));
+        odd_segs.push((start, odds.len() - start));
+        segs.clear();
+        segs.extend((0..level.len() / 2).map(|j| (2 * j, 2)));
+        reduce_segments_affine(&mut level, &mut segs, &mut den);
+        for j in 1..level.len().div_ceil(2) {
+            level[j] = level[2 * j];
+        }
+        level.truncate(level.len().div_ceil(2));
+    }
+    segs.clear();
+    segs.extend(odd_segs.iter().filter(|&&(_, len)| len > 1));
+    reduce_segments_affine(&mut odds, &mut segs, &mut den);
     let mut sum = G2Projective::zero();
-    for bucket in buckets.iter().rev() {
-        running += bucket;
-        sum += running;
+    for &(start, _) in odd_segs.iter().rev() {
+        sum.double_in_place();
+        sum += &odds[start];
     }
     sum
 }
@@ -5077,6 +5222,128 @@ mod tests {
     #[should_panic(expected = "outside [-5034, 5034]")]
     fn msm_g2_small_rejects_out_of_range_coefficient() {
         let _ = msm_g2_small_bn254(&honest_g2_points(1, 7), &[BN254_G2_COEFF_MAX + 1]);
+    }
+
+    fn naive_small_msm(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
+        pts.par_iter()
+            .zip(coeffs)
+            .map(|(pt, &c)| {
+                let m = pt.mul_bigint([u64::from(c.unsigned_abs())]);
+                if c < 0 { -m } else { m }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn msm_g2_small_affine_add_matches_projective_on_every_case() {
+        assert!(<ark_bn254::g2::Config as SWCurveConfig>::COEFF_A.is_zero());
+        let h = honest_g2_points(2, 12);
+        let (p, q, zero) = (h[0], h[1], G2Affine::zero());
+        let t = bn254_g2_cofactor_torsion(0);
+        let pt = (p + t).into_affine();
+        let cases = [
+            (p, q),
+            (p, p),
+            (p, -p),
+            (zero, p),
+            (p, zero),
+            (zero, zero),
+            (t, t),
+            (t, -t),
+            (pt, t),
+            (pt, pt),
+        ];
+        let mut den: Vec<Fq2> = cases.iter().map(|(a, b)| affine_add_den(a, b)).collect();
+        batch_inversion_serial(&mut den);
+        for (i, ((a, b), inv)) in cases.iter().zip(&den).enumerate() {
+            let sum = affine_add_with_inv(a, b, inv);
+            assert_eq!(sum, (*a + *b).into_affine(), "case {i}");
+            assert!(sum.is_on_curve(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn msm_g2_small_matches_naive_sum_on_repeated_cancelling_and_identity_points() {
+        let h = honest_g2_points(2, 13);
+        let (p, q, zero) = (h[0], h[1], G2Affine::zero());
+        let t = bn254_g2_cofactor_torsion(0);
+        let qt = (q + t).into_affine();
+        // On the one-window path each run fills one bucket: doubling chains, `P` with `-P`,
+        // the identity and cofactor torsion.
+        let runs: [(&[G2Affine], i16); 10] = [
+            (&[p; 9], 1000),
+            (&[p, -p], 1001),
+            (&[p, -p, p], 1002),
+            (&[zero, q, zero, zero], 1003),
+            (&[qt, q, t, -t, t], 1004),
+            (&[t; 6], -1005),
+            (&[zero; 3], BN254_G2_COEFF_MAX),
+            (&[p, p, -p, -p], -BN254_G2_COEFF_MAX),
+            (&[q, q], 777),
+            (&[q, -q], -778),
+        ];
+        let filler = honest_g2_points(G2_CHECK_ONE_WINDOW_MIN_PTS, 14);
+        for n in [64, G2_MSM_PIECE_PTS + 64, G2_CHECK_ONE_WINDOW_MIN_PTS] {
+            let mut pts = Vec::with_capacity(n);
+            let mut coeffs = Vec::with_capacity(n);
+            for &(run, c) in &runs {
+                pts.extend_from_slice(run);
+                coeffs.extend(std::iter::repeat_n(c, run.len()));
+            }
+            // `c` and `-c` on one point cancel in the same bucket.
+            pts.extend([q, q]);
+            coeffs.extend([779, -779]);
+            while pts.len() < n {
+                let i = pts.len();
+                pts.push(filler[i]);
+                coeffs.push((i * 7919 % 900) as i16 - 450);
+            }
+            if n > G2_MSM_PIECE_PTS {
+                // Later pieces add to a cancelled bucket, a `9P` bucket and a `P` bucket.
+                pts[n - 3..].copy_from_slice(&[p, p, p]);
+                coeffs[n - 3..].copy_from_slice(&[1001, 1000, -1002]);
+            }
+            assert_eq!(
+                msm_g2_small_bn254(&pts, &coeffs),
+                naive_small_msm(&pts, &coeffs),
+                "n = {n}"
+            );
+        }
+        let same = vec![qt; 3000];
+        let coeffs = vec![-4321; same.len()];
+        assert_eq!(
+            msm_g2_small_bn254(&same, &coeffs),
+            naive_small_msm(&same, &coeffs)
+        );
+    }
+
+    #[test]
+    fn msm_g2_small_bucket_sum_matches_naive_weights() {
+        let h = honest_g2_points(200, 15);
+        let t = bn254_g2_cofactor_torsion(0);
+        let mut cases: Vec<Vec<G2Affine>> = [0, 1, 2, 3, 4, 5, 166, 200]
+            .iter()
+            .map(|&len| h[..len].to_vec())
+            .collect();
+        for b in &mut cases[6..] {
+            b[3] = G2Affine::zero();
+            b[2] = b[0];
+            b[6] = -b[4];
+            b[8] = -b[7];
+            b[10] = b[9];
+            b[20..24].copy_from_slice(&[t, t, -t, t]);
+            *b.last_mut().unwrap() = G2Affine::zero();
+        }
+        cases.push(vec![h[0]; 37]);
+        cases.push(vec![G2Affine::zero(); 9]);
+        for b in &cases {
+            let naive: G2Projective = b
+                .iter()
+                .enumerate()
+                .map(|(k, bk)| bk.mul_bigint([k as u64 + 1]))
+                .sum();
+            assert_eq!(bucket_sum(b), naive, "{} buckets", b.len());
+        }
     }
 
     #[test]
