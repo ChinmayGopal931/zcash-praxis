@@ -1130,8 +1130,8 @@ const BN254_G2_COEFF_BITS: u32 = BN254_G2_COEFF_MAX.ilog2() + 1;
 const G2_CHECK_CHUNK_PTS: usize = 32_768;
 /// Flushes up to this size test each point exactly instead of running the trials.
 const G2_CHECK_EXACT_MAX_PTS: usize = 24;
-/// Flushes from this size use one window of `5034` buckets per trial, smaller ones use a
-/// 7-bit and a 6-bit window (`166` buckets).
+/// `msm_g2_small_bn254` inputs from this size use one window of `5034` buckets, smaller
+/// ones use a 7-bit and a 6-bit window (`166` buckets).
 const G2_CHECK_ONE_WINDOW_MIN_PTS: usize = 12_288;
 const G2_CHECK_SPLIT_LO_BITS: u32 = 7;
 
@@ -1166,14 +1166,9 @@ impl G2SubgroupChecker {
                 self.failed = true;
             }
         } else {
-            let lo_bits = if pts.len() >= G2_CHECK_ONE_WINDOW_MIN_PTS {
-                BN254_G2_COEFF_BITS
-            } else {
-                G2_CHECK_SPLIT_LO_BITS
-            };
             let sums: Vec<G2Projective> = (0..BN254_G2_SUBGROUP_TRIALS)
                 .into_par_iter()
-                .map(|_| g2_subgroup_trial(pts, lo_bits))
+                .map(|_| g2_subgroup_trial(pts))
                 .collect();
             for (acc, sum) in self.accs.iter_mut().zip(sums) {
                 *acc += sum;
@@ -1212,17 +1207,29 @@ impl G2SubgroupChecker {
     }
 }
 
-/// One trial: `sum c_i P_i` with fresh `c_i` uniform on `[-5034, 5034]`, using bucket sums
-/// over a low window of `lo_bits` bits of `|c_i|` and a high window for the rest.
-fn g2_subgroup_trial(pts: &[G2Affine], lo_bits: u32) -> G2Projective {
+/// One trial: `sum c_i P_i` with fresh `c_i` uniform on `[-5034, 5034]`.
+fn g2_subgroup_trial(pts: &[G2Affine]) -> G2Projective {
     let coeff = Uniform::new_inclusive(-BN254_G2_COEFF_MAX, BN254_G2_COEFF_MAX);
-    let mut rng = rand::thread_rng();
+    let coeffs: Vec<i16> = rand::thread_rng()
+        .sample_iter(coeff)
+        .take(pts.len())
+        .collect();
+    msm_g2_small_bn254(pts, &coeffs)
+}
+
+/// Returns `sum c_i P_i` for BN254 `G2` points and coefficients `c_i` in `[-5034, 5034]`,
+/// using bucket sums over a low window of `|c_i|` and a high window for the rest.
+fn msm_g2_small_bn254(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
+    let lo_bits = if pts.len() >= G2_CHECK_ONE_WINDOW_MIN_PTS {
+        BN254_G2_COEFF_BITS
+    } else {
+        G2_CHECK_SPLIT_LO_BITS
+    };
     let max = BN254_G2_COEFF_MAX as usize;
     let mask = (1usize << lo_bits) - 1;
     let mut lo = vec![G2Projective::zero(); mask.min(max)];
     let mut hi = vec![G2Projective::zero(); max >> lo_bits];
-    for pt in pts {
-        let c = rng.sample(coeff);
+    for (pt, &c) in pts.iter().zip(coeffs) {
         let m = usize::from(c.unsigned_abs());
         let pt = if c < 0 { -*pt } else { *pt };
         if m & mask != 0 {
@@ -4929,7 +4936,9 @@ mod tests {
         let t = bn254_g2_cofactor_torsion(0);
         let bad = (G2Affine::generator() + t).into_affine();
         assert!(bad.is_on_curve() && !bad.is_in_correct_subgroup_assuming_on_curve());
-        assert_g2_checker_rejects(&[bad], 4096, "G + T10069 alone");
+        // The single-combination check this replaced accepted `bad` in about one of
+        // `10069` runs, so about `13` of these.
+        assert_g2_checker_rejects(&[bad], 1 << 17, "G + T10069 alone");
 
         // Pad past the exact-check threshold so the random trials run.
         let mut pts = honest_g2_points(G2_CHECK_EXACT_MAX_PTS + 16, 1);
@@ -4997,13 +5006,63 @@ mod tests {
     }
 
     #[test]
-    fn g2_trial_coefficients_never_annihilate_min_prime_torsion() {
-        let t = bn254_g2_cofactor_torsion(0);
-        let mut acc = G2Projective::zero();
-        for c in 1..=BN254_G2_COEFF_MAX {
-            acc += t;
-            assert!(!acc.is_zero(), "[{c}]T == O for T of order 10069");
+    fn g2_subgroup_trial_passes_order_10069_component_for_one_coefficient_only() {
+        let bad = [(G2Affine::generator() + bn254_g2_cofactor_torsion(0)).into_affine()];
+        let passing: Vec<i16> = (-BN254_G2_COEFF_MAX..=BN254_G2_COEFF_MAX)
+            .into_par_iter()
+            .filter(|&c| {
+                msm_g2_small_bn254(&bad, &[c])
+                    .into_affine()
+                    .is_in_correct_subgroup_assuming_on_curve()
+            })
+            .collect();
+        assert_eq!(passing, [0]);
+    }
+
+    #[test]
+    fn g2_subgroup_checker_rejects_unless_every_trial_passes() {
+        // 10069^10 >= 2^128
+        assert!(
+            u128::from(BN254_G2_COFACTOR_MIN_PRIME)
+                .checked_pow(BN254_G2_SUBGROUP_TRIALS as u32)
+                .is_none()
+        );
+        let passing = G2Projective::from(G2Affine::generator());
+        let failing = passing + bn254_g2_cofactor_torsion(0);
+        let mut checker = G2SubgroupChecker::new();
+        for trial in 0..BN254_G2_SUBGROUP_TRIALS {
+            checker.accs = [passing; BN254_G2_SUBGROUP_TRIALS];
+            checker.accs[trial] = failing;
+            assert!(
+                checker.verify_and_reset().is_err(),
+                "trial {trial} is not checked"
+            );
         }
+        checker.accs = [passing; BN254_G2_SUBGROUP_TRIALS];
+        checker.verify_and_reset().unwrap();
+    }
+
+    #[test]
+    fn msm_g2_small_matches_naive_sum_for_every_coefficient_on_both_window_paths() {
+        let range = BN254_G2_COFACTOR_MIN_PRIME as usize;
+        let t = bn254_g2_cofactor_torsion(0);
+        for n in [range, G2_CHECK_ONE_WINDOW_MIN_PTS] {
+            let mut pts = honest_g2_points(n, n as u64);
+            pts[3] = (pts[3] + t).into_affine();
+            let coeffs: Vec<i16> = (0..n)
+                .map(|i| (i * 7919 % range) as i16 - BN254_G2_COEFF_MAX)
+                .collect();
+            let naive: G2Projective = pts
+                .par_iter()
+                .zip(&coeffs)
+                .map(|(pt, &c)| {
+                    let m = pt.mul_bigint([u64::from(c.unsigned_abs())]);
+                    if c < 0 { -m } else { m }
+                })
+                .sum();
+            assert_eq!(msm_g2_small_bn254(&pts, &coeffs), naive, "n = {n}");
+        }
+        assert!(msm_g2_small_bn254(&[], &[]).is_zero());
     }
 
     #[test]
